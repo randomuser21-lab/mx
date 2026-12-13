@@ -28,6 +28,16 @@ const MAILDROP_READ_CAP: usize = 4 << 20;
 /// that owns the queue, never from the line: a worker cannot forge
 /// a message from another name.
 ///
+/// Known limit, stated because the code does not close it: the claim is removed
+/// only once the whole batch has been delivered, and no per-line progress is
+/// persisted. A drain killed (SIGKILL, Ctrl-C) between delivering a line and
+/// dropping its claim therefore leaves a claim that still holds lines already
+/// delivered; `reclaim_stale_draining` folds that claim back into the queue and
+/// the next pass delivers those lines again. The failure paths below prefer loss
+/// to duplication for exactly this reason (see `recover_after_failed_publish`),
+/// but a kill cannot run them. Closing the window needs a journalled delivered
+/// offset, which this format does not have.
+///
 /// Work per pass is bounded: at most [`MAILDROP_READ_CAP`] bytes are parsed at
 /// a time, an unterminated line longer than that is skipped instead of
 /// wedging the queue, and a queue past [`MAILDROP_MAX`] is ignored entirely.
@@ -127,9 +137,16 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         if let Some(dir) = path.parent() {
             reclaim_when_dir_changed(root, dir);
         }
+        // Re-stat: the reclaim above may have just folded a stale claim into
+        // this queue, and the length decides whether it is deliverable. The
+        // `stat` from before the reclaim is stale by construction.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
         if meta.len() > MAILDROP_MAX {
             warn_once(
                 &path,
+                "queue-past-limit",
                 &format!(
                     "ignoring {} ({} bytes): past the {} byte maildrop limit",
                     display_safe(&path.display().to_string(), false),
@@ -150,11 +167,29 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             std::process::id(),
             index
         ));
+        // A claim left at this exact name by an earlier pass of this process
+        // (a fold-back that failed, e.g. on a read-only sandbox) must not be
+        // destroyed by the rename below: `reclaim_stale_draining` will not
+        // touch it while our own pid is alive and it is younger than the stale
+        // age, so nobody else can rescue it. Fold it into the queue first -- its
+        // lines predate this batch -- and skip the pass when that fails.
+        if fs::symlink_metadata(&claimed).is_ok() && !publish_claim(&claimed, &path) {
+            warn_once_loss(
+                &claimed,
+                "claim-clobber",
+                &format!(
+                    "a previous claim for `{}` would be overwritten and could not be folded back; this pass is skipped",
+                    display_safe(&worker.name, false)
+                ),
+            );
+            continue;
+        }
         if fs::rename(&path, &claimed).is_err() {
             // A persistent failure (a read-only directory) would otherwise
             // strand the queue forever with no trace: warn once per path.
             warn_once(
                 &path,
+                "claim-failed",
                 &format!(
                     "could not claim `{}` for draining; it stays queued",
                     display_safe(&path.display().to_string(), false)
@@ -166,6 +201,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             let _ = keep_undelivered(&claimed, &path);
             warn_once(
                 &path,
+                "claim-open",
                 &format!(
                     "could not open claimed queue `{}`; it stays queued",
                     display_safe(&path.display().to_string(), false)
@@ -177,6 +213,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             let _ = keep_undelivered(&claimed, &path);
             warn_once(
                 &path,
+                "claim-stat",
                 &format!(
                     "could not stat claimed queue `{}`; it stays queued",
                     display_safe(&path.display().to_string(), false)
@@ -221,6 +258,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             let _ = keep_undelivered(&claimed, &path);
             warn_once(
                 &path,
+                "requeue-tmp",
                 &format!(
                     "could not create a requeue file for `{}`; it stays queued",
                     display_safe(&worker.name, false)
@@ -292,7 +330,18 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
                         oversized += 1;
                         continue;
                     }
-                    None => break,
+                    None => {
+                        // EOF inside a line longer than the cap: it can never
+                        // be parsed. Skipping it to the end is the only way the
+                        // queue ever shrinks -- leaving `offset` and
+                        // `read_tail` alone copied the same 4 MiB back into the
+                        // requeue file on every pass, for ever, with no count
+                        // and no warning.
+                        offset = size;
+                        oversized += 1;
+                        read_tail = false;
+                        break;
+                    }
                 }
             }
             for raw in buffer[..complete].split_inclusive(|b| *b == b'\n') {
@@ -312,19 +361,33 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
                     // The recipient may live outside this partial slice: keep
                     // the line queued for the pass that holds it.
                     requeue_bytes(&mut requeue_file, &mut requeued, raw);
-                } else if delivered_bytes.get(to.as_str()).is_some_and(|seen| {
-                    *seen + raw.len() as u64 > crate::messages::append::MESSAGE_LOG_MAX
-                }) {
-                    // This recipient's log would rotate a second time in this
-                    // pass, overwriting `.1` and losing lines delivered earlier
-                    // in the same pass: requeue the line for the next pass.
-                    requeue_bytes(&mut requeue_file, &mut requeued, raw);
-                } else if append_to(root, &to, &worker.name, &text).is_ok() {
-                    *delivered_bytes.entry(to).or_insert(0) += raw.len() as u64;
-                    delivered += 1;
-                    delivered_here += 1;
                 } else {
-                    requeue_bytes(&mut requeue_file, &mut requeued, raw);
+                    // Budget the bytes this line will actually occupy in the
+                    // log, not the bytes it occupies in the queue. The queued
+                    // line carries only `to` and `text`; the recorded one
+                    // (`messages::line`) adds `kind`, `ts` and `from`, up to ~3x
+                    // longer. Counting `raw` under-counted the rotation budget
+                    // by the same factor and let one pass rotate a recipient's
+                    // log twice, overwriting `.1` and losing the earlier lines.
+                    let written = u64::try_from(crate::messages::line(&to, &worker.name, &text).len())
+                        .unwrap_or(u64::MAX)
+                        + 1;
+                    if delivered_bytes
+                        .get(to.as_str())
+                        .is_some_and(|seen| *seen + written > crate::messages::append::MESSAGE_LOG_MAX)
+                    {
+                        // This recipient's log would rotate a second time in
+                        // this pass, overwriting `.1` and losing lines
+                        // delivered earlier in the same pass: requeue the line
+                        // for the next pass.
+                        requeue_bytes(&mut requeue_file, &mut requeued, raw);
+                    } else if append_to(root, &to, &worker.name, &text).is_ok() {
+                        *delivered_bytes.entry(to).or_insert(0) += written;
+                        delivered += 1;
+                        delivered_here += 1;
+                    } else {
+                        requeue_bytes(&mut requeue_file, &mut requeued, raw);
+                    }
                 }
             }
             if !requeued {
@@ -351,13 +414,17 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             }
         }
         if dropped > 0 || oversized > 0 {
-            crate::log::warning(
-                "messages",
+            // Name the queue as well as the worker: without it this was the one
+            // loss path in the module with no path in the log line, so nothing
+            // said which `MESSAGES.jsonl` the lines disappeared from.
+            warn_once_loss(
+                &path,
+                "dropped-lines",
                 &format!(
                     "dropped {} undeliverable and {} oversized line(s) from `{}`",
                     dropped,
                     oversized,
-                    display_safe(&worker.name, false)
+                    display_safe(&path.display().to_string(), false)
                 ),
             );
         }

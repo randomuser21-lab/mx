@@ -24,7 +24,23 @@ pub(crate) fn forget(root: &Path, name: &str) -> Result<(), String> {
             )),
         }
     };
-    ignore_missing(&cursor_path(root, name), "messages cursor")?;
+    // Every removal runs even after one fails: `kill --forget` drops the record
+    // before it gets here, so an early return on, say, an `EISDIR` log would
+    // leave the rest of the purge -- including up to 8 MiB of `.1` -- behind
+    // with nothing left to retry from. The first real error is reported at the
+    // end, so the caller still sees that the purge was incomplete.
+    let mut first_error: Option<String> = None;
+    fn take(first: &mut Option<String>, result: Result<(), String>) {
+        if first.is_none() {
+            if let Err(e) = result {
+                *first = Some(e);
+            }
+        }
+    }
+    take(
+        &mut first_error,
+        ignore_missing(&cursor_path(root, name), "messages cursor"),
+    );
     // Every named reader's cursor (and lock file) goes too: a successor
     // reusing the name must not inherit any reader's old position.
     let prefix = format!("{}.messages.", registry::file_stem(name));
@@ -37,21 +53,43 @@ pub(crate) fn forget(root: &Path, name: &str) -> Result<(), String> {
             if file_name.starts_with(&prefix)
                 && (file_name.ends_with(".cursor") || file_name.ends_with(".cursor.lock"))
             {
-                ignore_missing(&entry.path(), "messages cursor")?;
+                take(
+                    &mut first_error,
+                    ignore_missing(&entry.path(), "messages cursor"),
+                );
             }
         }
     }
-    ignore_missing(&log_path(root, name), "messages log")?;
+    take(
+        &mut first_error,
+        ignore_missing(&log_path(root, name), "messages log"),
+    );
     // The rotated tail is host state too, up to `MESSAGE_LOG_MAX` of it:
     // forgetting a worker that ever filled its log would otherwise leave the
     // whole `.1` behind, unbounded disk growth per forgotten worker.
-    ignore_missing(&rotated_log_path(root, name), "rotated messages log")?;
-    Ok(())
+    take(
+        &mut first_error,
+        ignore_missing(&rotated_log_path(root, name), "rotated messages log"),
+    );
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// True when the worker has a message log, even an empty one.
+///
+/// `symlink_metadata`, not `is_file` (which follows symlinks), for parity with
+/// [`crate::inbox::has_outbox`] and with the reader's own refusal: a planted
+/// symlink must not report `true` here while `read_channel_pending` refuses it.
+/// Otherwise `mx worker messages --all` counted such a worker as having a log,
+/// then aborted the whole listing on the reader's error, where `mx worker inbox
+/// --all` simply skips the same shape.
 pub(crate) fn has_log(root: &Path, name: &str) -> bool {
-    log_path(root, name).is_file()
+    match fs::symlink_metadata(log_path(root, name)) {
+        Ok(meta) => meta.file_type().is_file(),
+        Err(_) => false,
+    }
 }
 
 /// Append one delivered message to the worker's log.
@@ -66,7 +104,11 @@ pub(crate) fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<
     };
     // A worker that cannot write the shared workers directory queues the
     // message beside its own OUTBOX instead; the host drains the queue on
-    // refresh, so a queued line is a pending delivery, not a failure.
+    // refresh, so a queued line is a pending delivery, not a failure. The queue
+    // belongs to the *sender*, so a send with no resolvable sender (the bare
+    // CLI, with no worker record behind its identity) has nowhere to queue: the
+    // first error is returned and `worker::send_as` logs it, which means the
+    // message landed but the log has no record of it.
     let worker = if from.trim().is_empty() {
         // The bare CLI names no sender; the caller's own identity decides
         // which queue is writable.
@@ -156,6 +198,19 @@ mod tests {
         let outcome = read_now(&root, &w);
         assert_eq!(outcome.lines.len(), 1, "{:?}", outcome.lines);
         assert_eq!(fields(&outcome.lines[0])["text"], "\"after rotate\"");
+    }
+
+    /// A planted symlink at the log path is not a log: `has_log` refuses it the
+    /// way `inbox::has_outbox` does, so `mx worker messages --all` skips that
+    /// worker instead of aborting the whole listing on the reader's refusal.
+    #[test]
+    fn has_log_refuses_a_symlinked_log() {
+        let root = temp_root("has-log-symlink");
+        let target = root.join("elsewhere.jsonl");
+        fs::write(&target, "{\"kind\":\"message\"}\n").unwrap();
+        std::os::unix::fs::symlink(&target, log_path(&root, "kid")).unwrap();
+        assert!(!has_log(&root, "kid"));
+        assert!(!has_log(&root, "absent"));
     }
 
     #[test]

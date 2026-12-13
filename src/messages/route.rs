@@ -3,15 +3,22 @@
 use crate::registry;
 use std::path::Path;
 
-/// Warn about one path at most once per process until the 256-entry cache
-/// resets: the dashboard drains on every refresh, and a permanent condition
-/// must not spam the log. Past `WARNED_MAX` distinct paths the set clears, so
-/// a repeat warning can reappear (bounded, rare).
-pub(crate) fn warn_once(path: &Path, message: &str) {
+/// Warn about one (path, cause) at most once per process until the 256-entry
+/// cache resets: the dashboard drains on every refresh, and a permanent
+/// condition must not spam the log. Past `WARNED_MAX` distinct entries the set
+/// clears, so a repeat warning can reappear (bounded, rare).
+///
+/// The cause is part of the key: the drain uses this for several distinct
+/// conditions on the same queue path (a non-regular queue, a claim that will
+/// not take, a requeue that will not publish), and keying on the path alone
+/// silenced every one of them after the first, including the ones that mean
+/// lines are stuck.
+pub(crate) fn warn_once(path: &Path, cause: &'static str, message: &str) {
     use std::cell::RefCell;
     use std::collections::HashSet;
     thread_local! {
-        static WARNED: RefCell<HashSet<std::path::PathBuf>> = RefCell::new(HashSet::new());
+        static WARNED: RefCell<HashSet<(std::path::PathBuf, &'static str)>> =
+            RefCell::new(HashSet::new());
     }
     // The dashboard drains on every refresh, so the set would otherwise grow
     // for the life of the process, one entry per path ever seen. Cap it and
@@ -23,7 +30,7 @@ pub(crate) fn warn_once(path: &Path, message: &str) {
         if seen.len() >= WARNED_MAX {
             seen.clear();
         }
-        seen.insert(path.to_path_buf())
+        seen.insert((path.to_path_buf(), cause))
     });
     if first {
         crate::log::warning("messages", message);
