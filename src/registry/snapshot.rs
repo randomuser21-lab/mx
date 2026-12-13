@@ -326,6 +326,8 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
     // Ranked records are deduplicated by name below, which keeps the previous
     // copy of a name only when the copy just ranked higher.
     let mut ranked: Vec<((u8, u8, u64), usize)> = Vec::new();
+    let mut ranked_slots: HashSet<usize> = HashSet::new();
+    let mut duplicate_slot = false;
     for (index, dir) in dirs.iter().enumerate() {
         if !dir.exists() {
             continue;
@@ -433,6 +435,16 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
                 parsed_new.push(Some(parsed));
             }
             let at = chosen.expect("a record is either reused or just parsed");
+            // Two files for one name (workers/ + a legacy copy, or the fork
+            // RG-04 prevents) both rank onto the *same* slot through the reuse
+            // key, so `ranked.len() == total` no longer proves every slot's file
+            // is still on disk: it can hide a slot whose file was deleted
+            // behind a duplicate that pushed a second rank. The steady path
+            // below emits every slot unchecked, so a duplicate has to send the
+            // pass down the general path, which drops the vanished one.
+            if !ranked_slots.insert(at) {
+                duplicate_slot = true;
+            }
             let updated = if at < frozen {
                 slots[at].as_ref().expect("a filled slot").updated
             } else {
@@ -462,7 +474,7 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
     // second time on every 2 s refresh. A vanished file or a parsed record
     // falls through to the general path, which is also what a duplicate name
     // needs.
-    let steady = total == frozen && ranked.len() == total;
+    let steady = total == frozen && ranked.len() == total && !duplicate_slot;
     let mut workers: Vec<Worker> = if steady {
         slots
             .into_iter()

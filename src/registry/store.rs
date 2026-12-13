@@ -1,4 +1,4 @@
-use super::lock::{ensure_state, legacy_agents_dir, lock, workers_dir};
+use super::lock::{legacy_agents_dir, lock, workers_dir};
 use super::record::Worker;
 use super::record_io::{file_stem, read_worker};
 use super::snapshot::list;
@@ -49,8 +49,8 @@ pub(crate) fn find_with_listing(
 /// directories: a create/delete/rename in either directory changes the
 /// stamp and forces one rebuild, while a content rewrite (which cannot
 /// move a record) leaves the index valid. `save` refreshes the stamp
-/// after writing a canonical record, so a bulk creation costs one scan
-/// total instead of one per record.
+/// after every write, canonical or legacy, so a bulk creation costs one
+/// scan total instead of one per record.
 fn save_path(root: &Path, name: &str) -> PathBuf {
     let canonical = workers_dir(root).join(format!("{}.json", file_stem(name)));
     if read_worker(&canonical).is_ok_and(|live| &*live.name == name) {
@@ -118,16 +118,23 @@ fn indexed_record_path(root: &Path, name: &str) -> Option<PathBuf> {
     })
 }
 
-/// Record a canonical write in the index and refresh its stamp, so the
-/// next save in this process resolves from memory. Best-effort: a failed
-/// write leaves the index for the scan on the next miss to rebuild.
-fn index_canonical_write(root: &Path, name: &str, path: &Path) {
+/// Record a write in the index and refresh its stamp, so the next save in this
+/// process resolves from memory instead of re-scanning.
+///
+/// Only an index that was actually *built* is updated. Creating an empty one
+/// here was a fork: the entry carries a stamp taken after the write but no map,
+/// and `indexed_record_path` trusts a current stamp, so every later lookup
+/// answered "no file for this name" — and `save_path` fell back to the
+/// canonical path for a worker whose real record is legacy or renamed, writing
+/// the second copy RG-04 exists to prevent. Without an entry, the next lookup
+/// sees a miss and scans. Best-effort: a failed write leaves the index for that
+/// scan to rebuild.
+fn index_write(root: &Path, name: &str, path: &Path) {
     DIR_INDEX.with(|index| {
         let mut index = index.borrow_mut();
-        let entry = index.entry(root.to_path_buf()).or_insert_with(|| DirIndex {
-            stamp: dirs_stamp(root),
-            paths: HashMap::new(),
-        });
+        let Some(entry) = index.get_mut(root) else {
+            return;
+        };
         entry.paths.insert(name.to_string(), path.to_path_buf());
         entry.stamp = dirs_stamp(root);
     });
@@ -139,16 +146,17 @@ pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
     // `save` it back can still clobber each other (a concurrent kill lost to a
     // stale error/denied write). A caller that read-checks-writes must hold
     // [`lock`] across the `find`+`save`, or use [`update`], which does.
+    // `lock` already runs `ensure_state`, which creates the record directories
+    // and keeps the state directory hygienic: calling it a second time made
+    // every save pay for the same `ensure_dir` twice.
     let _lock = lock(root)?;
-    ensure_state(root)?;
     // RG-04: a legacy/renamed record is rewritten at its real path, not
     // forked onto the canonical one (see `save_path`).
-    let canonical = workers_dir(root).join(format!("{}.json", file_stem(&worker.name)));
     let path = save_path(root, &worker.name);
     let text = to_json(worker);
     let written = atomic_write(&path, &text);
-    if written.is_ok() && path == canonical {
-        index_canonical_write(root, &worker.name, &path);
+    if written.is_ok() {
+        index_write(root, &worker.name, &path);
     }
     written.map_err(|e| {
         format!(

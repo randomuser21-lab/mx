@@ -283,3 +283,32 @@ fn a_corrupt_record_warns_once_per_stamp() {
     let _third = list_snapshot(&root, Some(second)).unwrap();
     assert_eq!(corrupt_warning_count(), 2, "a new stamp re-warns");
 }
+
+/// A second file for one name (workers/ + a legacy copy) ranks onto the *same*
+/// slot, so `ranked.len() == total` stops proving that every slot's file is
+/// still on disk. When it hid a deleted record, the steady path emitted that
+/// dead record's row again on every pass, unchanged, as a ghost line.
+#[test]
+fn a_duplicate_name_never_resurrects_a_vanished_record_in_a_steady_pass() {
+    let root = TempRoot::new("regdupe");
+    ensure_state(&root).unwrap();
+    save(&root, &sample("alpha", 1)).unwrap();
+    save(&root, &sample("beta", 1)).unwrap();
+    let previous = list_snapshot(&root, None).unwrap();
+    assert_eq!(previous.workers.len(), 2);
+
+    // A legacy copy of `alpha` under a second file name, and beta's file gone.
+    let agents = legacy_agents_dir(&root);
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(agents.join("alpha-legacy.json"), to_json(&sample("alpha", 2))).unwrap();
+    std::fs::remove_file(workers_dir(&root).join(format!("{}.json", file_stem("beta")))).unwrap();
+
+    let listing = list_snapshot(&root, Some(previous)).unwrap();
+    let names: Vec<&str> = listing.workers.iter().map(|w| &*w.name).collect();
+    assert_eq!(
+        names,
+        vec!["alpha"],
+        "beta's file is gone, so its recycled slot must not be emitted"
+    );
+    assert!(!listing.steady, "a duplicate name sends the pass down the general path");
+}
