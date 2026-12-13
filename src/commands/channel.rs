@@ -392,16 +392,9 @@ fn print_inbox_lines(
 }
 
 /// `mx worker messages NAME`: read what callers messaged this worker, as
-<<<<<<< HEAD
-/// `worker::send_as` appended it to the message log. Same body as
-/// `mx worker inbox` apart from the labels and the reader: a stored cursor
-/// advances on a plain read, `--since` replays without consuming, `--reset`
-/// starts over.
-=======
 /// `worker::send_as` appended it to the message log. It shares the inbox's
 /// read: a stored cursor advances on a plain read, `--since` replays without
 /// consuming, `--reset` starts over.
->>>>>>> audit/tui
 pub(crate) fn cmd_messages(root: &Path, args: &[String]) -> Result<i32, String> {
     cmd_channel(Channel::Messages, root, args)
 }
