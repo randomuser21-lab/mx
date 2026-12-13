@@ -81,7 +81,8 @@ const fn flag(name: &'static str, takes_value: bool) -> Flag {
 }
 
 use crate::help::{
-    BACK_HELP, CONFIG_HELP, DASHBOARD_HELP, DOCTOR_HELP, FEEDBACK_HELP, HELP, HISTORY_HELP,
+    BACK_HELP, CONFIG_HELP, DASHBOARD_HELP, DOCS_HELP, DOCTOR_HELP, FEEDBACK_HELP, HELP,
+    HISTORY_HELP,
     INIT_HELP, INSTALL_HELP, LOCK_HELP, LOG_HELP, MASTER_HELP, MODELS_HELP, OBJECTIVE_HELP, ORCHESTRATOR_PROMPT_HELP, ORCHESTRATOR_SKILL_HELP, RESTORE_HELP, WORKER_HELP,
     WORKER_APPROVE_HELP, WORKER_BROADCAST_HELP, WORKER_CAPTURE_HELP, WORKER_CHILDREN_HELP,
     WORKER_INBOX_HELP, WORKER_KILL_HELP, WORKER_LIST_HELP, WORKER_MESSAGES_HELP, WORKER_OPEN_HELP,
@@ -742,6 +743,26 @@ pub(crate) const VERBS: &[Verb] = &[
         example: "mx history --lines 20",
         usage: &["history [--lines N] [--json] [--path]  global audit trail of every mx call"],
         page: HISTORY_HELP,
+        in_index: true,
+    },
+    Verb {
+        path: "docs",
+        aliases: &["doc"],
+        top_level_aliases: &[],
+        hidden_aliases: &[],
+        // `--docs` is the spelling the brief teaches (`mx --docs`), so it is
+        // accepted here too; it means the default topic. Declared rather than
+        // spelled in prose only, so the flag guards can see it.
+        flags: &[flag("--docs", false)],
+        takes_free_text: true,
+        fixed_positionals: 1,
+        one_line: "print the documentation compiled into mx",
+        example: "mx docs architecture",
+        usage: &[
+            "docs [TOPIC|all]  print the documentation compiled into mx",
+            "                  (agents | architecture | dev-workflow | sharp-edges)",
+        ],
+        page: DOCS_HELP,
         in_index: true,
     },
     Verb {

@@ -336,6 +336,28 @@ config.
   --path                      print the history file path only
 "#;
 
+pub(crate) const DOCS_HELP: &str = r"mx docs — print the documentation compiled into mx
+
+Usage:
+  mx docs [TOPIC|all]
+  mx --docs [TOPIC|all]     the same command, for a prompt that teaches a flag
+
+The text is baked into the binary, so it answers from any project, in a
+directory with no config and no mx state, and with no network. That is what
+makes it usable by a worker launched by mx: a worker sees only mx, not the
+repository the docs live in.
+
+  agents          how to drive mx: every command, the channels, the contracts
+  architecture    the module map, the data flow and where to change what
+  dev-workflow    the feature loop: worktree, forge, tests, cleanup
+  sharp-edges     the invariants that bite: tmux, statuses, slugs, placeholders
+  all             every topic, one after another
+
+With no topic it prints `agents`; `mx docs list` prints one line per topic.
+A topic that does not exist is refused with the list, never answered with an
+empty page.
+";
+
 pub(crate) const CONFIG_HELP: &str = r"mx config — show the project root, the config files and every harness
 
 Prints the project root, the project and global config.toml paths, the state
@@ -1280,6 +1302,7 @@ pub(crate) fn compiled_texts() -> Vec<(&'static str, &'static str)> {
         ("LOCK_HELP", LOCK_HELP),
         ("INIT_HELP", INIT_HELP),
         ("INSTALL_HELP", render(INSTALL_HELP)),
+        ("DOCS_HELP", DOCS_HELP),
         ("DOCTOR_HELP", DOCTOR_HELP),
         ("LOG_HELP", LOG_HELP),
         ("HISTORY_HELP", HISTORY_HELP),
@@ -1661,7 +1684,8 @@ mod tests {
             ("LOCK_HELP", LOCK_HELP),
             ("INIT_HELP", INIT_HELP),
             ("INSTALL_HELP", render(INSTALL_HELP)),
-            ("DOCTOR_HELP", DOCTOR_HELP),
+            ("DOCS_HELP", DOCS_HELP),
+        ("DOCTOR_HELP", DOCTOR_HELP),
             ("LOG_HELP", LOG_HELP),
             ("HISTORY_HELP", HISTORY_HELP),
             ("CONFIG_HELP", CONFIG_HELP),

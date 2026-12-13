@@ -113,6 +113,8 @@ fn the_brief_stays_a_pointer() {
     // The two things a worker cannot discover on its own stay: that mx exists,
     // and the one command that reports back to the parent.
     assert!(text.contains("mx --help"), "{text}");
+    // A worker sees only mx: the docs it points at are compiled in.
+    assert!(text.contains("mx --docs"), "{text}");
     assert!(text.contains("mx worker submit-result"), "{text}");
     // The rule belongs to the project block alone.
     assert!(!text.contains("subagent"), "{text}");

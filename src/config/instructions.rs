@@ -121,6 +121,11 @@ pub(crate) fn capability_cli_lines() -> Vec<String> {
     // The playbook is compiled into mx, so this pointer reaches every harness
     // through the brief and the project context file. A harness skill ID would
     // only work in OpenCode.
+    // The docs ship inside the binary, so this pointer reaches a worker in a
+    // project that has no checkout of mx and no network.
+    lines.push("- The docs are compiled in: `mx docs` prints the agents guide,".to_string());
+    lines.push("  `mx docs architecture` the module map, `mx docs sharp-edges` the".to_string());
+    lines.push("  invariants. They answer in any project, before the config loads.".to_string());
     lines.push(
         "- Before spawning your first worker, run `mx orchestrator-skill` to read".to_string(),
     );

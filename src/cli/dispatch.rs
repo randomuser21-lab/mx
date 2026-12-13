@@ -84,6 +84,11 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
         println!("mx {}", util::version());
         return Ok(0);
     }
+    // `mx --docs` is the spelling the brief teaches; `mx docs` is the same
+    // command with a topic argument. Both answer before anything loads.
+    if rest.first().is_some_and(|a| a == "--docs") {
+        return crate::docs::run(&rest[1..]);
+    }
     if rest.first().is_some_and(|a| a == "help") {
         return answer_help(&rest[1..]);
     }
@@ -127,6 +132,10 @@ fn dispatch_before_config(
             reject_extra_args(&rest[1..], "mx init")?;
             Ok(Some(cmd_init(root)?))
         }
+        // The docs are compiled into the binary, so they answer in a project
+        // with no config, no state directory and no checkout of this
+        // repository: a worker only has mx, and mx carries the text.
+        "docs" | "doc" => Ok(Some(crate::docs::run(&rest[1..])?)),
         // `mx config` answers for a config that will not load: it is the page a
         // reader opens to find out *which* file is broken, and the parse error
         // used to be the end of the command instead of its answer.

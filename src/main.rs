@@ -41,6 +41,7 @@ mod commands;
 mod config;
 mod dashboard;
 mod doc_refs;
+mod docs;
 mod feed;
 mod feedback;
 mod harness;

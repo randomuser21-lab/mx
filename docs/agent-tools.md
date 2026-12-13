@@ -140,6 +140,19 @@ or when a stream stopped early. Under `general.default_approve = true` nothing
 is launched: every member is recorded `pending` and listed in `created`, and the
 exit status is 0.
 
+## mx docs
+
+```
+mx docs [TOPIC|all]        # `mx --docs` is the same command
+```
+
+Prints the documentation compiled into the binary, so it answers from any
+project, in a directory with no config and no mx state, and with no network.
+Topics: `agents` (the default — this guide), `architecture` (the module map),
+`dev-workflow` (the feature loop) and `sharp-edges` (the invariants that bite).
+`mx docs list` prints one line per topic. A topic that does not exist is
+refused with the list, so a prompt can tell an agent to run it blind.
+
 ## mx worker list
 
 ```
@@ -511,7 +524,8 @@ nested `mx` call on the tmux server the worker was launched on.
 ### How the brief reaches the harness
 
 The spawn brief is deliberately a pointer, not a manual: one line that the mx
-system exists (`mx --help` in the shell), the shared objective when the worker
+system exists and where its text is (`mx --help`, and `mx --docs` for the
+documentation compiled into the binary), the shared objective when the worker
 has one, and the one completion line its parent reads back. The full rule —
 worker versus subagent, every verb and flag, the supervision playbook — is one
 command away, and the project block `mx install` writes carries the text a user

@@ -202,7 +202,8 @@ fn objective_block(vars: &Vars<'_>) -> String {
 /// `<!-- mx:begin -->` block `mx install omp` writes, and `MX_BRIEF` carries it
 /// only for a harness-side reader a user may add.
 ///
-/// It is deliberately a pointer, not a manual: one line that mx exists, the
+/// It is deliberately a pointer, not a manual: one line that mx exists and where
+/// its documentation is, the
 /// shared objective when the worker has one, and the completion line the parent
 /// reads back. Everything else (the verbs, their flags, the supervision
 /// playbook) is one shell command away (`mx --help`, `mx orchestrator-skill`),
@@ -213,7 +214,7 @@ fn objective_block(vars: &Vars<'_>) -> String {
 pub(crate) fn brief(vars: &Vars<'_>) -> String {
     let mut out = String::with_capacity(512);
     out.push_str(
-        "You can use the mx system as an orchestration harness; for more information\nrun `mx --help` in the shell.",
+        "You can use the mx system as an orchestration harness; for more information\nrun `mx --help`, or `mx --docs` for the docs compiled into this binary.",
     );
     let objective = objective_block(vars);
     if !objective.is_empty() {

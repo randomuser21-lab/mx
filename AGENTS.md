@@ -22,6 +22,9 @@ harness.
 - mx documents itself: `mx worker spawn --help` and
   `mx worker --help` print the exact options, so read them before
   working around a missing feature.
+- The docs are compiled in: `mx docs` prints the agents guide,
+  `mx docs architecture` the module map, `mx docs sharp-edges` the
+  invariants. They answer in any project, before the config loads.
 - Before spawning your first worker, run `mx orchestrator-skill` to read
   the supervision playbook (`mx orchestrator-skill --checklist` for the
   full reference). It ships inside mx, so it works in any harness.
