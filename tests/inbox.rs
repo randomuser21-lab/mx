@@ -74,10 +74,17 @@ fn inbox_reports_malformed_json_instead_of_failing() {
         out.contains("\"line\":2,\"json\":{\"kind\":\"ok\"}"),
         "{out}"
     );
-    // Human output names the problem instead of dropping the line.
+    // Human output names the problem instead of dropping the line. The read
+    // above already committed the cursor, so one more malformed line is queued
+    // for this pass: asserting on an empty read (as this did) proved nothing
+    // about the human path at all.
+    outbox_append(&p, "sloppy", "not json either\n");
     let (ok, out, err) = p.run(&["worker", "inbox", "sloppy"]);
     assert!(ok, "{err}");
-    assert!(out.is_empty(), "{out}");
+    assert!(
+        out.contains("invalid JSON: not json either"),
+        "the human path must name the malformed line: {out}"
+    );
 }
 
 /// A worker that never wrote anything is not an error; the JSON cursor is

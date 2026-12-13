@@ -283,9 +283,11 @@ fn a_send_from_a_worker_names_the_sender() {
 
 /// T4 (comm08/comm04): a message is data typed into the recipient pane,
 /// not keys for its TUI. ESC sequences and C0 controls (`^C`, `^U`, BEL,
-/// a lone CR) must be stripped before `send-keys -l`, so a minimally
-/// trusted sender (the `parent-only` preset is `message_parent` alone)
-/// cannot drive the parent harness terminal beyond prompt text.
+/// a lone CR) must be stripped before `send-keys -l`, so a sender cannot
+/// drive the recipient harness terminal beyond prompt text. (The
+/// `parent-only` preset that used to make a child this cheap to reach is
+/// gone with the tool allowlist; the sanitizer outlives it because the
+/// orchestrator's own CLI is not the only possible sender.)
 ///
 /// Red on the base by code reading: `send_as` checked only non-empty
 /// and `type_text` passed the text verbatim to `send-keys -l --`.

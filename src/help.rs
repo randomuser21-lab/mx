@@ -462,7 +462,7 @@ Usage:
   mx supervision                     alias
 
 Prints the playbook for supervising mx workers: one concern per worker,
-shallow lead hierarchy, least privilege at spawn, wait_workers instead of
+shallow lead hierarchy, least privilege at spawn, `mx worker wait` instead of
 polling, steering with messages and results read from the inbox. The text is
 compiled into mx, so it is available in every harness and every project,
 with no harness-specific skill file to install. `--checklist` prints the
@@ -668,7 +668,8 @@ Inside a worker, naming a worker outside its own subtree is refused as out of
 range, and a caller with no resolvable identity at all is an error.
 
 --json prints the same records as `mx worker list --json`. This is the read
-behind the message_children tool, and it is gated as message_children.
+behind `mx worker children`, and the subtree filter is what bounds it: naming a
+worker outside the caller's own subtree is refused.
 ";
 
 pub(crate) const WORKER_OPEN_HELP: &str = r"mx worker open — attach to the worker's tmux session
@@ -743,10 +744,10 @@ pub(crate) const WORKER_MESSAGES_HELP: &str = r#"mx worker messages — read wha
 Usage:
   mx worker messages [NAME] [--all] [--json] [--since CURSOR] [--reset]
 
-Every message `mx worker send` (and every mx messaging tool) delivers to a
+Every message `mx worker send` delivers to a
 worker is appended to <stem>.messages.jsonl in the workers directory of the
 project state directory, one JSON line per message:
-{"ts":..., "from":..., "to":..., "text":..., "kind":"message"}.
+{"kind":"message", "ts":..., "from":..., "to":..., "text":...}.
 This reads that log back. The cursor discipline is the inbox's, per reader
 and at-least-once: a plain read advances this reader's stored position
 (<stem>.messages.cursor for the legacy reader,
@@ -766,9 +767,9 @@ refused by name, with the names that are in range. The same combinations are
 refused as in the inbox: --since with --all, a name with --all, and --since
 with --reset.
 
-A failed send writes nothing: the log records deliveries, not intents. When run
-inside a worker, it is gated like read_worker (the `messages` arm of the
-CLI gate).
+A failed send writes nothing: the log records deliveries, not intents. There is
+no tool allowlist left in the product, so nothing gates the verb itself: what
+bounds a worker's reach is the subtree rule above, exactly as in the inbox.
 "#;
 
 pub(crate) const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — send one message to every live worker of a scope
@@ -784,7 +785,7 @@ alias on this verb (unlike `wait`, `list` and `spawn`): `-O` in option
 position is refused as an unknown option. The caller and its ancestors are never targets (run
 from a worker, its whole caller chain is excluded; the orchestrator's
 plain CLI, with no resolved caller name, excludes nothing). A scope that
-matches nothing is an error, matching wait_workers. Dead workers are
+matches nothing is an error, matching `mx worker wait`. Dead workers are
 reported as "NAME: not running" in the Failed list instead of being
 skipped. A lock failure, an incarnation change, or a text still parked in
 the composer after re-submit likewise lands in Failed:, not Delivered:.
@@ -792,7 +793,8 @@ The per-worker sends run concurrently (at most 8 at a time), so a
 wide fan-out does not pay the per-message Enter gap serially.
 
 The report is "Delivered to: ... Failed: ..."; exit code 1 when nothing was
-delivered. When run inside a worker, it is gated like message_objective.
+delivered. There is no tool allowlist left to gate the verb: the caller and its
+ancestors are excluded and nothing else is restricted.
 "#;
 
 pub(crate) const WORKER_STATUS_HELP: &str = r"mx worker status — read or update a worker's status
@@ -840,9 +842,9 @@ Usage:
 Appends one line to the worker's outbox
 (<dir>/sandbox/<name>/OUTBOX.jsonl) and sets the status: `--ok` (the default)
 sets `done`, `--fail` (or its alias `--error`) sets `error`. The parent reads it with
-`mx worker inbox NAME` (or the `read_worker` tool with `inbox: true`), whose
-cursor is per reader and at-least-once: a crash between delivery and commit
-replays a line for the same reader instead of losing it.
+`mx worker inbox NAME`, whose cursor is per reader and at-least-once: a crash
+between delivery and commit replays a line for the same reader instead of
+losing it.
 
 A long write-up belongs in a file: pass its path with --artifact (repeatable) so the
 line stays a short record your parent can read in one go.
