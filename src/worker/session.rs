@@ -288,7 +288,7 @@ pub(crate) fn deliver_task_by_keys(
     }
     // The blind burst covers the measured ~7 s window, but free-pi can keep
     // relaunching itself past it: the task then sits in the composer while mx
-    // reports a successful spawn and `wait_workers` never resolves. Recover
+    // reports a successful spawn and `mx worker wait` never resolves. Recover
     // the way an operator would - retype and submit once - but only when the
     // text is still visible on the input line.
     if kind.task_delivery() == crate::harness::TaskDelivery::Keys

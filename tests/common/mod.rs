@@ -616,41 +616,6 @@ impl Project {
         )
     }
 
-    /// Like `run_env`, but runs mx on a real pty (via `script`) so it has a
-    /// controlling terminal. Identity resolution matches the caller by its
-    /// controlling tty, so a test that exercises that path needs a pty; the
-    /// pty merges stderr into stdout, so callers check the combined output.
-    pub(crate) fn run_pty_env(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
-        let path = format!(
-            "{}:{}",
-            self.dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut inner = shell_quote(&mx().display().to_string());
-        for a in args {
-            inner.push(' ');
-            inner.push_str(&shell_quote(a));
-        }
-        let mut command = Command::new("script");
-        command
-            .args(["-qec", &inner, "/dev/null"])
-            .current_dir(&self.dir)
-            .env("PATH", path);
-        scrub_worker_env(&mut command);
-        command.env("MX_STATE_MODE", "local");
-        command.env("MX_STATE_HOME", self.dir.join("state-home"));
-        command.env("HOME", self.dir.join("test-home"));
-        for (key, value) in envs {
-            command.env(key, value);
-        }
-        let out = command.output().unwrap();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        )
-    }
-
     /// Like `run_env`, but in global state mode: the store lives under
     /// `state_home` (keyed by the project path) instead of `dir/.mx`.
     /// Used to prove the store survives the project folder being deleted.
@@ -721,37 +686,6 @@ impl Project {
             .collect();
         lines.push(format!("{session}\t{tty}"));
         fs::write(path, lines.join("\n") + "\n").unwrap();
-    }
-
-    /// Forget every per-session tty mapping.
-    pub(crate) fn clear_pane_ttys(&self) {
-        let _ = fs::remove_file(self.dir.join("pane-ttys"));
-    }
-
-    /// Like `run_env`, for the tests that need a custom environment
-    /// (`CODEX_HOME`, a fake agent dir) while still scrubbing every MX_*
-    /// variable mx would otherwise inherit from the shell running the suite.
-    pub(crate) fn run_extra(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
-        use std::process::Command as StdCommand;
-        let path = format!(
-            "{}:{}",
-            self.dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut command = StdCommand::new(mx());
-        command.args(args).current_dir(&self.dir).env("PATH", path);
-        scrub_worker_env(&mut command);
-        command.env("MX_STATE_MODE", "local");
-        command.env("MX_STATE_HOME", self.dir.join("state-home"));
-        for (key, value) in envs {
-            command.env(key, value);
-        }
-        let out = command.output().unwrap();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        )
     }
 
     /// Run mx with `input` on stdin and read it to EOF: the commands that

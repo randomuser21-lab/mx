@@ -218,13 +218,15 @@ fn kill_impl(
             // No record means no worker directory and no harness: a
             // custom-directory incarnation's outbox cannot be seeded at
             // EOF here (the recorded path does exactly that), but the
-            // name-keyed channel state and the per-worker Codex trust
-            // profile can still be purged by their derived names -- each
-            // is a no-op when absent and neither touches the user's shared
-            // config (LC-07/LC-10 limits).
+            // name-keyed channel state and the per-worker files an older mx
+            // wrote (the Codex trust profile, the Claude MCP json) can still
+            // be purged by their derived names -- each is a no-op when
+            // absent and none touches the user's shared config
+            // (LC-07/LC-10 limits).
             crate::inbox::remove_cursor(root, name)?;
             crate::messages::forget(root, name)?;
             crate::harness::builtins::codex::purge_codex_profile(root, name)?;
+            crate::harness::builtins::claude::purge_claude_mcp_config(root, name)?;
             set_approval_deadline(root, name, None)?;
             crate::registry::remove(root, name)?;
             return Ok(());
@@ -384,19 +386,34 @@ fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
     if kind.is_omp() {
         // Keep the transcript on plain kill so restart can resume it,
         // but a forgotten worker must not leak a conversation into a
-        // future worker that reuses the session name.
-        let _ = std::fs::remove_dir_all(crate::harness::omp_session_dir(root, &worker.session));
+        // future worker that reuses the session name. A failure here is
+        // reported, not swallowed: the record is already gone, so a silent
+        // survivor would never be mentioned again.
+        let dir = crate::harness::omp_session_dir(root, &worker.session);
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "worker forgotten, but cannot remove the transcript {}: {}",
+                    display_safe(&dir.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                ));
+            }
+        }
     }
     Ok(())
 }
 
 /// Purge exactly the per-worker files mx created for this one worker
-/// (LC-10): the Codex trust profile layer, derived from worker + root. The
-/// user's shared `~/.codex/config.toml` is never named here, let alone
-/// removed.
+/// (LC-10): the Codex trust profile layer and the Claude MCP json an older mx
+/// wrote, each derived from worker + root. The user's shared
+/// `~/.codex/config.toml` and project `.mcp.json` are never named here, let
+/// alone removed.
 fn purge_per_worker_files(root: &Path, worker: &Worker) -> Result<(), String> {
-    if crate::harness::from_name(&worker.harness).is_codex() {
+    let kind = crate::harness::from_name(&worker.harness);
+    if kind.is_codex() {
         crate::harness::builtins::codex::purge_codex_profile(root, &worker.name)?;
+    } else if kind.spec.name == "claude" {
+        crate::harness::builtins::claude::purge_claude_mcp_config(root, &worker.name)?;
     }
     Ok(())
 }

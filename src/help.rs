@@ -462,8 +462,8 @@ Usage:
   mx supervision                     alias
 
 Prints the playbook for supervising mx workers: one concern per worker,
-shallow lead hierarchy, least privilege at spawn, wait_workers instead of
-polling, steering with messages and results read from the inbox. The text is
+shallow lead hierarchy, a scoped wait instead of polling, steering with
+messages and results read from the inbox. The text is
 compiled into mx, so it is available in every harness and every project,
 with no harness-specific skill file to install. `--checklist` prints the
 deeper reference (delegation, failure recovery, anti-patterns).
@@ -597,8 +597,10 @@ never started are listed in "deferred" instead of blocking forever. A team that
 was never fully started exits 1.
 
 Budget values are positive integers: the CLI flags refuse a non-number
-outright, and in a spec file an absent, null, zero or otherwise
-non-positive-integer budget field is treated as unset for that field.
+outright, a budget field of another type in a spec file (a string, a bool) is
+refused by name, and an absent, null, zero or otherwise non-positive-integer
+budget field is treated as unset for that field. --stream-timeout is clamped
+to 1..86400 seconds.
 
 Every member is checked before the first tmux session starts, so a bad name, a
 repeated name, two names that map to the same session, an unknown harness fails
@@ -667,8 +669,7 @@ worker NAME when one is given.
 Inside a worker, naming a worker outside its own subtree is refused as out of
 range, and a caller with no resolvable identity at all is an error.
 
---json prints the same records as `mx worker list --json`. This is the read
-behind the message_children tool, and it is gated as message_children.
+--json prints the same records as `mx worker list --json`.
 ";
 
 pub(crate) const WORKER_OPEN_HELP: &str = r"mx worker open — attach to the worker's tmux session
@@ -766,9 +767,7 @@ refused by name, with the names that are in range. The same combinations are
 refused as in the inbox: --since with --all, a name with --all, and --since
 with --reset.
 
-A failed send writes nothing: the log records deliveries, not intents. When run
-inside a worker, it is gated like read_worker (the `messages` arm of the
-CLI gate).
+A failed send writes nothing: the log records deliveries, not intents.
 "#;
 
 pub(crate) const WORKER_BROADCAST_HELP: &str = r#"mx worker broadcast — send one message to every live worker of a scope
@@ -784,7 +783,7 @@ alias on this verb (unlike `wait`, `list` and `spawn`): `-O` in option
 position is refused as an unknown option. The caller and its ancestors are never targets (run
 from a worker, its whole caller chain is excluded; the orchestrator's
 plain CLI, with no resolved caller name, excludes nothing). A scope that
-matches nothing is an error, matching wait_workers. Dead workers are
+matches nothing is an error. Dead workers are
 reported as "NAME: not running" in the Failed list instead of being
 skipped. A lock failure, an incarnation change, or a text still parked in
 the composer after re-submit likewise lands in Failed:, not Delivered:.
@@ -792,7 +791,7 @@ The per-worker sends run concurrently (at most 8 at a time), so a
 wide fan-out does not pay the per-message Enter gap serially.
 
 The report is "Delivered to: ... Failed: ..."; exit code 1 when nothing was
-delivered. When run inside a worker, it is gated like message_objective.
+delivered.
 "#;
 
 pub(crate) const WORKER_STATUS_HELP: &str = r"mx worker status — read or update a worker's status
@@ -840,7 +839,7 @@ Usage:
 Appends one line to the worker's outbox
 (<dir>/sandbox/<name>/OUTBOX.jsonl) and sets the status: `--ok` (the default)
 sets `done`, `--fail` (or its alias `--error`) sets `error`. The parent reads it with
-`mx worker inbox NAME` (or the `read_worker` tool with `inbox: true`), whose
+`mx worker inbox NAME`, whose
 cursor is per reader and at-least-once: a crash between delivery and commit
 replays a line for the same reader instead of losing it.
 
@@ -919,7 +918,7 @@ A worker whose pane is alive and silent for three minutes, and whose tail
 names a cause that will not recover, ends the wait and is reported under
 errors: with its reason. It is never counted as finished, because its harness
 is still running. The report line is
-"finished: ... . pending: ... . errors: ... . statuses: ...".
+"finished: ... . pending: ... . errors: ... . pending_approval: ... . statuses: ...".
 
 A worker seen during the wait that is no longer there at the end — or
 that came back under a different incarnation (a restart under the same

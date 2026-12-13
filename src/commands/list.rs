@@ -89,9 +89,8 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
 }
 
 /// List the workers below a parent: the calling worker by default, or the one
-/// named on the command line. The native extensions use this instead of
-/// `mx worker list`, so a caller reading children does not need the
-/// broader `list_workers` capability.
+/// named on the command line. A caller reading children gets the subtree
+/// walk, not the full `mx worker list`.
 ///
 /// The walk is `worker::subtree_from`, so `mx worker children` answers the same at
 /// every depth as the rest of the tree commands.

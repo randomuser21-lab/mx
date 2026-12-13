@@ -35,7 +35,7 @@ every worker's context.
 
 ## While workers run
 
-- `wait_workers` with names or an `objective` / `parent` selector is the only
+- `mx worker wait` with names or an `objective` / `parent` selector is the only
       blocking primitive. A scoped wait ignores the idle-settle rule because a
       silent worker in a wave is usually still thinking.
 - Read results with `mx worker inbox`; the cursor is per reader

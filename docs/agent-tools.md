@@ -106,8 +106,11 @@ replayed by hand and a team written by hand can be handed back unchanged:
 
 Only `workers` is required, and each member needs `name` and `task`. A member
 may add `harness`, `model` and `memory_mb`; the top-level `harness` is the
-default for members that name none, and the three budget keys are the
-counterparts of `--max-in-flight`, `--memory-budget` and `--stream-timeout`.
+default for members that name none, and the three budget keys
+`max_in_flight`, `memory_budget_mb` and `stream_timeout_secs` are the
+counterparts of `--max-in-flight`, `--memory-budget` and `--stream-timeout`
+(`--stream-timeout` is clamped to 1..86400 seconds). A budget key of the wrong
+type is refused by name.
 A team is at most 12 members; a larger spec is refused before anything starts.
 
 Every member is validated *before* the first tmux session: a bad or repeated
@@ -220,8 +223,8 @@ worker, and on an error such as an unknown name or an empty scope.
 mx worker capture NAME [--lines|-n N] [--json]
 ```
 
-The worker's terminal: `NAME`, `SESSION`, `STATUS`, `TASK`, then the output.
-`--lines` defaults to 80. `remain-on-exit` keeps the pane after the harness
+The worker's terminal, printed as tmux shows it: the pane text and nothing
+else, so a caller never has to strip a header. `--lines` defaults to 80. `remain-on-exit` keeps the pane after the harness
 exits, so this still works on a finished worker and returns its final answer;
 text passes through the sanitising display path before it reaches the terminal.
 `--json` returns `name`, `session`, `status` and `output`.
