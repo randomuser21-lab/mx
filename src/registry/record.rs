@@ -5,12 +5,23 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-/// Every status a record may carry, in canonical order. `exited` is
-/// synthesized by refresh and never persisted; `pending` (approval) is set at
-/// spawn and never through a status write. This is the one definition of the
-/// vocabulary; every other list derives from it.
-pub(crate) const RECORD_STATUSES: &[&str] =
-    &["running", "waiting", "done", "error", "paused", "killed"];
+/// Every status a record may carry on disk, in canonical order (SPEC-01 §1).
+/// `pending` (approval) is set at spawn and only leaves through
+/// approve/deny/sweep; `denied` is written by deny and the approval sweep.
+/// `exited` is synthesized by refresh and never persisted, so it is not here
+/// but in [`KNOWN_STATUSES`]. This is the one definition of the persisted
+/// vocabulary: the transition matrix below and `mx worker status`'s reader
+/// both derive from it rather than recopying it.
+pub(crate) const RECORD_STATUSES: &[&str] = &[
+    "pending", "running", "waiting", "done", "error", "paused", "denied", "killed",
+];
+
+/// [`RECORD_STATUSES`] plus the one status this build synthesizes and never
+/// writes (`exited`, see `worker::refresh`). A record may be *read* with any of
+/// these, so the transition matrix accepts them as a `from`.
+pub(crate) const KNOWN_STATUSES: &[&str] = &[
+    "pending", "running", "waiting", "done", "error", "paused", "denied", "killed", "exited",
+];
 
 /// The statuses a worker may set itself: everything except `killed`, which is
 /// the record of a closed session and only `mx worker kill` may write it. The
@@ -21,10 +32,6 @@ pub(crate) const SETTABLE_STATUSES: &[&str] = &["running", "waiting", "done", "e
 /// (SPEC-01 §6): a new write path adds a
 /// variant here *and* a column to the spec §4 matrix in the same commit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-// SPEC-01 freezes the full via set; Refresh/Approve/Deny/Sweep/Kill are
-// exercised by unit tests and wired by their owning waves, not yet by
-// production callers in this one.
-#[allow(dead_code)]
 pub(crate) enum TransitionVia {
     /// `set_status` (CLI / dashboard / submit-result).
     Direct,
@@ -59,14 +66,10 @@ pub(crate) enum TransitionVia {
 /// `is_finished_status`) are deliberately not this function: they classify
 /// for refresh/restore/wait, they do not authorize a write.
 pub(crate) fn can_transition(from: &str, to: &str, via: TransitionVia) -> bool {
-    // Every status the system knows (SPEC-01 §1), and the persisted subset:
-    // `exited` is a refresh synthesis that never reaches disk.
-    const KNOWN: &[&str] = &[
-        "pending", "running", "waiting", "done", "error", "paused", "denied", "killed", "exited",
-    ];
-    const PERSISTED: &[&str] = &[
-        "pending", "running", "waiting", "done", "error", "paused", "denied", "killed",
-    ];
+    // The vocabulary is defined once, above: `KNOWN_STATUSES` is everything a
+    // record may be read with, `RECORD_STATUSES` the persisted subset.
+    const KNOWN: &[&str] = KNOWN_STATUSES;
+    const PERSISTED: &[&str] = RECORD_STATUSES;
     match via {
         TransitionVia::Direct | TransitionVia::Channel => {
             SETTABLE_STATUSES.contains(&to)
