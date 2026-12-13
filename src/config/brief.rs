@@ -159,9 +159,8 @@ MX_STATE_MODE=local.
     )
 }
 
-/// The objective lines of a brief, as one element of the brief array. Empty
-/// string when the worker belongs to no objective, so the brief keeps its
-/// shape without a dangling heading.
+/// The objective lines of a brief, or an empty string when the worker belongs
+/// to no objective, so the brief keeps its shape without a dangling heading.
 fn objective_block(vars: &Vars<'_>) -> String {
     if vars.objective.is_empty() {
         return String::new();
@@ -172,7 +171,7 @@ fn objective_block(vars: &Vars<'_>) -> String {
     let objective_path = crate::objective::dir(Path::new(vars.root))
         .join(format!("{}.md", crate::objective::slug(vars.objective)));
     let mut out = format!(
-        "- You share the objective `{}` with every other worker spawned for it.",
+        "You share the objective `{}` with every other worker spawned for it.",
         vars.objective
     );
     if vars.objective_text.is_empty() {
@@ -199,68 +198,32 @@ fn objective_block(vars: &Vars<'_>) -> String {
 
 /// The brief passed to every harness started by mx. Most harnesses receive it
 /// through `brief_args` (or a `{brief}` placeholder in `args`); OMP has no argv
-/// channel that does not mask `.omp/APPEND_SYSTEM.md`, so it reads the same
-/// capability text from the `<!-- mx:begin -->` block `mx install omp` writes,
-/// and `MX_BRIEF` carries it only for a harness-side reader a user may add. It
-/// introduces mx workers as an additional capability. The capability section
-/// comes from
-/// [`crate::config::instructions::capability_lines_for`], so the system prompt
-/// and the project context file cannot drift apart again.
+/// channel that does not mask `.omp/APPEND_SYSTEM.md`, so it reads the
+/// `<!-- mx:begin -->` block `mx install omp` writes, and `MX_BRIEF` carries it
+/// only for a harness-side reader a user may add.
+///
+/// It is deliberately a pointer, not a manual: one line that mx exists, the
+/// shared objective when the worker has one, and the completion line the parent
+/// reads back. Everything else (the verbs, their flags, the supervision
+/// playbook) is one shell command away (`mx --help`, `mx orchestrator-skill`),
+/// so carrying it in every worker's system prompt was paying for the same text
+/// on every spawn. The richer decision rule stays in the project instructions
+/// block ([`crate::config::instructions::instructions_body`]), which a user
+/// reads and edits on disk.
 pub(crate) fn brief(vars: &Vars<'_>) -> String {
-    let parent = if vars.parent.is_empty() {
-        "none (root)"
-    } else {
-        vars.parent
-    };
-    let orchestrator = if vars.orchestrator.is_empty() {
-        "unknown"
-    } else {
-        vars.orchestrator
-    };
-    // Build the brief into one pre-sized buffer, pushing a separating newline
-    // only between lines, instead of allocating ~50 `String`s and joining them.
-    let mut out = String::with_capacity(2048);
-    let mut first = true;
-    macro_rules! line {
-        ($text:expr) => {{
-            if !first {
-                out.push('\n');
-            }
-            out.push_str(&$text);
-            first = false;
-        }};
+    let mut out = String::with_capacity(512);
+    out.push_str(
+        "You can use the mx system as an orchestration harness; for more information\nrun `mx --help` in the shell.",
+    );
+    let objective = objective_block(vars);
+    if !objective.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&objective);
     }
-    line!(format!(
-        "You are mx worker {} working in {}.",
-        vars.name, vars.dir
-    ));
-    line!("");
-    // The capability section is one canonical text, shared with the project
-    // context file.
-    for l in super::instructions::capability_lines_for() {
-        line!(l);
-    }
-    line!(objective_block(vars));
     // One completion protocol for every worker: the line and the status write
-    // are one step.
-    line!("- Finish with mx worker submit-result --summary \"...\" [--files a,b] [--fail];");
-    line!("  it writes the line your parent reads and sets your status in one step.");
-    line!("  Your parent reads that line with `mx worker inbox NAME`. Delivery is");
-    line!("  at-least-once, never exactly-once: a crash between delivery and commit");
-    line!("  can replay a line, so a repeat is the same result, not a reason to");
-    line!("  drop it unread.");
-    line!("");
-    line!(format!(
-        "Project root: {}. mx state: {}",
-        vars.root,
-        crate::util::project_state_dir(Path::new(vars.root)).display()
-    ));
-    line!(format!("Working directory: {}.", vars.dir));
-    line!(format!(
-        "Parent: {}. Orchestrator session: {}.",
-        parent, orchestrator
-    ));
-    // Silence the unused-assignment warning on the macro's final `first = false`.
-    let _ = first;
+    // are one step, and the parent reads it with `mx worker inbox`.
+    out.push_str(
+        "\n\nFinish with `mx worker submit-result --summary \"...\"`; your parent\nreads that line with `mx worker inbox NAME`.",
+    );
     out
 }

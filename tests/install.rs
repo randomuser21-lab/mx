@@ -339,7 +339,7 @@ fn opencode_spawn_passes_the_task_in_argv_and_writes_no_config() {
     // `--session ses_<name>` pins the conversation; the fake tmux logs the
     // whole respawn command line. The brief is multi-line, so that command
     // wraps across log lines: assert the contiguous spans in the full log
-    // instead of one physical line. `--prompt 'You are mx worker oc` can
+    // instead of one physical line. `--prompt 'You can use the mx system` can
     // only come from the launch argv (the `MX_BRIEF` env copy has no
     // `--prompt` prefix), and `Your first task:` exists only in this
     // template, never in the bare brief.
@@ -353,10 +353,7 @@ fn opencode_spawn_passes_the_task_in_argv_and_writes_no_config() {
     assert!(command.contains("--prompt"), "{command}");
     assert!(!command.contains(" --model "), "{command}");
     let brief_at = normalized
-        .find(&format!(
-            "--prompt 'You are mx worker oc working in {}.",
-            p.dir.display()
-        ))
+        .find("--prompt 'You can use the mx system")
         .unwrap_or_else(|| panic!("brief not in --prompt argv: {logged}"));
     let task_at = normalized
         .find(&format!("Your first task:\n{task}"))

@@ -1,13 +1,14 @@
 //! The project instructions block `mx install <harness>` writes, and the
-//! capability text every surface renders.
+//! capability text the help pages render.
 //!
 //! A worker is steered through the mx CLI alone, so this text describes the
 //! verbs (`mx worker spawn|list|wait|inbox|submit-result`) and nothing else:
 //! there is no tool list, no server and no allowlist to advertise. The system
-//! brief ([`crate::config::brief`]) and the project context file both render the
-//! functions here, so those two cannot contradict each other. `mx init`'s
-//! orchestrator notes are prose of their own: they are written once and never
-//! regenerated, so an install cannot keep them in step with this file.
+//! brief ([`crate::config::brief`]) is a pointer to `mx --help` on purpose: it
+//! no longer repeats this text on every spawn, so the project context file is
+//! where the rule lives. `mx init`'s orchestrator notes are prose of their own:
+//! they are written once and never regenerated, so an install cannot keep them
+//! in step with this file.
 use std::path::{Path, PathBuf};
 
 use crate::util::{atomic_write, display_safe};
@@ -16,11 +17,7 @@ use crate::util::{atomic_write, display_safe};
 const INSTRUCTIONS_BEGIN: &str = "<!-- mx:begin -->";
 const INSTRUCTIONS_END: &str = "<!-- mx:end -->";
 
-/// Opening line of the canonical capability text.
-pub(crate) const CAPABILITY_TITLE: &str =
-    "mx workers (an extra capability, alongside your normal subagents):";
-
-/// The decision rule the brief and the project block both state.
+/// The decision rule the project block states.
 pub(crate) fn capability_rule_lines() -> Vec<String> {
     vec![
         "- A subagent is your harness's own helper: the harness runs it for a task".to_string(),
@@ -131,14 +128,6 @@ pub(crate) fn capability_cli_lines() -> Vec<String> {
         "  the supervision playbook (`mx orchestrator-skill --checklist` for the".to_string(),
     );
     lines.push("  full reference). It ships inside mx, so it works in any harness.".to_string());
-    lines
-}
-
-/// The complete canonical text.
-pub(crate) fn capability_lines_for() -> Vec<String> {
-    let mut lines = vec![CAPABILITY_TITLE.to_string()];
-    lines.extend(capability_rule_lines());
-    lines.extend(capability_cli_lines());
     lines
 }
 

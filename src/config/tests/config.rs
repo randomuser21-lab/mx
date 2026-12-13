@@ -120,14 +120,14 @@ fn brief_names_one_completion_protocol() {
     let text = brief(&vars);
     // One writer, one step: the outbox line and the status.
     assert!(
-        text.contains("Finish with mx worker submit-result"),
+        text.contains("Finish with `mx worker submit-result"),
         "brief was:\n{text}"
     );
     assert!(!text.contains("mx worker status done"), "{text}");
     assert!(!text.contains("set your status to done"), "{text}");
-    // The inbox contract is at-least-once, never "consumed after one read".
+    // The inbox contract is at-least-once, never "consumed after one read";
+    // the brief is too small to restate it, so it must not contradict it.
     assert!(!text.contains("then it is consumed"), "{text}");
-    assert!(text.contains("at-least-once"), "{text}");
     // No claim that `--help` advertises unimplemented capabilities: an
     // unimplemented flag is refused, not listed.
     assert!(!text.contains("not implemented"), "{text}");
@@ -148,15 +148,21 @@ fn brief_and_instructions_name_the_cli_verbs() {
     let vars = test_vars();
     let brief_text = brief(&vars);
     let instructions = orchestrator_instructions();
+    // The brief is a pointer, so it names only the commands a worker cannot
+    // work without: how to look mx up, and how to report back.
+    for command in ["mx worker submit-result", "mx worker inbox"] {
+        assert!(
+            brief_text.contains(command),
+            "{command} missing from brief"
+        );
+    }
+    // `mx worker spawn` belongs to the orchestrator's notes, not to a worker.
+    assert!(!brief_text.contains("mx worker spawn"), "{brief_text}");
     for command in [
         "mx worker spawn",
         "mx worker submit-result",
         "mx worker inbox",
     ] {
-        assert!(
-            brief_text.contains(command),
-            "{command} missing from brief"
-        );
         assert!(
             instructions.contains(command),
             "{command} missing from orchestrator instructions"

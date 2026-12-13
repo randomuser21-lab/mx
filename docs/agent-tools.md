@@ -504,8 +504,12 @@ nested `mx` call on the tmux server the worker was launched on.
 
 ### How the brief reaches the harness
 
-The spawn brief is the text that tells a worker it is an mx worker, who its
-parent is and how to finish; harnesses differ in where it can go.
+The spawn brief is deliberately a pointer, not a manual: one line that the mx
+system exists (`mx --help` in the shell), the shared objective when the worker
+has one, and the one completion line its parent reads back. The full rule —
+worker versus subagent, every verb and flag, the supervision playbook — is one
+command away, and the project block `mx install` writes carries the text a user
+edits. Harnesses differ in where the brief can go.
 
 | Harness | Brief channel | Task channel |
 |---|---|---|

@@ -74,7 +74,10 @@ fn the_harness_list_in_the_brief_comes_from_the_registry() {
 /// unnoticed.
 #[test]
 fn every_block_line_stays_inside_the_measure() {
-    for line in capability_lines_for() {
+    let block = capability_rule_lines()
+        .into_iter()
+        .chain(capability_cli_lines());
+    for line in block {
         assert!(
             line.chars().count() <= BLOCK_MAX_WIDTH,
             "{} columns: {line}",
@@ -90,11 +93,36 @@ fn every_block_line_stays_inside_the_measure() {
     }
 }
 
-/// The decision rule is the one thing every surface must state identically:
-/// the system brief and the project block. Wording them separately is what let
-/// them contradict each other.
+/// The system brief is a pointer now, and it stays one: everything it used to
+/// carry (the rule, the command list, the paths, the parent) is one shell
+/// command away, and repeating it on every spawn was the whole problem. This
+/// pins the size so the manual cannot creep back in.
 #[test]
-fn every_surface_states_the_same_rule() {
+fn the_brief_stays_a_pointer() {
+    let text = crate::config::brief(&vars());
+    assert!(
+        text.lines().count() <= 5,
+        "brief grew to {} lines:\n{text}",
+        text.lines().count()
+    );
+    assert!(
+        text.len() <= 320,
+        "brief grew to {} bytes:\n{text}",
+        text.len()
+    );
+    // The two things a worker cannot discover on its own stay: that mx exists,
+    // and the one command that reports back to the parent.
+    assert!(text.contains("mx --help"), "{text}");
+    assert!(text.contains("mx worker submit-result"), "{text}");
+    // The rule belongs to the project block alone.
+    assert!(!text.contains("subagent"), "{text}");
+}
+
+/// The decision rule lives in the project block, the one surface a user reads
+/// and edits on disk. It is rendered from the same functions the help pages
+/// use, so the block cannot describe a verb the parser does not accept.
+#[test]
+fn the_project_block_states_the_rule() {
     fn flatten(text: &str) -> String {
         let mut out = String::new();
         for raw in text.lines() {
@@ -111,18 +139,11 @@ fn every_surface_states_the_same_rule() {
         out
     }
     let rule = flatten(&capability_rule_lines().join("\n"));
-    for (surface, text) in [
-        (
-            "brief",
-            crate::config::brief(&vars()),
-        ),
-        ("project block", instructions_body()),
-    ] {
-        assert!(
-            flatten(&text).contains(&rule),
-            "{surface} does not state the canonical rule"
-        );
-    }
+    let text = instructions_body();
+    assert!(
+        flatten(&text).contains(&rule),
+        "the project block does not state the canonical rule"
+    );
     // The retired wording said the opposite of the rule ("built-in subagents
     // remain available" without a criterion). It is checked on every surface,
     // including the config `mx init` writes: that file is the first place a user
