@@ -58,12 +58,14 @@ Fixed since the audits:
   `spawn --open`) and pins that a refused attach is an error, not a silent
   success. The fake tmux had modelled that failure since it was written and
   nothing had ever set the knob.
-- **tests: tmux failures** (`e78dc2f`, and four more later). Six of the
-  nineteen branches now have a behavioural test: send, kill, capture, restart
-  and session setup each name what failed and leave the record matching what
-  tmux actually did. The session-setup case is the interesting one: mx kills the
-  session and fails the spawn rather than leaving an unconfigured pane with no
-  record — `remain-on-exit` and the identity environment are not cosmetic.
+- **tests: tmux failures.** Every branch mx can reach has a behavioural test
+  now (send, kill, capture, restart, session setup, session and pane probes,
+  respawn, paste, buffer cleanup, switch, attach, session name probe). Writing
+  the contract first was the point: the session setup one is not a warning —
+  mx kills the session and fails the spawn, because `remain-on-exit` and the
+  identity environment are not cosmetic — and `delete-buffer`, `display-message`
+  and the session-name probe must *not* take down the command they serve. The
+  one knob left, `KILL_SERVER`, models a verb this binary never runs.
 - **tests: JSON shapes.** `tests/json-shape.rs` parses every `--json` answer
   with a small structural JSON reader in `tests/common`, empty listings
   included. Substring assertions could not tell a key from the same characters
@@ -84,11 +86,8 @@ Fixed since the audits:
 
 Open, in the order the audits recommend:
 
-1. The architecture moves are done (M1–M5), and the test gaps that mattered are
-   closed. What is left is the long tail: thirteen more tmux failure branches
-   (each needs a decision about the contract it should enforce, which is where
-   the real cost is), and a parser↔table test, which needs a dry-run seam in the
-   dispatcher.
+1. The architecture moves are done (M1–M5), and the test gaps are closed. What
+   is left is a parser↔table test, which needs a dry-run seam in the dispatcher.
 2. `state` C6 (`remove_cursor` without the pair lock). **Deliberately not
    fixed**: every caller already holds the registry lock, and the reader takes
    the pair lock first, so adding it here would invert the documented order and

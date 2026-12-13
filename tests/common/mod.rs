@@ -66,7 +66,10 @@ pub(crate) fn scrub_worker_env(command: &mut Command) {
 /// `PASTE_BUFFER`, `LOAD_BUFFER`, `DELETE_BUFFER`, `KILL_SESSION`,
 /// `KILL_SERVER`, `SET_OPTION`, `SET_ENVIRONMENT`, `BIND_KEY`,
 /// `SWITCH_CLIENT`, `ATTACH_SESSION`, `DISPLAY_MESSAGE` (segment knobs also
-/// fire inside `;`-chained invocations). Older knobs keep their meaning:
+/// fire inside `;`-chained invocations). Every one of those is set by a test in
+/// `tests/tmux-failures.rs` or `tests/attach.rs` except `KILL_SERVER`: mx has no
+/// path that runs `kill-server` (sessions are killed one at a time), so the
+/// branch models a verb this binary never calls. Older knobs keep their meaning:
 /// `MX_FAKE_TMUX_FAIL`, `MX_FAKE_TMUX_REBOOT`, `MX_FAKE_PANE_DEAD` (now also
 /// the `-a` sweep), `MX_FAKE_PANE_TTY` (`1` = caller's tty, a `/dev/pts/N`
 /// value = that tty for every session; the per-session map wins),
