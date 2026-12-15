@@ -311,7 +311,7 @@ fn new_form_key(
         }
         Key::CtrlS | Key::Enter => (spawn_from_form(app, form), true),
         key @ (Key::Left | Key::Right | Key::Char('h' | 'l')) if form.focus == 1 => {
-            let n = app.pickable_harnesses().len();
+            let n = form.harnesses.len();
             if n > 0 {
                 // Left/h go back, right/l go forward; a disabled harness
                 // never appears, so the index always names a real target.
@@ -367,12 +367,10 @@ fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
         form.focus = 0;
         return None;
     }
-    let pickable = app.pickable_harnesses();
-    let Some(harness) = pickable.get(form.harness_idx) else {
+    let Some(harness) = form.harnesses.get(form.harness_idx).cloned() else {
         form.error = Some("No harness is configured.".to_string());
         return None;
     };
-    let harness = harness.name.clone();
     let task = form.task.text.trim().to_string();
     let model = form.model.text.trim().to_string();
     if !name

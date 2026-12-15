@@ -56,8 +56,11 @@ pub(super) fn draw_new_form(
         set_box_row(frame.rows_mut(), row, fw, x, w, line);
     };
 
-    let pickable = app.pickable_harnesses();
-    let Some(harness) = pickable.get(form.harness_idx) else {
+    let Some(harness) = form
+        .harnesses
+        .get(form.harness_idx)
+        .and_then(|name| app.cfg.harness(name))
+    else {
         let mut line = Line::new(inner);
         line.push(&[RED], "No harness is configured.");
         stamp(frame, y, line);
@@ -123,11 +126,7 @@ pub(super) fn draw_new_form(
     let info = match form.focus {
         1 => format!(
             "harnesses: {}",
-            pickable
-                .iter()
-                .map(|h| h.name.as_str())
-                .collect::<Vec<_>>()
-                .join(" / ")
+            form.harnesses.join(" / ")
         ),
         2 if harness.model_args.is_empty() => {
             "this harness takes no model on its command line (no model_args)".to_string()

@@ -93,26 +93,35 @@ pub(crate) fn refresh_statuses_full(
         }
         panes.insert(socket, by_session);
     }
+    // Session-name index over the pane snapshot: workers do not carry a
+    // pane id, and scanning every pane of the socket per worker was
+    // O(workers * panes) on each refresh tick. Keep the freshest pane when
+    // two rows share a session name (defensive, as before).
+    let pane_index: HashMap<String, HashMap<&str, &Pane>> = panes
+        .iter()
+        .map(|(socket, by)| {
+            let mut by_session: HashMap<&str, &Pane> = HashMap::with_capacity(by.len());
+            for ((session, _), pane) in by {
+                match by_session.get(session.as_str()) {
+                    Some(prev) if prev.activity >= pane.activity => {}
+                    _ => {
+                        by_session.insert(session.as_str(), pane);
+                    }
+                }
+            }
+            (socket.clone(), by_session)
+        })
+        .collect();
     let warning = tmux_warning;
     let now = crate::util::now_secs();
     for worker in workers.iter_mut() {
         let socket = socket_ref(worker);
         // Lookup stays by session: a worker's record does not carry a pane
         // id. Session names are unique per server, so one row matches in
-        // practice; if a snapshot ever carries more (defensive), the
-        // freshest activity stamp is the pane that is alive now.
-        let pane = panes.get(socket).and_then(|by| {
-            let mut best: Option<&Pane> = None;
-            for ((session, _), pane) in by {
-                if **session == *worker.session {
-                    best = match best {
-                        Some(prev) if prev.activity >= pane.activity => Some(prev),
-                        _ => Some(pane),
-                    };
-                }
-            }
-            best
-        });
+        // practice; the index kept the freshest activity stamp if not.
+        let pane = pane_index
+            .get(socket)
+            .and_then(|by| by.get(worker.session.as_ref()).copied());
         if unavailable.contains(socket) {
             // An unreachable tmux server is unknown, not exited.
             worker.health = Health::Unknown;

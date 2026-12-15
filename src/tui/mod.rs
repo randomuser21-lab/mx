@@ -224,6 +224,9 @@ pub(crate) struct NewAgentForm {
     pub(crate) name: Field,
     pub(crate) task: Field,
     pub(crate) harness_idx: usize,
+    /// Harness names the picker offers, computed once when the form opens so
+    /// painting the form does not walk PATH on every frame.
+    pub(crate) harnesses: Vec<String>,
     /// Model pinned on the harness command line, blank for its default.
     pub(crate) model: Field,
     pub(crate) focus: usize,
@@ -232,15 +235,18 @@ pub(crate) struct NewAgentForm {
 
 impl NewAgentForm {
     pub(crate) fn new(cfg: &Config) -> Self {
+        let harnesses: Vec<String> = cfg
+            .enabled_harnesses()
+            .map(|h| h.name.clone())
+            .collect();
         NewAgentForm {
             name: Field::new(""),
             task: Field::new(""),
-            harness_idx: cfg
-                .enabled_harnesses()
-                .collect::<Vec<_>>()
+            harness_idx: harnesses
                 .iter()
-                .position(|h| h.name == cfg.general.default_harness)
+                .position(|name| *name == cfg.general.default_harness)
                 .unwrap_or(0),
+            harnesses,
             model: Field::new(""),
             focus: 0,
             error: None,
@@ -251,11 +257,13 @@ impl NewAgentForm {
     /// ones the picker actually offers (installed and enabled).
     pub(crate) fn for_app(app: &App) -> Self {
         let pickable = app.pickable_harnesses();
+        let harnesses: Vec<String> = pickable.iter().map(|h| h.name.clone()).collect();
         let mut form = Self::new(&app.cfg);
-        form.harness_idx = pickable
+        form.harness_idx = harnesses
             .iter()
-            .position(|h| h.name == app.cfg.general.default_harness)
+            .position(|name| *name == app.cfg.general.default_harness)
             .unwrap_or(0);
+        form.harnesses = harnesses;
         form
     }
 }

@@ -7,17 +7,25 @@ impl Tmux {
         // capture-pane addresses a pane, so target the session's active pane;
         // `pane_target` is the shared checked builder (`=name:`).
         let target = Tmux::pane_target(session)?;
-        self.capture_target(&target, lines)
+        self.capture_target(&target, lines, false)
     }
 
     /// `capture` addressed to one pane by its immutable `pane_id`
     /// (`%N`) instead of a session's active pane, so a composer check
-    /// reads the incarnation the caller located, not a successor.
+    /// reads the incarnation the caller located, not a successor. The
+    /// parked-task recovery probes both screens on purpose (the composer can
+    /// paint the alternate while the primary is non-empty), so this path keeps
+    /// the unconditional alternate probe.
     pub(crate) fn capture_pane(&self, pane_id: &str, lines: usize) -> Result<String, String> {
-        self.capture_target(pane_id, lines)
+        self.capture_target(pane_id, lines, true)
     }
 
-    fn capture_target(&self, target: &str, lines: usize) -> Result<String, String> {
+    fn capture_target(
+        &self,
+        target: &str,
+        lines: usize,
+        always_probe_alternate: bool,
+    ) -> Result<String, String> {
         let start = format!("-{}", lines.max(1));
         // The primary screen and the alternate screen each hold content the
         // other may lack: a full-screen harness paints the alternate while the
@@ -29,7 +37,16 @@ impl Tmux {
         // an error surfaces only when both probes fail.
         let plain =
             self.capture_probe(vec!["capture-pane", "-p", "-J", "-t", &target, "-S", &start]);
-        let alternate = self.capture_probe(vec!["capture-pane", "-p", "-J", "-t", &target, "-a"]);
+        // Only pay for the alternate-screen probe when the primary is blank
+        // or failed: a non-empty primary always wins in `choose_capture`, so
+        // probing `-a` unconditionally doubled every capture on the hot path.
+        let needs_alternate = always_probe_alternate
+            || !matches!(&plain, Ok(text) if !text.trim().is_empty());
+        let alternate = if needs_alternate {
+            self.capture_probe(vec!["capture-pane", "-p", "-J", "-t", &target, "-a"])
+        } else {
+            Err(String::new())
+        };
         let text = Self::choose_capture(plain, alternate)?;
         // `-S -N` is a scrollback *offset*: tmux returns N lines of history
         // plus the whole visible screen, so `--lines 3` printed six and
@@ -44,10 +61,24 @@ impl Tmux {
     /// already relies on).
     fn tail_lines(text: &str, lines: usize) -> String {
         let keep = lines.max(1);
-        let all: Vec<&str> = text.lines().collect();
-        let from = all.len().saturating_sub(keep);
-        let mut out = all[from..].join("\n");
-        if !out.is_empty() {
+        // Walk backwards only far enough for the kept tail instead of
+        // collecting every line of a large capture into a Vec.
+        let mut start = text.len();
+        let mut seen = 0usize;
+        for (idx, _) in text.char_indices().rev() {
+            if text.as_bytes()[idx] == b'\n' && idx + 1 < text.len() {
+                seen += 1;
+                if seen == keep {
+                    start = idx + 1;
+                    break;
+                }
+            }
+        }
+        if seen < keep {
+            start = 0;
+        }
+        let mut out = text[start..].to_string();
+        if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
         out
