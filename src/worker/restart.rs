@@ -196,7 +196,7 @@ fn preflight_restart_launch(
         ));
     }
     let dir = resolve_working_dir(&candidate.dir)?;
-    let harness = resolve_harness(cfg, &candidate.harness, &candidate.model)?;
+    let harness = resolve_harness(cfg, &candidate.harness, &candidate.model, root)?;
     let kind = crate::harness::from_name(&harness.name);
     // The exact request `respawn_record` will hand to `spawn`: a
     // resumed conversation already contains the original task, except

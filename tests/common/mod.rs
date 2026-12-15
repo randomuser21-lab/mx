@@ -637,6 +637,33 @@ impl Project {
         command.args(args).current_dir(&self.dir).env("PATH", path);
         scrub_worker_env(&mut command);
         command.env("MX_STATE_HOME", state_home);
+        // Isolate HOME/XDG from the developer's real ones too: global mode
+        // loads the global config from there, and the tests below must not
+        // depend on what is installed on this machine. The isolated home
+        // carries a harmless `echo` harness so spawn preflight succeeds; an
+        // explicit env entry still wins over these defaults.
+        let home = state_home.join("test-home");
+        let xdg = home.join(".config");
+        let config = xdg.join("mx/config.toml");
+        if !config.exists() {
+            fs::create_dir_all(config.parent().unwrap()).unwrap();
+            fs::write(
+                &config,
+                r#"
+[general]
+default_harness = "claude"
+session_prefix = "mx-"
+status_hint = false
+
+[harnesses.claude]
+command = "echo"
+prompt = "{task}"
+"#,
+            )
+            .unwrap();
+        }
+        command.env("HOME", &home);
+        command.env("XDG_CONFIG_HOME", &xdg);
         for (key, value) in envs {
             command.env(key, value);
         }

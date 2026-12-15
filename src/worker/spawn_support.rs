@@ -163,12 +163,52 @@ pub(crate) fn resolve_working_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-/// Resolve the harness and reject a model request it cannot carry on its
-/// command line.
+/// Refuse a harness whose executable is not installed on this machine.
+///
+/// Checked before any record is written, session created or live harness
+/// stopped, so a missing binary fails at preflight with an actionable message
+/// instead of leaving an empty tmux pane behind. A harness name that only
+/// exists in config is not enough: opening it must actually run something.
+pub(crate) fn ensure_harness_installed(
+    cfg: &Config,
+    harness: &crate::config::Harness,
+    root: &Path,
+) -> Result<(), String> {
+    let Some(binary) = harness_binary(harness, root) else {
+        return Err(format!(
+            "harness `{}` has no command configured; set command = \"...\" in its [harnesses.{}] table",
+            display_safe(&harness.name, false),
+            display_safe(&harness.name, false)
+        ));
+    };
+    if crate::util::which(&binary).is_some() {
+        return Ok(());
+    }
+    let installed: Vec<String> = cfg
+        .enabled_harnesses()
+        .filter(|h| harness_binary(h, root).is_some_and(|b| crate::util::which(&b).is_some()))
+        .map(|h| display_safe(&h.name, false))
+        .collect();
+    let available = if installed.is_empty() {
+        "none configured".to_string()
+    } else {
+        installed.join(", ")
+    };
+    Err(format!(
+        "harness `{}` is not installed: `{}` was not found on PATH (installed: {}); install it or pass --harness",
+        display_safe(&harness.name, false),
+        display_safe(&binary, false),
+        display_safe(&available, false)
+    ))
+}
+
+/// Resolve the harness, refuse one whose binary is missing, and reject a model
+/// request it cannot carry on its command line.
 pub(crate) fn resolve_harness<'a>(
     cfg: &'a Config,
     name: &str,
     model: &str,
+    root: &Path,
 ) -> Result<&'a crate::config::Harness, String> {
     let harness = cfg.harness(name).ok_or_else(|| {
         format!(
@@ -187,6 +227,7 @@ pub(crate) fn resolve_harness<'a>(
             display_safe(&harness.name, false)
         ));
     }
+    ensure_harness_installed(cfg, harness, root)?;
     Ok(harness)
 }
 

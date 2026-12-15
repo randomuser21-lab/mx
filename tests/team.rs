@@ -200,6 +200,7 @@ fn children_depth_reaches_the_whole_subtree() {
 #[test]
 fn wait_scoped_to_an_objective_only_joins_that_team() {
     let p = Project::new("wait-objective");
+    write_config(&p.dir);
     let (ok, _, err) = p.run(&["objective", "write", "sweep", "Goal: sweep"]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&[
@@ -234,6 +235,7 @@ fn wait_scoped_to_an_objective_only_joins_that_team() {
 #[test]
 fn a_scoped_wait_settles_on_idle_output_only_when_asked() {
     let p = Project::new("wait-idle");
+    write_config(&p.dir);
     for name in ["one", "two"] {
         let (ok, _, err) = p.run(&[
             "worker",
@@ -275,6 +277,7 @@ fn a_scoped_wait_settles_on_idle_output_only_when_asked() {
 #[test]
 fn a_named_wait_does_not_settle_on_idle_output_by_default() {
     let p = Project::new("wait-names-idle");
+    write_config(&p.dir);
     for name in ["one", "two"] {
         let (ok, _, err) = p.run(&["worker", "spawn", "--name", name, "--task", "x"]);
         assert!(ok, "{err}");
@@ -293,6 +296,7 @@ fn a_named_wait_does_not_settle_on_idle_output_by_default() {
 #[test]
 fn waiting_on_an_objective_nobody_uses_is_an_error() {
     let p = Project::new("wait-no-scope");
+    write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "solo", "--task", "x"]);
     assert!(ok, "{err}");
     let (ok, _out, err) = p.run(&["worker", "wait", "--objective", "ghost", "--timeout", "1"]);

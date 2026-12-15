@@ -86,7 +86,7 @@ pub(crate) fn spawn_with_existing(
     }
 
     let dir = resolve_working_dir(request.dir.as_deref().unwrap_or(root))?;
-    let harness = resolve_harness(cfg, &request.harness, &request.model)?;
+    let harness = resolve_harness(cfg, &request.harness, &request.model, root)?;
     let task = request.task.trim().to_string();
     // Configured aliases such as `prime-fast` resolve through the same
     // classifier as the built-in name; an exact match skipped identity

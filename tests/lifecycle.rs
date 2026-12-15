@@ -400,6 +400,53 @@ fn spawn_is_idempotent_and_validates_names() {
     assert!(err.contains("invalid status"));
 }
 
+/// A harness whose executable is not on PATH is refused before any tmux
+/// session or worker record exists, so mx never opens an empty pane for a
+/// harness the machine does not have.
+#[test]
+fn spawn_refuses_a_harness_that_is_not_installed() {
+    let p = Project::new("harness-preflight");
+    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::write(
+        p.dir.join(".mx/config.toml"),
+        r#"
+[general]
+default_harness = "claude"
+session_prefix = "mx-"
+status_hint = false
+
+[harnesses.claude]
+command = "echo"
+prompt = "{task}"
+
+[harnesses.ghost]
+command = "definitely-not-installed-mx"
+prompt = "{task}"
+"#,
+    )
+    .unwrap();
+    let (ok, _out, err) = p.run(&[
+        "worker",
+        "spawn",
+        "--name",
+        "ghost",
+        "--harness",
+        "ghost",
+        "--task",
+        "x",
+    ]);
+    assert!(!ok, "spawn of a missing harness must fail");
+    assert!(err.contains("harness `ghost` is not installed"), "{err}");
+    assert!(err.contains("definitely-not-installed-mx"), "{err}");
+    assert!(err.contains("installed: claude"), "{err}");
+    let log = p.logged();
+    assert!(!log.contains("new-session"), "no session may be created: {log}");
+    assert!(
+        !p.dir.join(".mx/workers/ghost.json").exists(),
+        "a missing harness must leave no worker record"
+    );
+}
+
 /// LC-02: `restart` refuses a `pending` or `denied` worker *before* any
 /// session is touched - no `kill-session` reaches tmux, the live session
 /// survives and the record is untouched. (Settled `done` workers stay
