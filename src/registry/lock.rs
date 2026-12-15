@@ -186,8 +186,29 @@ thread_local! {
 }
 
 pub(crate) fn lock(root: &Path) -> Result<RegistryLock, String> {
-    ensure_state(root)?;
     let path = project_state_dir(root).join("workers.lock");
+    // Fast reentrant path: a nested lock on the same thread already has the
+    // state ensured and the descriptor open. Check the held table before
+    // ensure_state's marker read/sweep and before opening the file again.
+    let fast_key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    let held_fast = LOCK_DEPTH.with(|depth| {
+        let mut depth = depth.borrow_mut();
+        match depth.get_mut(&fast_key) {
+            Some(held) => {
+                held.depth += 1;
+                true
+            }
+            None => false,
+        }
+    });
+    if held_fast {
+        return Ok(RegistryLock {
+            key: Some(fast_key),
+            owner: std::thread::current().id(),
+            _not_send: PhantomData,
+        });
+    }
+    ensure_state(root)?;
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -283,6 +304,7 @@ pub(crate) fn lock_file(file: &fs::File) -> std::io::Result<()> {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(LOCK_TIMEOUT_SECS);
+    let mut backoff_ms = 5u64;
     loop {
         let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
         if rc == 0 {
@@ -298,7 +320,8 @@ pub(crate) fn lock_file(file: &fs::File) -> std::io::Result<()> {
                 "another mx process holds the registry lock",
             ));
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
 }
 

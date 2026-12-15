@@ -53,10 +53,27 @@ pub(crate) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
 /// killed process. Best effort by design — a sweep that fails must never fail
 /// the write it follows.
 fn sweep_stale_temps(path: &Path) {
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, SystemTime};
     let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         return;
     };
+    // Every record/status/cursor write used to scan the whole directory for
+    // stale temps. Sweep each directory at most once per interval instead;
+    // the first write still cleans residue from a crashed writer.
+    static LAST_DIR_SWEEP: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, u64>>> =
+        OnceLock::new();
+    let now_secs = crate::util::now_secs();
+    let map = LAST_DIR_SWEEP.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let recent = guard
+            .get(dir)
+            .is_some_and(|last| now_secs < last.saturating_add(5));
+        if recent {
+            return;
+        }
+        guard.insert(dir.to_path_buf(), now_secs);
+    }
     let prefix = format!("{base}.tmp.");
     let Ok(entries) = fs::read_dir(dir) else {
         return;
