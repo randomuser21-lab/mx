@@ -12,7 +12,7 @@
 //! whose worker record is gone.
 
 use crate::registry::{self, Json, Worker};
-use crate::util::{atomic_write, display_safe};
+use crate::util::{atomic_write_durable, display_safe};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -782,7 +782,7 @@ fn save_cursor_inner(
             cursor.byte_offset, cursor.last_line
         ),
     };
-    atomic_write(cursor_file, &text).map_err(|e| {
+    atomic_write_durable(cursor_file, &text, false).map_err(|e| {
         format!(
             "cannot write {}: {}",
             display_safe(&cursor_file.display().to_string(), false),

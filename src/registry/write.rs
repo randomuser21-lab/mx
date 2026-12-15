@@ -1,4 +1,4 @@
-use super::json::json_string;
+use super::json::{json_string, json_string_into};
 use super::record::Worker;
 use super::record_io::preserved_unknown_fields;
 
@@ -28,6 +28,20 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
             out.push_str(&$v);
         }};
     }
+    macro_rules! field_json {
+        ($k:expr, $v:expr) => {{
+            if pretty {
+                out.push_str(if first { "\n  " } else { ",\n  " });
+            } else if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push('"');
+            out.push_str($k);
+            out.push_str(if pretty { "\": " } else { "\":" });
+            json_string_into(out, $v);
+        }};
+    }
     out.push('{');
     if !presentation {
         // RG-01: the on-disk schema version. Absent on read is a tolerated
@@ -37,11 +51,11 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
         // does not carry the version or the preserved fields.
         field!("version", "1");
     }
-    field!("name", json_string(&w.name));
-    field!("harness", json_string(&w.harness));
-    field!("task", json_string(&w.task));
-    field!("dir", json_string(&w.dir.to_string_lossy()));
-    field!("session", json_string(&w.session));
+    field_json!("name", &w.name);
+    field_json!("harness", &w.harness);
+    field_json!("task", &w.task);
+    field_json!("dir", &w.dir.to_string_lossy());
+    field_json!("session", &w.session);
     if !presentation && !w.incarnation.is_empty() {
         // On-disk only (like `version` above): the `--json` presentation
         // keeps its documented key set. Emitted only when present, so a
@@ -49,22 +63,22 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
         // from the version upgrade it already received -- no schema v1
         // break, and the preserved-unknown-fields pass below is
         // untouched (the token is a known key now, never preserved-raw).
-        field!("incarnation", json_string(&w.incarnation));
+        field_json!("incarnation", &w.incarnation);
     }
     field!("created", w.created.to_string());
     field!("updated", w.updated.to_string());
-    field!(
+    field_json!(
         "status",
-        json_string(if presentation {
+        if presentation {
             w.status_label()
         } else {
             &w.status
-        })
+        }
     );
-    field!("orchestrator", json_string(&w.orchestrator));
-    field!("parent", json_string(&w.parent));
+    field_json!("orchestrator", &w.orchestrator);
+    field_json!("parent", &w.parent);
     field!("depth", w.depth.to_string());
-    field!("socket", json_string(&w.socket));
+    field_json!("socket", &w.socket);
     if presentation {
         // Lets `mx worker inbox --all` and its consumers see which workers
         // have an outbox without probing the filesystem per record.
@@ -75,8 +89,8 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
             crate::util::has_outbox_at(&crate::util::outbox_path_into(&w.name, &w.dir)).to_string()
         );
     }
-    field!("objective", json_string(&w.objective));
-    field!("model", json_string(&w.model));
+    field_json!("objective", &w.objective);
+    field_json!("model", &w.model);
     if !presentation {
         // RG-01: re-emit the unknown pairs this process parsed off this
         // record, in the order it read them, so a downgrade rewrite cannot
@@ -99,7 +113,7 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
         // record: a wedged harness keeps `status: "running"`, and `wait` must
         // be able to tell the two apart. `unknown` means nobody refreshed this
         // record yet.
-        field!("health", json_string(w.health.as_str()));
+        field_json!("health", w.health.as_str());
         field!("idle", w.idle.to_string());
         field!(
             "last_output_secs",

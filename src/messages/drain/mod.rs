@@ -55,10 +55,10 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
     // The loop below binds a local `complete` (byte count of whole lines), so
     // keep the "is this the whole registry" flag under its own name.
     let whole_registry = complete;
-    // Recipient names never change during a drain: build the lookup set once
-    // so each queued line is an O(1) membership test instead of an O(n) scan
-    // over every worker.
-    let known: HashSet<&str> = workers.iter().map(|w| w.name.as_ref()).collect();
+    // Recipient names never change during a drain: build the lookup set on
+    // first queued line so a pass with no maildrops (the steady state) does
+    // not allocate it at all.
+    let mut known: Option<HashSet<&str>> = None;
     // Bytes delivered to each recipient so far this pass. A single pass can
     // read up to MAILDROP_MAX (64 MiB) from one queue, but the log rotates to
     // a single `.1` slot at MESSAGE_LOG_MAX (8 MiB): delivering more than the
@@ -354,6 +354,8 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
                     continue;
                 };
                 let Routed { to, text } = routed;
+                let known = known
+                    .get_or_insert_with(|| workers.iter().map(|w| w.name.as_ref()).collect());
                 let is_known = known.contains(to.as_str());
                 if !is_known && whole_registry {
                     dropped += 1;
