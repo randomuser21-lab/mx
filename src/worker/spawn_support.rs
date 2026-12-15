@@ -163,12 +163,18 @@ pub(crate) fn resolve_working_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
+/// Whether the harness executable is present on this machine. A harness name
+/// that only exists in config is not enough: opening it must actually run
+/// something, and the dashboard picker uses this to hide missing harnesses.
+pub(crate) fn harness_installed(harness: &crate::config::Harness, root: &Path) -> bool {
+    harness_binary(harness, root).is_some_and(|b| crate::util::which(&b).is_some())
+}
+
 /// Refuse a harness whose executable is not installed on this machine.
 ///
 /// Checked before any record is written, session created or live harness
 /// stopped, so a missing binary fails at preflight with an actionable message
-/// instead of leaving an empty tmux pane behind. A harness name that only
-/// exists in config is not enough: opening it must actually run something.
+/// instead of leaving an empty tmux pane behind.
 pub(crate) fn ensure_harness_installed(
     cfg: &Config,
     harness: &crate::config::Harness,
@@ -186,7 +192,7 @@ pub(crate) fn ensure_harness_installed(
     }
     let installed: Vec<String> = cfg
         .enabled_harnesses()
-        .filter(|h| harness_binary(h, root).is_some_and(|b| crate::util::which(&b).is_some()))
+        .filter(|h| harness_installed(h, root))
         .map(|h| display_safe(&h.name, false))
         .collect();
     let available = if installed.is_empty() {

@@ -17,9 +17,15 @@ fn frame_text(app: &App, width: usize, height: usize, full_clear: bool) -> Strin
 }
 
 fn app_with(screen: Screen) -> App {
+    // Every built-in harness points at `echo` so the installed-harness picker
+    // has a deterministic, machine-independent list in unit tests.
+    let mut cfg = Config::default();
+    for h in &mut cfg.harnesses {
+        h.command = "echo".to_string();
+    }
     App {
         root: std::path::PathBuf::from("/tmp/project"),
-        cfg: Config::default(),
+        cfg,
         workers: Vec::new(),
         selected: 0,
         screen,

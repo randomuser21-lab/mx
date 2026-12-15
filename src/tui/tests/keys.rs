@@ -342,3 +342,25 @@ fn paste_on_a_tiny_screen_is_ignored() {
     assert!(handle_key(&mut app, Key::Paste("q\nalp".to_string())).is_none());
     assert!(app.filtering && app.filter.text.is_empty() && !app.quit);
 }
+
+#[test]
+fn the_new_form_only_offers_harnesses_installed_on_this_machine() {
+    let base = app_with(Screen::Browse);
+    let mut cfg = Config::default();
+    for h in &mut cfg.harnesses {
+        h.command = "echo".to_string();
+    }
+    cfg.harnesses
+        .iter_mut()
+        .find(|h| h.name == "codex")
+        .unwrap()
+        .command = "definitely-not-installed-mx".to_string();
+    let app = App { cfg, ..base };
+    let names: Vec<&str> = app
+        .pickable_harnesses()
+        .iter()
+        .map(|h| h.name.as_str())
+        .collect();
+    assert!(names.contains(&"claude"), "{names:?}");
+    assert!(!names.contains(&"codex"), "{names:?}");
+}

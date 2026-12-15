@@ -246,6 +246,30 @@ impl NewAgentForm {
             error: None,
         }
     }
+
+    /// Open the form with the index parked on the default harness among the
+    /// ones the picker actually offers (installed and enabled).
+    pub(crate) fn for_app(app: &App) -> Self {
+        let pickable = app.pickable_harnesses();
+        let mut form = Self::new(&app.cfg);
+        form.harness_idx = pickable
+            .iter()
+            .position(|h| h.name == app.cfg.general.default_harness)
+            .unwrap_or(0);
+        form
+    }
+}
+
+impl App {
+    /// Enabled harnesses whose executable is actually installed, in config
+    /// order. The new-worker picker walks only these, so a harness the machine
+    /// does not have is never offered.
+    pub(crate) fn pickable_harnesses(&self) -> Vec<&crate::config::Harness> {
+        self.cfg
+            .enabled_harnesses()
+            .filter(|h| crate::worker::harness_installed(h, &self.root))
+            .collect()
+    }
 }
 
 /// One answer from the background refresh: the worker list as the registry

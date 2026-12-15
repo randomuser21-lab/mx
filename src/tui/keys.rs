@@ -183,7 +183,7 @@ fn handle_browse_key(app: &mut App, key: &Key) -> Option<Action> {
             None
         }
         Key::Char('n') => {
-            app.screen = Screen::New(NewAgentForm::new(&app.cfg));
+            app.screen = Screen::New(NewAgentForm::for_app(app));
             None
         }
         Key::Enter | Key::Char('o') => app
@@ -311,7 +311,7 @@ fn new_form_key(
         }
         Key::CtrlS | Key::Enter => (spawn_from_form(app, form), true),
         key @ (Key::Left | Key::Right | Key::Char('h' | 'l')) if form.focus == 1 => {
-            let n = app.cfg.enabled_harnesses().count();
+            let n = app.pickable_harnesses().len();
             if n > 0 {
                 // Left/h go back, right/l go forward; a disabled harness
                 // never appears, so the index always names a real target.
@@ -367,7 +367,7 @@ fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
         form.focus = 0;
         return None;
     }
-    let pickable = app.cfg.enabled_harnesses().collect::<Vec<_>>();
+    let pickable = app.pickable_harnesses();
     let Some(harness) = pickable.get(form.harness_idx) else {
         form.error = Some("No harness is configured.".to_string());
         return None;
