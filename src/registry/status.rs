@@ -485,17 +485,22 @@ pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], co
             }
             // Apply the report onto the FRESH record so unrelated fields a
             // concurrent writer just changed survive, then persist that.
+            let prev_status = live.status.clone();
             let mut fresh = live;
             fresh.status = super::record::intern(status);
             fresh.updated = updated.max(fresh.updated);
             // A status merge is not crash-critical: skip the two fsyncs
             // `save` pays (the record is rebuilt from the channel on the next
             // pass if a crash loses it) and write atomically without them.
+            let status_changed = prev_status != fresh.status;
             let text = to_json(&fresh);
             if atomic_write_durable(&record_path, &text, false).is_ok() {
                 // Keep the caller's snapshot truthful about what was persisted.
                 w.status = fresh.status.clone();
                 w.updated = fresh.updated;
+                if status_changed {
+                    crate::events::record_transition(root, &fresh, &prev_status, None);
+                }
                 remove_claimed(&claimed, stamp);
                 persisted += 1;
             } else {

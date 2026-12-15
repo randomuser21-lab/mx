@@ -17,7 +17,7 @@ Three layers stack in every harness started by `mx worker spawn`:
    Pi's and OMP's built-in tools all still work. mx workers are an *extra*
    capability, not a replacement.
 2. **The mx CLI.** `mx worker spawn|list|wait|inbox|messages|send|broadcast|
-   status|submit-result`, plus `mx objective`, `mx feedback report` and
+   status|submit-result|watch`, plus `mx objective`, `mx feedback report` and
    `mx back`. Same verbs for the orchestrator and for a worker inside a pane.
 3. **The dashboard** (`mx`, `mx tui`, `mx master`) for the human, who can watch,
    type into a worker, restart it or close it.
@@ -234,6 +234,43 @@ unknown requested name is an error rather than a silent timeout.
 or it ended under your own rule — an `--idle` settle or a wedged pane under
 `errors:`), and 1 on a timeout with work still unfinished, on a disappeared
 worker, and on an error such as an unknown name or an empty scope.
+
+## mx worker watch
+
+```
+mx worker watch [NAME...] [--all] [--json] [--any] [--since SEQ|TIMESTAMP]
+```
+
+Streams worker lifecycle transitions. Each tick refreshes statuses from tmux
+too, so a harness that exits without calling `mx worker submit-result` still
+produces a `worker.finished` event (from the synthetic `exited` state). Events
+are appended to `events.jsonl` in the project state directory (`mx config`
+prints that directory); the stream tails that log, so events are not lost
+between watchers.
+
+- `--all` watches every worker (the default when no `NAME` is given).
+- `--json` prints one compact JSON object per event (NDJSON).
+- `--any` returns as soon as a matching worker finishes.
+- `--since SEQ|TIMESTAMP` replays events after a sequence number (or since a
+  unix timestamp in seconds) instead of starting at the current end of the log.
+
+Each event carries `seq`, `event` (`worker.spawned`, `worker.status` or
+`worker.finished`), `name`, `status`, `prev_status`, `exit_code`, `report`,
+`dir`, `harness`, `incarnation` and `ts`. `report` is the summary of the latest
+result line when the worker wrote one.
+
+The finish hook runs once per finished incarnation, in the background:
+
+```toml
+[notifications]
+on_worker_finish = "command"
+```
+
+mx runs the command with `/bin/sh -c` and exports `MX_WORKER_NAME`,
+`MX_WORKER_STATUS`, `MX_WORKER_DIR` and `MX_WORKER_REPORT` (plus
+`MX_WORKER_EXIT_CODE` when known, `MX_WORKER_EVENT`, `MX_WORKER_INCARNATION`
+and `MX_PROJECT`). A status is finished when it is done, error, exited, killed,
+denied or paused.
 
 ## mx worker capture
 

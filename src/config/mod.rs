@@ -100,9 +100,17 @@ pub(crate) struct General {
     pub approve_timeout_secs: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Notifications {
+    /// Shell command run when a worker reaches a finished status. Receives
+    /// MX_WORKER_NAME, MX_WORKER_STATUS, MX_WORKER_DIR and MX_WORKER_REPORT.
+    pub on_worker_finish: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
     pub general: General,
+    pub notifications: Notifications,
     pub harnesses: Vec<Harness>,
 }
 
@@ -144,14 +152,21 @@ struct HarnessLayer {
 }
 
 #[derive(Clone, Debug, Default)]
+struct NotificationsLayer {
+    on_worker_finish: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
 struct Layer {
     general: GeneralLayer,
+    notifications: NotificationsLayer,
     harnesses: Vec<HarnessLayer>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
+            notifications: Notifications::default(),
             general: General {
                 default_harness: "claude".to_string(),
                 return_key: "O".to_string(),
@@ -281,6 +296,10 @@ impl Config {
         overlay(
             &mut g.approve_timeout_secs,
             layer.general.approve_timeout_secs,
+        );
+        overlay(
+            &mut self.notifications.on_worker_finish,
+            layer.notifications.on_worker_finish,
         );
         for h in layer.harnesses {
             // Match like `harness::from_name`: case-insensitively, and through

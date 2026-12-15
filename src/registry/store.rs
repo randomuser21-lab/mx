@@ -154,10 +154,19 @@ pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
     // RG-04: a legacy/renamed record is rewritten at its real path, not
     // forked onto the canonical one (see `save_path`).
     let path = save_path(root, &worker.name);
+    let previous = read_worker(&path).ok();
     let text = to_json(worker);
     let written = atomic_write(&path, &text);
     if written.is_ok() {
         index_write(root, &worker.name, &path);
+        match previous.filter(|p| p.same_incarnation(worker)) {
+            Some(prev) => {
+                if prev.status != worker.status {
+                    crate::events::record_transition(root, worker, &prev.status, None);
+                }
+            }
+            None => crate::events::record_transition(root, worker, "", None),
+        }
     }
     written.map_err(|e| {
         format!(

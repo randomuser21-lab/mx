@@ -11,7 +11,7 @@ use crate::commands::{
     cmd_doctor, cmd_feedback, cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
     cmd_lock, cmd_log, cmd_messages, cmd_models, cmd_objective, cmd_open,
     cmd_prune, cmd_restart, cmd_restore, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status,
-    cmd_submit_result, cmd_wait, print_config_header,
+    cmd_submit_result, cmd_wait, cmd_watch, print_config_header,
 };
 use crate::config::{self, Config};
 use crate::dashboard::run_tui;
@@ -267,6 +267,7 @@ fn dispatch_after_config(
                 Some("submit-result") => cmd_submit_result(&root, sub_args),
                 Some("restart") => cmd_restart(&root, &cfg, sub_args),
                 Some("wait") => cmd_wait(&root, sub_args),
+                Some("watch") => cmd_watch(&root, &cfg, sub_args),
                 Some("kill") => cmd_kill(&root, &tmux, sub_args),
                 Some("prune") => cmd_prune(&root, &tmux, sub_args),
                 // Legacy top-level spellings were canonicalised above; the

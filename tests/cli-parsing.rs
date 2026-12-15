@@ -381,7 +381,7 @@ fn the_unknown_subcommand_refusal_names_every_verb() {
     assert!(
         err.contains(
             "  mx worker list|children|spawn|spawn-team|open|send|capture|inbox|messages|\
-broadcast|status|submit-result|wait|restart|kill|prune|approve|deny"
+broadcast|status|submit-result|wait|watch|restart|kill|prune|approve|deny"
         ),
         "the verb list drifted:\n{err}"
     );

@@ -115,6 +115,7 @@ pub(crate) fn refresh_statuses_full(
     let warning = tmux_warning;
     let now = crate::util::now_secs();
     for worker in workers.iter_mut() {
+        let previous_status = worker.status.clone();
         let socket = socket_ref(worker);
         // Lookup stays by session: a worker's record does not carry a pane
         // id. Session names are unique per server, so one row matches in
@@ -142,6 +143,9 @@ pub(crate) fn refresh_statuses_full(
                 worker.status = "exited".into();
             }
             set_health(worker, pane, now);
+            if worker.status != previous_status {
+                crate::events::record_transition(root, worker, &previous_status, cfg);
+            }
             continue;
         }
         if !pane_live {
@@ -157,6 +161,9 @@ pub(crate) fn refresh_statuses_full(
         // After the health pass (so a terminal verdict is not overwritten),
         // give a wedged turn a bounded retry before declaring it failed.
         maybe_retry_turn_failure(root, worker, pane, now, cfg);
+        if worker.status != previous_status {
+            crate::events::record_transition(root, worker, &previous_status, cfg);
+        }
     }
     // Derive the idle visibility signal last, so it sees the activity clock
     // `set_health` just refreshed. Nothing here is persisted: `status` stays

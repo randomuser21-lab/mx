@@ -88,6 +88,7 @@ use crate::vocabulary::help::{
     WORKER_INBOX_HELP, WORKER_KILL_HELP, WORKER_LIST_HELP, WORKER_MESSAGES_HELP, WORKER_OPEN_HELP,
     WORKER_PRUNE_HELP, WORKER_RESTART_HELP, WORKER_SEND_HELP, WORKER_SPAWN_HELP,
     WORKER_SPAWN_TEAM_HELP, WORKER_STATUS_HELP, WORKER_SUBMIT_HELP, WORKER_WAIT_HELP,
+    WORKER_WATCH_HELP,
 };
 
 /// Every command and subcommand, in the order the overview lists them.
@@ -415,6 +416,28 @@ pub(crate) const VERBS: &[Verb] = &[
             "             [--idle|--no-idle] [--timeout SECS]  wait until the workers finish",
         ],
         page: WORKER_WAIT_HELP,
+        in_index: true,
+    },
+    Verb {
+        path: "worker watch",
+        aliases: &[],
+        top_level_aliases: &[],
+        hidden_aliases: &[],
+        flags: &[
+            flag("--all", false),
+            flag("--json", false),
+            flag("--any", false),
+            flag("--since", true),
+        ],
+        takes_free_text: false,
+        fixed_positionals: 0,
+        one_line: "stream worker lifecycle events",
+        example: "mx worker watch --all --json --any",
+        usage: &[
+            "worker watch [NAME...] [--all] [--json] [--any] [--since SEQ|TIMESTAMP]",
+            "             stream worker lifecycle events as NDJSON",
+        ],
+        page: WORKER_WATCH_HELP,
         in_index: true,
     },
     Verb {
@@ -1338,7 +1361,7 @@ mod tests {
             assert!(strip_safe_worker(sub), "`{sub}` should keep globals");
             covered += 1;
         }
-        assert_eq!(covered, 15, "every no-free-text worker row is covered");
+        assert_eq!(covered, 16, "every no-free-text worker row is covered");
         assert!(!strip_safe_worker("spawn"), "spawn takes a task");
         assert!(!strip_safe_worker("send"), "send takes a message");
         assert!(!strip_safe_worker("broadcast"), "broadcast carries a message");

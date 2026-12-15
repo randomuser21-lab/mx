@@ -34,6 +34,7 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
     // forbids both, so remember where each was first defined to reject a
     // repeat with its own line (and point back at the first definition).
     let mut seen_general: Option<usize> = None;
+    let mut seen_notifications: Option<usize> = None;
     let mut seen_harnesses: HashMap<String, usize> = HashMap::new();
     let mut seen_keys: HashMap<String, usize> = HashMap::new();
     for (idx, raw) in content.lines().enumerate() {
@@ -82,6 +83,14 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
                 }
                 seen_general = Some(line_no);
                 section = Section::General;
+            } else if inner == "notifications" {
+                if let Some(first) = seen_notifications {
+                    return Err(format!(
+                        "line {line_no}: duplicate section [notifications] (first defined at line {first})"
+                    ));
+                }
+                seen_notifications = Some(line_no);
+                section = Section::Notifications;
             } else if let Some(name) = inner.strip_prefix("harnesses.") {
                 let name = unquote(name.trim()).map_err(|e| format!("line {line_no}: {e}"))?;
                 if name.is_empty() {
@@ -110,7 +119,7 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
                 section = Section::Harness(name);
             } else {
                 return Err(format!(
-                    "line {}: unknown section [{}] (expected [general] or [harnesses.NAME])",
+                    "line {}: unknown section [{}] (expected [general], [notifications] or [harnesses.NAME])",
                     line_no,
                     display_safe(inner, false)
                 ));
@@ -190,6 +199,8 @@ const GENERAL_KEYS: &[&str] = &[
     "approve_timeout_secs",
 ];
 
+const NOTIFICATIONS_KEYS: &[&str] = &["on_worker_finish"];
+
 const HARNESS_KEYS: &[&str] = &[
     "label",
     "command",
@@ -223,6 +234,10 @@ fn apply_value(
     if !matches!(section, Section::Root) {
         let (section_id, where_in) = match section {
             Section::General => ("general".to_string(), "[general]".to_string()),
+            Section::Notifications => (
+                "notifications".to_string(),
+                "[notifications]".to_string(),
+            ),
             Section::Harness(name) => (
                 format!("harnesses.{name}"),
                 format!("harness `{}`", display_safe(name, false)),
@@ -306,6 +321,21 @@ fn apply_value(
                 }
             }
         }
+        Section::Notifications => {
+            match key.as_str() {
+                "on_worker_finish" => {
+                    layer.notifications.on_worker_finish = Some(string(value)?);
+                }
+                other => {
+                    return Err(format!(
+                        "line {}: unknown key `{}` in [notifications] (known: {})",
+                        line_no,
+                        display_safe(other, false),
+                        NOTIFICATIONS_KEYS.join(", ")
+                    ))
+                }
+            }
+        }
         Section::Harness(name) => {
             let h = layer
                 .harnesses
@@ -384,6 +414,7 @@ fn bracket_depth(value: &str) -> i32 {
 enum Section {
     Root,
     General,
+    Notifications,
     Harness(String),
 }
 

@@ -19,6 +19,7 @@ mod models;
 mod objective;
 mod spawn;
 mod status;
+mod watch;
 
 pub(crate) use capture::cmd_capture;
 pub(crate) use channel::{cmd_broadcast, cmd_inbox, cmd_messages};
@@ -35,6 +36,7 @@ pub(crate) use models::cmd_models;
 pub(crate) use objective::cmd_objective;
 pub(crate) use spawn::{cmd_approve, cmd_deny, cmd_spawn, cmd_spawn_team};
 pub(crate) use status::{cmd_status, cmd_submit_result};
+pub(crate) use watch::cmd_watch;
 
 use crate::registry::Worker;
 use std::io::Write;

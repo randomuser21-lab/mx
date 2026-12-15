@@ -42,6 +42,7 @@ mod config;
 mod dashboard;
 mod doc_refs;
 mod docs;
+mod events;
 mod feed;
 mod feedback;
 mod harness;

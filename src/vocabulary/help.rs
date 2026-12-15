@@ -1004,6 +1004,46 @@ errors:). 1 when the timeout was reached with work still unfinished
 and 1 on an error such as an unknown name or an empty scope.
 "#;
 
+pub(crate) const WORKER_WATCH_HELP: &str = r#"mx worker watch — stream worker lifecycle events
+
+Usage:
+  mx worker watch [NAME...] [--all] [--json] [--any] [--since SEQ|TIMESTAMP]
+
+Watches worker status transitions and prints one line per transition. Every
+tick refreshes statuses from tmux too, so a harness that exits without calling
+`mx worker submit-result` still produces a `worker.finished` event (from the
+synthetic `exited` state). Events are appended to `events.jsonl` in the
+project state directory (`mx config` prints that directory); the stream tails
+that file, so events are not lost between watchers.
+
+  --all                  watch every worker (the default when no NAME is given)
+  --json                 print each event as one compact JSON object (NDJSON)
+  --any                  return as soon as a matching worker finishes
+  --since SEQ|TIMESTAMP  replay events after sequence SEQ (or since a unix
+                         timestamp in seconds) instead of starting at now
+
+Each JSON event carries `seq`, `event` (`worker.spawned`, `worker.status` or
+`worker.finished`), `name`, `status`, `prev_status`, `exit_code`, `report`,
+`dir`, `harness`, `incarnation` and `ts`. `report` is the summary of the latest
+`mx worker submit-result` line when one exists.
+
+Without `--since` the watch starts at the current end of the log and prints
+transitions observed from then on. With `--since` it first replays the log
+after that cursor, then continues. With `--any` it exits 0 after printing the
+first `worker.finished` event in scope.
+
+Finish hook:
+  [notifications]
+  on_worker_finish = "command"
+
+When a worker reaches a finished status (done, error, exited, killed, denied or
+paused), mx runs the configured command with `/bin/sh -c` and sets
+MX_WORKER_NAME, MX_WORKER_STATUS, MX_WORKER_DIR and MX_WORKER_REPORT (plus
+MX_WORKER_EXIT_CODE when known, MX_WORKER_EVENT, MX_WORKER_INCARNATION and
+MX_PROJECT). The hook runs once per finished incarnation, in the background,
+without blocking the mx command that observed the transition.
+"#;
+
 pub(crate) const WORKER_RESTART_HELP: &str = r"mx worker restart — restart a worker in the same tmux session
 
 Usage:
@@ -1349,6 +1389,7 @@ pub(crate) fn compiled_texts() -> Vec<(&'static str, &'static str)> {
         ("WORKER_STATUS_HELP", WORKER_STATUS_HELP),
         ("WORKER_SUBMIT_HELP", WORKER_SUBMIT_HELP),
         ("WORKER_WAIT_HELP", WORKER_WAIT_HELP),
+        ("WORKER_WATCH_HELP", WORKER_WATCH_HELP),
         ("WORKER_RESTART_HELP", WORKER_RESTART_HELP),
         ("WORKER_KILL_HELP", WORKER_KILL_HELP),
         ("WORKER_PRUNE_HELP", WORKER_PRUNE_HELP),
@@ -1743,6 +1784,7 @@ mod tests {
             ("WORKER_STATUS_HELP", WORKER_STATUS_HELP),
             ("WORKER_SUBMIT_HELP", WORKER_SUBMIT_HELP),
             ("WORKER_WAIT_HELP", WORKER_WAIT_HELP),
+            ("WORKER_WATCH_HELP", WORKER_WATCH_HELP),
             ("WORKER_RESTART_HELP", WORKER_RESTART_HELP),
             ("WORKER_KILL_HELP", WORKER_KILL_HELP),
             ("WORKER_PRUNE_HELP", WORKER_PRUNE_HELP),

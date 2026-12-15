@@ -96,6 +96,11 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   note while its status is still running. Every explicit scope (names,
   `--objective`, `--parent`) starts with `--no-idle`; pass `--idle` to opt in.
   `--timeout` is clamped to 1..120s.
+- Lifecycle events are deduplicated against the last event recorded for the
+  same incarnation in `<state>/events.jsonl`, because refresh synthesizes
+  `exited` in memory without persisting it and observes the same transition on
+  every tick. The finish hook is fire-and-forget in a child process and runs
+  once per finished incarnation; it never blocks or fails the status write.
 - `send_text` always waits 100 ms between the text keys and Enter: codex 0.169
   lost 1 in 6 back-to-back sends below 50 ms, so the gap is load-bearing. A
   `mx worker broadcast` therefore fans its sends out on at most 8

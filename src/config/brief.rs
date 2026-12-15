@@ -56,6 +56,7 @@ pub(crate) fn default_config_text() -> String {
         "approve_timeout_secs = {}   # deny an unanswered approval request (0 = wait forever)\n",
         cfg.general.approve_timeout_secs
     );
+    out.push_str("# [notifications]\n# on_worker_finish = \"tmux display-message 'worker done'\"\n\n");
     for h in &cfg.harnesses {
         let _ = writeln!(out, "[harnesses.{}]", h.name);
         let _ = writeln!(out, "label = \"{}\"", h.label);

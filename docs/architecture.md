@@ -71,7 +71,8 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/main.rs` | 97 | crate root: `mod` declarations + `main`; all CLI logic lives in `cli/` | adding a module, or the top-level entry |
 | `src/cli/` | 2392 | argv, global options (the post-command strip takes its value flags from the command table), dispatch, socket resolution, `resolve_root` | adding or changing a command, flag, or top-level flow |
 | `src/vocabulary/surface.rs` | 1373 | the one command table: canonical path, aliases (documented/hidden), flags, free-text arity, usage, page | adding a verb, an alias, a flag, or a command-list line anywhere |
-| `src/commands/` | 4347 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, restart, kill, children, doctor, log, models, objective, feedback, install, lock, config, init, back, open, restore, approve, deny, prune | changing what a CLI command does after dispatch |
+| `src/commands/` | 4347 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, watch, restart, kill, children, doctor, log, models, objective, feedback, install, lock, config, init, back, open, restore, approve, deny, prune | changing what a CLI command does after dispatch |
+| `src/events.rs` | 380 | worker lifecycle event log (`events.jsonl`), dedup against the last event per incarnation, and the `[notifications] on_worker_finish` hook | changing the event schema, watch cursor or finish hook |
 | `src/vocabulary/help.rs` | 1822 | the static help pages and the one `page_for` resolver; they answer before config loads, alongside the table in `vocabulary::surface` — the two form one level that `config`, `harness` and `commands` all read | adding a command's `--help`, or fixing what an option list promises |
 | `src/skill.rs` | 52 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
 | `src/dashboard/` | 3182 | the dashboard loop (`mod.rs`), refresh thread (`refresh`), key/action bridge (`actions`), draw | changing what a tick does or how the list is refreshed |
@@ -174,6 +175,7 @@ same list minus `objective`) -- still cycles, still not a DAG.
 |---|---|---|---|
 | Add or change a CLI command/flag | `src/vocabulary/surface.rs` row + `src/vocabulary/help.rs` page, `src/cli/` parser and dispatch | the `cmd_*` body in `src/commands/` | `tests/` command tests |
 | Change spawn/restart argv, env, launch flags | `src/worker/` | `src/config/` placeholders | fake tmux log assertions |
+| Change lifecycle events or the finish hook | `src/events.rs` | `src/registry/store.rs`, `src/registry/status.rs`, `src/worker/refresh.rs`, `src/commands/watch.rs`, `src/config/` | `tests/events.rs` |
 | Change a worker record or `list --json` | `src/registry/` | `src/commands/` JSON output | `tests/` JSON shape |
 | Change tmux behavior | `src/tmux/` | - | command tests |
 | Add a harness or built-in args | a new `src/harness/builtins/<name>.rs` (spec + driver + install) + one `mod`/array line in `builtins/mod.rs` | `mx doctor`, the help pages that render `builtin_names()`, `docs/agent-tools.md` | config + harness tests |
