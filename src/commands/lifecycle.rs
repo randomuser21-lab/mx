@@ -244,10 +244,10 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
         println!("{}", util::display_safe(&outcome.report, false));
     }
     // CLI-04 exit codes for `wait`, read off the structured outcome
-    // `worker::wait` produces: 0 when the wait completed -- every selected
-    // worker finished, or the wait ended early under the caller's own
-    // completion rule (an `--idle` settle, or a wedged pane reported
-    // under `errors:`). 1 when the deadline was reached with work
+    // `worker::wait` produces: 0 when the wait completed -- a selected
+    // worker finished, every selected worker finished, or the wait ended
+    // early under the caller's own completion rule (an `--idle` settle, or
+    // a wedged pane reported under `errors:`). 1 when the deadline was reached with work
     // still unfinished (`outcome.timed_out`: live pending workers and
     // `pending_approval` workers alike, never an idle-settled one),
     // and 1 when a watched worker disappeared mid-wait

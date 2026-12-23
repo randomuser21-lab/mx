@@ -151,6 +151,12 @@ Keep one task per worker and name workers by role. Ask them to finish with
 `mx worker submit-result` and read the line back with `mx worker inbox NAME`.
 Inspect a running one with `mx worker open`.
 
+Run `mx worker wait` in a background job (a shell `&` or your harness's
+background mode), so the agent loop is not blocked. The wait returns as soon
+as one selected worker is finished. When a worker is finished and its result
+is read, clean it up: `mx worker kill NAME --forget` closes the session and
+deletes the record, and `mx worker prune --done --forget` does it for a batch.
+
 Configuration: run `mx config` for the project file in effect. By default
 (global state mode) that is the global per-project store, not
 <root>/.mx/config.toml; the local path applies only with

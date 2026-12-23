@@ -232,6 +232,27 @@ fn wait_scoped_to_an_objective_only_joins_that_team() {
     assert!(out.contains("finished: member"), "{out}");
 }
 
+/// `wait` returns as soon as one selected worker is finished, not when every
+/// worker finishes: the report names the finished worker and the pending ones,
+/// and the call succeeds without waiting for the slow worker's timeout.
+#[test]
+fn wait_returns_when_one_selected_worker_finishes() {
+    let p = Project::new("wait-any-finished");
+    write_config(&p.dir);
+    for name in ["fast", "slow"] {
+        let (ok, _, err) = p.run(&["worker", "spawn", "--name", name, "--task", "x"]);
+        assert!(ok, "{err}");
+    }
+    let (ok, _, err) = p.run(&["worker", "status", "fast", "done"]);
+    assert!(ok, "{err}");
+    // A long timeout: on the old wait-for-all rule this call would block until
+    // the deadline and exit non-zero with `slow` still running.
+    let (ok, out, err) = p.run(&["worker", "wait", "fast", "slow", "--timeout", "20"]);
+    assert!(ok, "a finished worker must end the wait successfully: {err}\n{out}");
+    assert!(out.contains("finished: fast"), "{out}");
+    assert!(out.contains("pending: slow"), "{out}");
+}
+
 #[test]
 fn a_scoped_wait_settles_on_idle_output_only_when_asked() {
     let p = Project::new("wait-idle");

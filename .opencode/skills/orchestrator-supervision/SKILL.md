@@ -49,9 +49,13 @@ with one concern each, not one monolith.
    `--harness` at spawn is the only place this choice is made.
 
 5. **Wait, do not poll.** Use `mx worker wait` with explicit names, or the
-   `--objective` / `--parent` selectors for a whole wave. A scoped wait turns off
-   the six-second idle rule on purpose: a quiet worker in a wave is usually
-   thinking, not finished. Do not re-read `mx worker list` in a loop.
+   `--objective` / `--parent` selectors for a whole wave. The wait returns as
+   soon as **one** selected worker is finished: read that result, then wait
+   again for the rest. Run it as a **background job** (a shell `&` or your
+   harness's background mode) so your own loop is not blocked while you wait.
+   A scoped wait turns off the six-second idle rule on purpose: a quiet worker
+   in a wave is usually thinking, not finished. Do not re-read
+   `mx worker list` in a loop.
 
 6. **Supervise while they run.** `mx worker capture NAME` shows the terminal and
    `mx worker inbox NAME` reads the structured report. Delivery is at-least-once,
@@ -73,11 +77,17 @@ with one concern each, not one monolith.
    `mx worker restart`. When a harness or capability is broken — not merely slow
    — run `mx feedback report`: it is always available.
 
+9. **Clean up when finished.** After you have read a worker's result, close
+   its session and delete its record: `mx worker kill NAME --forget` (or
+   `mx worker prune --done --forget` for a batch). An orchestrator owns the
+   workers it spawned; do not leave finished sessions and records behind.
+
 ## Non-negotiables
 
 - One concern, one outcome, one worker. Keep worker names role-based.
 - Write the objective before spawning; treat it as read-only afterwards.
-- Wait with `mx worker wait`; never busy-poll the registry.
+- Wait with `mx worker wait` in a background job; never busy-poll the registry.
+- Close and forget finished workers; do not leave their sessions behind.
 - Reports come from the inbox, not from guessing at terminal text.
 - Scope directories and harnesses at spawn.
 - Keep the human in the loop for merges and for anything a worker cannot verify.
@@ -89,7 +99,8 @@ with one concern each, not one monolith.
 |---|---|
 | Start one worker | `mx worker spawn --name NAME --task "..."` |
 | Start a wave | `mx worker spawn-team --file SPEC.json` (max 12) |
-| Block until settled | `mx worker wait [NAME...]` |
+| Wait in a background job | `mx worker wait [NAME...]` (returns on the first finished worker) |
+| Clean up a finished worker | `mx worker kill NAME --forget` |
 | List with fresh status | `mx worker list --json` |
 | See terminal output | `mx worker capture NAME` |
 | Read structured result | `mx worker inbox NAME` |

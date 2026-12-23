@@ -36,16 +36,14 @@ every worker's context.
 ## While workers run
 
 - `mx worker wait` with names or an `objective` / `parent` selector is the only
-      blocking primitive. A scoped wait ignores the idle-settle rule because a
+      blocking primitive. Run it as a background job (a shell `&` or your
+      harness's background mode) so the agent loop stays free. It returns as
+      soon as one selected worker is finished; read that result, then wait
+      again for the rest. A scoped wait ignores the idle-settle rule because a
       silent worker in a wave is usually still thinking.
 - Read results with `mx worker inbox`; the cursor is per reader
       and at-least-once, so a crash between delivery and commit replays a line
-<<<<<<< HEAD
-      instead of losing it. `mx worker messages` does the same for messages you
-      sent.
-=======
       instead of losing it. `mx worker messages` does the same for messages you sent.
->>>>>>> audit/tui
 - `mx worker send` is a live correction; it also marks the worker `running`.
       Send it early rather than waiting for a full timeout.
 - Check the dashboard tree (`mx worker list --json`) for unexpected depth or
@@ -63,6 +61,9 @@ every worker's context.
       is still blocked, and which workers produced it.
 - Keep `mx back` for returning to the orchestrator session after inspecting a
       worker with `mx worker open`.
+- Clean up after reading the result: `mx worker kill NAME --forget` closes the
+      session and deletes the record; `mx worker prune --done --forget` does it
+      for a batch. The orchestrator that spawned a worker owns this cleanup.
 
 ## Failure recovery
 
@@ -79,6 +80,8 @@ every worker's context.
 ## Anti-patterns
 
 - Polling `mx worker list` in a loop instead of waiting.
+- Running `mx worker wait` in the foreground, blocking the agent loop.
+- Leaving finished workers alive: kill and forget them once their results are read.
 - One worker with six unrelated responsibilities.
 - A flat swarm of 20 workers when three leads would do.
 - Rewriting the objective after the team has started.

@@ -91,11 +91,15 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `default` server, so pre-migration workers stay killable and restartable.
 - `mx worker spawn` records the calling worker as the new record's parent; that link is
   what the dashboard tree, `depth` and `MX_PARENT` are drawn from.
-- `mx worker wait` treats six seconds of unchanged output as an early end to
-  the wait, not as completion: the worker stays in `pending` with an `(idle)`
-  note while its status is still running. Every explicit scope (names,
-  `--objective`, `--parent`) starts with `--no-idle`; pass `--idle` to opt in.
-  `--timeout` is clamped to 1..120s.
+- `mx worker wait` returns as soon as **one** selected worker is finished
+  (status `done`, `error` or `killed`), not when every worker finishes: the
+  report names the finished worker and the ones still pending. It treats six
+  seconds of unchanged output as an early end to the wait, not as completion:
+  the worker stays in `pending` with an `(idle)` note while its status is still
+  running. Every explicit scope (names, `--objective`, `--parent`) starts with
+  `--no-idle`; pass `--idle` to opt in. `--timeout` is clamped to 1..120s. Run
+  it in a background job so the agent loop does not block, and clean up
+  finished workers with `mx worker kill NAME --forget`.
 - Lifecycle events are deduplicated against the last event recorded for the
   same incarnation in `<state>/events.jsonl`, because refresh synthesizes
   `exited` in memory without persisting it and observes the same transition on

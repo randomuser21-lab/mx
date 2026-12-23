@@ -19,6 +19,11 @@ harness.
 - Watch them with `mx worker list --json` and block with `mx worker wait`;
   a worker finishes with `mx worker submit-result --summary ...` and you
   read the line with `mx worker inbox NAME`.
+- Run `mx worker wait` in a background job (a shell `&` or your
+  harness's background mode), so the main loop is not blocked;
+  wait returns as soon as one selected worker is finished.
+- When a worker finishes and you have its result, clean it up:
+  `mx worker kill NAME --forget` (or `mx worker prune --done --forget`).
 - mx documents itself: `mx worker spawn --help` and
   `mx worker --help` print the exact options, so read them before
   working around a missing feature.

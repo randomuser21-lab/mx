@@ -957,18 +957,24 @@ code reports the task outcome, so a caller branching on $? never reads a
 failed task as a success.
 "#;
 
-pub(crate) const WORKER_WAIT_HELP: &str = r#"mx worker wait — wait until the workers finish
+pub(crate) const WORKER_WAIT_HELP: &str = r#"mx worker wait — wait until a worker finishes
 
 Usage:
   mx worker wait [NAME...] [--objective|-O NAME] [--parent NAME]
                  [--idle|--no-idle] [--json] [--timeout|-t SECS]
 
 Waits for the named workers (all workers when none are named). A worker counts
-as finished when its status is done/error/killed. With --idle, six seconds of
-unchanged terminal output also ends the wait early, but an idle worker is still
-reported as pending, never as finished: its status is still running. SECS
-is a whole number of seconds (no suffixes), defaults to 45, and is clamped
-to 1..120.
+as finished when its status is done/error/killed. The wait returns as soon as
+one selected worker is finished: the report lists what finished and what is
+still pending, so the caller can act on the result while the rest keep
+running. With --idle, six seconds of unchanged terminal output also ends the
+wait early, but an idle worker is still reported as pending, never as
+finished: its status is still running. SECS is a whole number of seconds (no
+suffixes), defaults to 45, and is clamped to 1..120.
+
+Run the wait as a background job (a shell `&` or your harness's background
+mode), not in the foreground: a foreground wait blocks the agent's loop until
+a worker finishes or the timeout expires.
 
   --objective, -O NAME   wait for every worker of that objective, resolved on
                          each check, so a member spawned while you wait joins
@@ -997,11 +1003,17 @@ that came back under a different incarnation (a restart under the same
 name) — is named under disappeared: ...: a vanished worker is reported,
 never silently dropped from the verdict.
 
-Exit code: 0 when the wait completed — every selected worker finished, or
-it ended early under your own rule (--idle settle, or a wedged pane under
-errors:). 1 when the timeout was reached with work still unfinished
-(pending or pending_approval is not none), when a seen worker disappeared,
-and 1 on an error such as an unknown name or an empty scope.
+Exit code: 0 when the wait completed — a selected worker finished, every
+selected worker finished, or it ended early under your own rule (--idle
+settle, or a wedged pane under errors:). 1 when the timeout was reached with
+work still unfinished (pending or pending_approval is not none), when a seen
+worker disappeared, and 1 on an error such as an unknown name or an empty
+scope.
+
+When a worker is finished and its result is read, clean it up:
+`mx worker kill NAME --forget` closes the session and deletes the record, and
+`mx worker prune --done --forget` does it for a batch. Leaving finished
+workers behind keeps their tmux sessions and records alive.
 "#;
 
 pub(crate) const WORKER_WATCH_HELP: &str = r#"mx worker watch — stream worker lifecycle events

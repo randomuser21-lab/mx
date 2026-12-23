@@ -201,9 +201,17 @@ mx worker wait [NAME...] [--objective|-O NAME] [--parent NAME]
                [--idle|--no-idle] [--timeout|-t SECS]
 ```
 
-Blocks until the selected workers settle. A worker counts as finished when its
-status is `done`, `error` or `killed`. With no name and no scope, it waits for
-every worker in the project.
+Blocks until a selected worker is finished. A worker counts as finished when
+its status is `done`, `error` or `killed`. The wait returns as soon as **one**
+selected worker is finished: the report lists what finished and what is still
+pending, so the caller can read the result and plan the next step while the
+rest keep running. With no name and no scope, it watches every worker in the
+project.
+
+Run the wait as a background job (a shell `&` or your harness's background
+mode), not in the foreground: a foreground wait blocks the agent's loop until a
+worker finishes or the timeout expires. Then read the result and wait again
+for the workers that are still pending.
 
 The report is one line:
 
@@ -230,10 +238,17 @@ scope that matches no worker at all is an error, not a quiet success, and an
 unknown requested name is an error rather than a silent timeout.
 
 `--timeout SECS` is a whole number of seconds, defaults to 45 and is clamped to
-1..120. Exit status: 0 when the wait completed (every selected worker finished,
-or it ended under your own rule — an `--idle` settle or a wedged pane under
-`errors:`), and 1 on a timeout with work still unfinished, on a disappeared
-worker, and on an error such as an unknown name or an empty scope.
+1..120. Exit status: 0 when the wait completed (a selected worker finished,
+every selected worker finished, or it ended under your own rule — an `--idle`
+settle or a wedged pane under `errors:`), and 1 on a timeout with work still
+unfinished, on a disappeared worker, and on an error such as an unknown name or
+an empty scope.
+
+When a worker is finished and its result is read, clean it up:
+`mx worker kill NAME --forget` closes the session and deletes the record, and
+`mx worker prune --done --forget` does it for a batch. An orchestrator that
+spawns workers owns this cleanup; leaving finished sessions behind keeps their
+tmux sessions and records alive.
 
 ## mx worker watch
 
@@ -669,9 +684,10 @@ A worker finishes by reporting a result, not just by stopping:
    status (`done` on `--ok`, `error` on `--fail`/`--error`). It is the
    completion channel: every worker may run it, because a worker that cannot
    report can never settle and every wait on it would block.
-2. `mx worker wait` returns as soon as the status is final, which is what makes
-   a wait finish without paying the idle timeout. `mx worker status NAME` is the
-   cheap read in between, and `mx worker capture NAME` the terminal.
+2. `mx worker wait` returns as soon as a selected worker's status is final,
+   which is what makes a wait finish without paying the idle timeout. Run it
+   in a background job so the agent loop stays free. `mx worker status NAME` is
+   the cheap read in between, and `mx worker capture NAME` the terminal.
 3. `mx worker inbox NAME` reads the line back, per reader and at-least-once:
    replaying a line after a crash is the same result, not a reason to drop it
    unread.
@@ -705,7 +721,8 @@ the name does not inherit the predecessor's results.
 |---|---|---|
 | Spawn its own workers | `mx worker spawn` | `mx worker spawn`, until `max_depth` |
 | Spawn a team | `mx worker spawn-team --file SPEC.json` | same |
-| Wait for workers | `mx worker wait [NAME…]`, `--objective`, `--parent` | same, subtree-scoped reads |
+| Wait for workers (in a background job) | `mx worker wait [NAME…]`, `--objective`, `--parent` | same, subtree-scoped reads |
+| Clean up a finished worker | `mx worker kill NAME --forget` (or `mx worker prune --done --forget`) | same, own subtree |
 | List every worker | `mx worker list --json` | same |
 | List its children | `mx worker children NAME` | `mx worker children` |
 | Read a terminal | `mx worker capture NAME` | `mx worker capture NAME` (own subtree) |

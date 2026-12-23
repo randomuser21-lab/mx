@@ -76,7 +76,12 @@ pub(crate) struct WaitOutcome {
     pub disappeared: Vec<String>,
 }
 
-/// Wait for workers to finish, for `mx worker wait`.
+/// Wait until a selected worker is finished, for `mx worker wait`.
+///
+/// The wait returns as soon as one selected worker has a finished status
+/// (`done`, `error` or `killed`), or when every selected worker has settled
+/// (idle-settled, errored or finished), or at the deadline. The report still
+/// lists the finished workers and the ones that are pending.
 pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, String> {
     use std::collections::{HashMap, HashSet};
     let timeout = request.timeout_secs.clamp(1, 120);
@@ -287,6 +292,14 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
             })
             .map(|w| w.name.to_string())
             .collect();
+        // A finished worker ends the wait on its own: the caller reads its
+        // result and plans the next step while the rest of the scope keeps
+        // running. An unresolved name, a missing-worker grace or the deadline
+        // still decides first (below).
+        let any_finished = workers
+            .iter()
+            .filter(|w| selected(w))
+            .any(|w| is_finished_status(&w.status));
         let mut settled: Vec<Box<str>> = Vec::new();
         let now = std::time::Instant::now();
         // One membership set per tick: the filter used to rescan `pending` for
@@ -373,7 +386,9 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         let missing_in_grace = missing_since
             .values()
             .any(|since| since.elapsed() < UNKNOWN_NAME_GRACE);
-        if (!still_working && !waiting_on_unknown && !missing_in_grace) || now >= deadline {
+        if ((any_finished || !still_working) && !waiting_on_unknown && !missing_in_grace)
+            || now >= deadline
+        {
             if !unknown.is_empty() {
                 return Err(unknown_wait_error(&unknown));
             }
@@ -402,7 +417,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
             // all — so either stays a success even on the deadline
             // tick, while `pending_approval` workers (never settled)
             // and plain running workers time out here.
-            let timed_out = now >= deadline && still_working;
+            let timed_out = now >= deadline && still_working && !any_finished;
             // The idle rule only ends the wait early; it is not a completion
             // report. Never put a worker whose status is still running in
             // `finished`: a false join invites the caller to launch the next
