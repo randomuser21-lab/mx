@@ -9,7 +9,4 @@ mod globals;
 mod resolve_root;
 
 pub(crate) use dispatch::run;
-// Only the `commands` tests ask for the hint; dispatch itself is the caller.
-#[cfg(test)]
-pub(crate) use crate::vocabulary::help::unimplemented_worker_hint;
 

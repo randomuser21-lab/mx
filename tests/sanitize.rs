@@ -556,26 +556,21 @@ fn argv_and_root_paths_cannot_forge_or_leak() {
     }
 }
 
-/// SEC-01: the remaining argv interpolations — `mx master`, the
-/// orchestrator-skill flag in dispatch and every feedback parse error — used
+/// SEC-01: the remaining argv interpolations — the orchestrator-skill flag
+/// in dispatch and every feedback parse error — used
 /// to splice the raw token into the error. The central sink keeps newlines
 /// (so usage blocks can break lines), so a token carrying `\nmx: FORGED LINE`
 /// printed a second line that looked like mx's own. Each site must flatten
 /// the token with `display_safe` while keeping the branch marker and the
 /// (sanitized) token readable.
 #[test]
-fn master_dispatch_and_feedback_argv_cannot_forge_or_leak() {
+fn dispatch_and_feedback_argv_cannot_forge_or_leak() {
     let forged = "mx: FORGED LINE";
     let p = Project::new("sanitize-sec01-argv");
     write_config(&p.dir);
 
     // (args, branch marker, token as it must render after `display_safe`).
     let mut cases: Vec<(Vec<String>, &str, String)> = vec![
-        (
-            vec!["master".to_string(), format!("--bad\n{forged}")],
-            "unknown option",
-            format!("--bad {forged}"),
-        ),
         (
             vec!["orchestrator-skill".to_string(), format!("--bad\n{forged}")],
             "unknown option",
@@ -626,11 +621,6 @@ fn master_dispatch_and_feedback_argv_cannot_forge_or_leak() {
     ];
     // The same sites with a raw escape in the token: the OSC payload must be
     // gone from both streams and the visible text must survive.
-    cases.push((
-        vec!["master".to_string(), "--bad\x1b]0;owned\x07".to_string()],
-        "unknown option",
-        "--bad".to_string(),
-    ));
     cases.push((
         vec![
             "orchestrator-skill".to_string(),

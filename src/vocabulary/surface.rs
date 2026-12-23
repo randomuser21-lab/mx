@@ -20,11 +20,8 @@
 //! The table is deliberately flat and static: no I/O, no config, so it answers
 //! before anything loads, exactly like `help.rs`.
 //!
-//! Alias policy (PLAN §c C1): the canonical spelling is `path`. Every other
-//! accepted spelling is in `aliases`; the ones no user-facing text mentions
-//! today are in `hidden_aliases` as well. Nothing is removed yet — this table
-//! marks the disposition so a later step can drop an alias without another
-//! inventory.
+//! Alias policy: the canonical spelling is `path`. Every other accepted
+//! spelling is in `aliases` (documented, never hidden).
 
 
 /// An option a verb parses: long (and short) spelling and whether it consumes
@@ -39,8 +36,6 @@ pub(crate) struct Verb {
     /// Other accepted spellings, full path from `mx` (a single word is also a
     /// top-level spelling).
     pub(crate) aliases: &'static [&'static str],
-    /// The subset of `aliases` that no user-facing text mentions today.
-    pub(crate) hidden_aliases: &'static [&'static str],
     /// The single-word spellings that work as `mx <word>` (empty for a
     /// non-worker verb, and for a worker alias that is only valid after
     /// `worker`).
@@ -82,8 +77,7 @@ const fn flag(name: &'static str, takes_value: bool) -> Flag {
 
 use crate::vocabulary::help::{
     BACK_HELP, CONFIG_HELP, DASHBOARD_HELP, DOCS_HELP, DOCTOR_HELP, FEEDBACK_HELP, HELP,
-    HISTORY_HELP,
-    INIT_HELP, INSTALL_HELP, LOCK_HELP, LOG_HELP, MASTER_HELP, MODELS_HELP, OBJECTIVE_HELP, ORCHESTRATOR_PROMPT_HELP, ORCHESTRATOR_SKILL_HELP, RESTORE_HELP, WORKER_HELP,
+    INIT_HELP, INSTALL_HELP, LOG_HELP, MODELS_HELP, OBJECTIVE_HELP, ORCHESTRATOR_PROMPT_HELP, ORCHESTRATOR_SKILL_HELP, RESTORE_HELP, WORKER_HELP,
     WORKER_APPROVE_HELP, WORKER_BROADCAST_HELP, WORKER_CAPTURE_HELP, WORKER_CHILDREN_HELP,
     WORKER_INBOX_HELP, WORKER_KILL_HELP, WORKER_LIST_HELP, WORKER_MESSAGES_HELP, WORKER_OPEN_HELP,
     WORKER_PRUNE_HELP, WORKER_RESTART_HELP, WORKER_SEND_HELP, WORKER_SPAWN_HELP,
@@ -98,7 +92,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "tui",
         aliases: &["dashboard"],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -109,24 +102,9 @@ pub(crate) const VERBS: &[Verb] = &[
         in_index: true,
     },
     Verb {
-        path: "master",
-        aliases: &[],
-        top_level_aliases: &[],
-        hidden_aliases: &[],
-        flags: &[flag("--list", false), flag("-l", false), flag("--json", false)],
-        takes_free_text: false,
-        fixed_positionals: 0,
-        one_line: "browse every project's workers from one screen",
-        example: "mx master --list",
-        usage: &["master   browse every project's workers from one screen"],
-        page: MASTER_HELP,
-        in_index: true,
-    },
-    Verb {
         path: "init",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -139,9 +117,8 @@ pub(crate) const VERBS: &[Verb] = &[
     // ---- worker verbs ---------------------------------------------------
     Verb {
         path: "worker list",
-        aliases: &["worker ls", "list", "ls"],
+        aliases: &["list", "ls"],
         top_level_aliases: &["list", "ls"],
-        hidden_aliases: &["worker ls"],
         flags: &[
             flag("--json", false),
             flag("--name", true),
@@ -164,7 +141,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker children",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[flag("--json", false), flag("--depth", true), flag("-D", true)],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -176,9 +152,8 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "worker spawn",
-        aliases: &["worker new", "new", "spawn", "worker start", "start"],
+        aliases: &["worker new", "new", "spawn"],
         top_level_aliases: &["spawn", "new"],
-        hidden_aliases: &["worker start", "start"],
         flags: &[
             flag("--name", true),
             flag("-n", true),
@@ -212,9 +187,8 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "worker spawn-team",
-        aliases: &["worker spawn_team", "spawn_team", "worker team", "team"],
+        aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &["worker spawn_team", "spawn_team", "worker team", "team"],
         flags: &[
             flag("--file", true),
             flag("-f", true),
@@ -235,7 +209,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker open",
         aliases: &["worker attach", "attach", "worker go", "go", "open"],
         top_level_aliases: &["open", "attach", "go"],
-        hidden_aliases: &[],
         flags: &[flag("--print", false), flag("--json", false)],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -253,7 +226,6 @@ pub(crate) const VERBS: &[Verb] = &[
         // redaction table and the alias paragraph.
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: true,
         fixed_positionals: 1,
@@ -265,9 +237,8 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "worker capture",
-        aliases: &["worker tail", "tail", "worker read", "read", "capture"],
-        top_level_aliases: &["capture", "tail", "read"],
-        hidden_aliases: &["worker read", "read"],
+        aliases: &["worker tail", "tail", "capture"],
+        top_level_aliases: &["capture", "tail"],
         flags: &[flag("--lines", true), flag("-n", true), flag("--json", false)],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -281,7 +252,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker inbox",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[
             flag("--all", false),
             flag("--json", false),
@@ -303,7 +273,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker messages",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[
             flag("--all", false),
             flag("--json", false),
@@ -325,7 +294,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker broadcast",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[flag("--objective", true), flag("--parent", true)],
         takes_free_text: true,
         fixed_positionals: 0,
@@ -342,7 +310,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker status",
         aliases: &["status"],
         top_level_aliases: &["status"],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -358,14 +325,8 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "worker submit-result",
-        aliases: &["worker submit_result", "submit_result", "worker submit", "submit"],
+        aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[
-            "worker submit_result",
-            "submit_result",
-            "worker submit",
-            "submit",
-        ],
         flags: &[
             flag("--ok", false),
             flag("--fail", false),
@@ -392,7 +353,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker wait",
         aliases: &["wait"],
         top_level_aliases: &["wait"],
-        hidden_aliases: &[],
         flags: &[
             flag("--objective", true),
             flag("-O", true),
@@ -422,7 +382,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker watch",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[
             flag("--all", false),
             flag("--json", false),
@@ -444,7 +403,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker restart",
         aliases: &["restart"],
         top_level_aliases: &["restart"],
-        hidden_aliases: &[],
         flags: &[flag("--fresh", false), flag("--model", true)],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -459,9 +417,8 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "worker kill",
-        aliases: &["worker rm", "rm", "worker delete", "delete", "kill"],
-        top_level_aliases: &["kill", "rm", "delete"],
-        hidden_aliases: &["worker delete", "delete"],
+        aliases: &["worker rm", "rm", "kill"],
+        top_level_aliases: &["kill", "rm"],
         flags: &[flag("--forget", false), flag("--force", false)],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -475,7 +432,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker prune",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[
             flag("--done", false),
             flag("--failed", false),
@@ -499,7 +455,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker approve",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[flag("--name", true), flag("-n", true)],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -513,7 +468,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "worker deny",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[flag("--name", true), flag("-n", true), flag("--reason", true)],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -526,9 +480,8 @@ pub(crate) const VERBS: &[Verb] = &[
     // ---- objective ------------------------------------------------------
     Verb {
         path: "objective list",
-        aliases: &["objective ls", "objectives list", "objectives ls"],
+        aliases: &["objectives list"],
         top_level_aliases: &[],
-        hidden_aliases: &["objective ls", "objectives ls"],
         flags: &[flag("--json", false)],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -540,9 +493,8 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "objective show",
-        aliases: &["objective cat", "objectives show", "objectives cat"],
+        aliases: &["objectives show"],
         top_level_aliases: &[],
-        hidden_aliases: &["objective cat", "objectives cat"],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -554,9 +506,8 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "objective write",
-        aliases: &["objective new", "objective set", "objectives write", "objectives new", "objectives set"],
+        aliases: &["objectives write"],
         top_level_aliases: &[],
-        hidden_aliases: &["objective new", "objective set", "objectives new", "objectives set"],
         flags: &[flag("--stdin", false), flag("--force", false), flag("-f", false)],
         takes_free_text: true,
         fixed_positionals: 1,
@@ -568,9 +519,8 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "objective rm",
-        aliases: &["objective remove", "objective delete", "objectives rm", "objectives remove", "objectives delete"],
+        aliases: &["objectives rm"],
         top_level_aliases: &[],
-        hidden_aliases: &["objective remove", "objective delete", "objectives remove", "objectives delete"],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -585,7 +535,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "feedback report",
         aliases: &["feedback submit", "feedbacks report", "feedbacks submit"],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[
             flag("--feedback", true),
             flag("--message", true),
@@ -607,7 +556,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "feedback list",
         aliases: &["feedback ls", "feedbacks list", "feedbacks ls"],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[
             flag("--json", false),
             flag("--limit", true),
@@ -627,7 +575,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "feedback prune",
         aliases: &["feedbacks prune"],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[
             flag("--before", true),
             flag("--worker", true),
@@ -649,7 +596,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "feedback path",
         aliases: &["feedbacks path"],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -659,64 +605,11 @@ pub(crate) const VERBS: &[Verb] = &[
         page: FEEDBACK_HELP,
         in_index: true,
     },
-    // ---- lock -----------------------------------------------------------
-    Verb {
-        path: "lock acquire",
-        aliases: &[],
-        top_level_aliases: &[],
-        hidden_aliases: &[],
-        flags: &[
-            flag("--slots", true),
-            flag("--ttl", true),
-            flag("--wait", true),
-            flag("--owner", true),
-            flag("--json", false),
-        ],
-        takes_free_text: true,
-        fixed_positionals: 1,
-        one_line: "hold one of N tokens; -- CMD runs under it",
-        example: "mx lock acquire build --slots 2 -- ./heavy-build",
-        usage: &[
-            "lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME] [--json]",
-            "                       hold one of N tokens; -- CMD runs under it",
-        ],
-        page: LOCK_HELP,
-        in_index: true,
-    },
-    Verb {
-        path: "lock status",
-        aliases: &["lock ls"],
-        top_level_aliases: &[],
-        hidden_aliases: &[],
-        flags: &[flag("--json", false)],
-        takes_free_text: false,
-        fixed_positionals: 0,
-        one_line: "who holds the tokens, who waits",
-        example: "mx lock status build",
-        usage: &["lock status NAME [--json]  who holds the tokens, who waits"],
-        page: LOCK_HELP,
-        in_index: true,
-    },
-    Verb {
-        path: "lock release",
-        aliases: &[],
-        top_level_aliases: &[],
-        hidden_aliases: &[],
-        flags: &[flag("--token", true)],
-        takes_free_text: false,
-        fixed_positionals: 0,
-        one_line: "release a token this process holds",
-        example: "mx lock release build --token 7",
-        usage: &["lock release NAME --token ID  release a token this process holds"],
-        page: LOCK_HELP,
-        in_index: true,
-    },
     // ---- the rest of the top level --------------------------------------
     Verb {
         path: "back",
         aliases: &["home"],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -730,7 +623,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "doctor",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -744,7 +636,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "log",
         aliases: &["logs"],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[flag("--lines", true), flag("-n", true), flag("--json", false), flag("--path", false)],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -755,24 +646,9 @@ pub(crate) const VERBS: &[Verb] = &[
         in_index: true,
     },
     Verb {
-        path: "history",
-        aliases: &[],
-        top_level_aliases: &[],
-        hidden_aliases: &[],
-        flags: &[flag("--lines", true), flag("-n", true), flag("--json", false), flag("--path", false)],
-        takes_free_text: false,
-        fixed_positionals: 0,
-        one_line: "global audit trail of every mx call",
-        example: "mx history --lines 20",
-        usage: &["history [--lines N] [--json] [--path]  global audit trail of every mx call"],
-        page: HISTORY_HELP,
-        in_index: true,
-    },
-    Verb {
         path: "docs",
         aliases: &["doc"],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         // `--docs` is the spelling the brief teaches (`mx --docs`), so it is
         // accepted here too; it means the default topic. Declared rather than
         // spelled in prose only, so the flag guards can see it.
@@ -792,7 +668,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "config",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -806,7 +681,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "models",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[flag("--json", false)],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -820,7 +694,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "install",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -837,7 +710,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "restore",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -851,7 +723,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "orchestrator-prompt",
         aliases: &["prompt"],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -865,7 +736,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "orchestrator-skill",
         aliases: &["supervision"],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[flag("--checklist", false)],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -882,7 +752,6 @@ pub(crate) const VERBS: &[Verb] = &[
         path: "help",
         aliases: &[],
         top_level_aliases: &[],
-        hidden_aliases: &[],
         flags: &[],
         takes_free_text: false,
         fixed_positionals: 0,
@@ -918,7 +787,6 @@ pub(crate) const GROUPS: &[Group] = &[
         aliases: &["feedbacks"],
         page: FEEDBACK_HELP,
     },
-    Group { path: "lock", aliases: &[], page: LOCK_HELP },
 ];
 
 /// The page of a group name (`mx worker`, `mx objectives`, …).
@@ -1183,11 +1051,6 @@ pub(crate) fn canonical_worker_verbs() -> Vec<&'static str> {
         .collect()
 }
 
-/// Whether `spelling` is an alias no user-facing text documents today.
-pub(crate) fn is_hidden_alias(v: &Verb, spelling: &str) -> bool {
-    v.hidden_aliases.contains(&spelling)
-}
-
 fn flag_takes_value(v: &Verb, token: &str) -> bool {
     v.flags.iter().any(|(name, takes)| *name == token && *takes)
 }
@@ -1268,36 +1131,16 @@ mod tests {
         }
     }
 
-    /// Every hidden alias is also an accepted alias, or the marking is a lie.
-    #[test]
-    fn hidden_aliases_are_accepted_aliases() {
-        for verb in VERBS {
-            for hidden in verb.hidden_aliases {
-                assert!(
-                    verb.aliases.contains(hidden),
-                    "`{}` is marked hidden but not accepted by `{}`",
-                    hidden,
-                    verb.path,
-                );
-            }
-        }
-    }
-
     /// The dispatch and help spellings both come from this table, so a spelling
     /// that resolves here is the same one `mx worker <verb>` runs.
     #[test]
     fn worker_spellings_canonicalize_through_the_table() {
         assert_eq!(canonical_worker_sub("spawn"), Some("spawn"));
         assert_eq!(canonical_worker_sub("new"), Some("spawn"));
-        assert_eq!(canonical_worker_sub("start"), Some("spawn"));
-        assert_eq!(canonical_worker_sub("team"), Some("spawn-team"));
-        assert_eq!(canonical_worker_sub("submit"), Some("submit-result"));
         assert_eq!(canonical_worker_sub("rm"), Some("kill"));
-        assert_eq!(canonical_worker_sub("read"), Some("capture"));
         assert_eq!(canonical_worker_sub("nope"), None);
         assert_eq!(top_level_worker_alias("spawn"), Some("spawn"));
         assert_eq!(top_level_worker_alias("ls"), Some("list"));
-        assert_eq!(top_level_worker_alias("team"), None);
         assert_eq!(top_level_worker_alias("children"), None);
         // Every worker verb is reachable both ways it is supposed to be. The
         // loop this replaces asked `canonical_worker_sub(path)` to reproduce the
@@ -1396,12 +1239,6 @@ mod tests {
         let capture = verb("worker capture").expect("capture exists");
         assert_eq!(help_query(capture, &strings(&["NAME", "-h"])), Some(1));
 
-        let lock = verb("lock acquire").expect("acquire exists");
-        assert_eq!(help_query(lock, &strings(&["build", "--help"])), Some(1));
-        assert_eq!(
-            help_query(lock, &strings(&["build", "--", "make --help"])),
-            None
-        );
     }
 
     /// Every row's example is a command the table can resolve, so the brief

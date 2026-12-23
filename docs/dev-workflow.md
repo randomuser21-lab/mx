@@ -117,7 +117,7 @@ suite fails on a machine that only has the Rust toolchain.
 
 `.config/nextest.toml` is what CI's `cargo nextest run` reads: a one-minute
 slow-test budget, and retries only for the tests that poll a real clock
-(`wait`, `lock::`, the repaint). A deterministic failure is never retried.
+(`wait`, the repaint). A deterministic failure is never retried.
 
 `forge test --fast` runs every test in its own process, in parallel across the
 whole suite, so the slow end-to-end binaries overlap (121s sequential to ~45s).

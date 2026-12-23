@@ -47,9 +47,7 @@ mod feed;
 mod feedback;
 mod harness;
 mod inbox;
-mod lock;
 mod log;
-mod master;
 mod messages;
 mod objective;
 mod registry;
@@ -77,21 +75,12 @@ fn panic_mentions_broken_pipe(payload: &(dyn std::any::Any + Send)) -> bool {
 }
 
 fn main() {
-    let started = std::time::Instant::now();
     // args_os, not args: a path or worker name carrying non-UTF8 bytes makes
     // args() panic before dispatch. Lossy conversion keeps mx running.
     let args: Vec<String> = env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    // One history line per invocation: the audit trail of every tool launched
-    // through mx, in every project. The matching `exit` line carries the code
-    // and duration, so a report can pair a call with its outcome. Free-text
-    // argv values (a `--task` brief, a sent message, feedback text) are
-    // redacted to length+hash by `redact_argv` (LOG-02): the history is a
-    // long-lived cross-project file and must not persist pasted tasks or
-    // secrets that happened to ride in argv.
-    log::history("call", &log::redact_argv(&args));
     // A reader that closes the pipe is not an mx failure: `mx log | head` used
     // to die with "failed printing to stdout: Broken pipe" and exit 101, from
     // every report command, because Rust turns EPIPE into a panic. Silence the
@@ -118,9 +107,5 @@ fn main() {
         log::error("cli", &text);
         eprintln!("mx: {text}");
     }
-    log::history(
-        "exit",
-        &format!("code={} ms={}", code, started.elapsed().as_millis()),
-    );
     std::process::exit(code);
 }

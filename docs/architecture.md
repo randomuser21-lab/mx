@@ -86,88 +86,73 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/config/` | 3013 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, the worker brief and the project instructions block (`instructions.rs`), built-in harness names in that block | adding an arg, placeholder, or config key, or changing what `mx install` writes |
 | `src/harness/` | 1946 | one `Builtin` per harness in `builtins/<name>.rs` (launch spec, driver, the instructions file it reads, login marker) + the `BUILTINS` registry, the single source of the harness list every surface renders; identity is the `Builtin` (no enum) | adding/removing a built-in harness (one file + one registry line) |
 | `src/feedback/` | 468 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record; the only human channel left | changing what a problem report stores or where it lands |
-| `src/lock/` | 826 | `mx lock`: a named, N-token advisory lock with a FIFO wait queue over `flock`ed slots under `.mx/locks/` | changing lock acquisition, release, or the `mx lock` surface |
 | `src/inbox/` | 3055 | worker `OUTBOX.jsonl` reader, result-line writer, persisted per-reader cursor (at-least-once), path-safe channel names | changing worker reporting or cursor semantics |
 | `src/messages/` | 2432 | outbound message log: one JSON line per delivered send, read back with the inbox's cursor discipline; queues a line it could not write to the shared log in the sender's own maildrop until the host drains it | changing what a send records or how a worker's messages are replayed |
 | `src/feed/` | 980 | per-worker line counts over `OUTBOX.jsonl` and the message log, from `stat` alone when size and mtime are unchanged | changing what the unread badge counts or how a pass avoids reading it |
 | `src/objective.rs` | 311 | shared objective document: slug, `.mx/objectives/<slug>.md`, bounded brief text | changing how a team shares one goal |
 | `src/util/` | 2045 | slug, fnv1a, atomic write (mode-preserving), shell quote, sanitize, display width | adding a stateless helper; do not grow another util module |
-| `src/master.rs` | 594 | `mx master`: cross-project browser over the global store (`state_home()/projects`), grouped by store directory; each group's root comes from the `root` marker `registry::ensure_state` writes in that store (falling back to a deterministic walk up from the records' `dir`, which is a worker's cwd, not the project); `--list`/`--json` and a re-exec selector | adding or changing the master view |
 | `src/log.rs` | 757 | the project diagnostics log: `.mx/mx.log`, one line per event, 1 MiB rotation, `mx log` reader | adding a failure path that must survive the session, or changing the log format |
 | `src/robustness.rs` | 323 | test-only robustness pass (`#![cfg(test)]`): worker-controlled channels fed malformed/oversized data must return without panicking or unbounded reads | changing hostile-input handling; exact error text is pinned by per-module tests |
 | `tests/` | 12290 | fake tmux `PATH` shim (`common/mod.rs`), argv/JSON contract, end-to-end command tests (`lifecycle`, `team`, `inbox`, `sanitize`, `install`, `commfix-*`, ...) | changing any argv, env var, launch flag, or JSON shape |
 
-### Dependency graph: one 17-module SCC, not a DAG
+### Dependency graph: one 15-module SCC, not a DAG
 
-Regenerated from textual `crate::<module>` references in production code
-(method below), the graph contradicts any layered/DAG reading of this
-crate: there is exactly one non-trivial strongly connected component
-(SCC), with 17 modules, and every module in it can reach every other
-module in it by a directed `crate::` path:
+Regenerated from `crate::<module>` references in production code (method
+below), the graph contradicts any layered/DAG reading of this crate: there
+is one non-trivial strongly connected component (SCC), with 15 modules, and
+every module in it can reach every other module in it by a directed
+`crate::` path:
 
-`cli`, `commands`, `config`, `dashboard`, `feed`, `feedback`, `harness`,
-`help`, `inbox`, `log`, `messages`, `objective`, `registry`, `term`,
-`tmux`, `tui`, `worker`.
+`config`, `dashboard`, `events`, `feed`, `harness`, `inbox`, `log`,
+`messages`, `objective`, `registry`, `term`, `tmux`, `tui`, `vocabulary`,
+`worker`.
 
-So `cli` <-> `commands`, `config` <-> `harness`, `registry` <-> `inbox`,
-`commands` -> `dashboard` -> ... -> `worker` -> ..., and the
-`dashboard`/`worker`/`tui`/`term`/`log`/`registry` loop are cycles
-inside the one SCC, not exceptions to a DAG. In particular `term` is
-not a leaf (`term` -> `log`, `tui`), `help` is not a leaf
-(`help` -> `cli`, `harness`, `util`), and neither `config` nor `registry`
-is "`util` plus one peer": `config` -> `harness`, `log`, `objective`,
-`registry`, `util`, and `registry` -> `inbox`, `log`, `util`, `worker`.
+`cli`, `commands`, `docs`, `doc_refs`, `feedback`, `skill`, `util` and
+`main` are outside the SCC: the CLI layer and the leaves sit on top of or
+below the cycle, not inside it. Examples of cycles still inside the SCC:
+`config` <-> `harness` (config builds launch commands and reads harness
+metadata; harness writes config), `config` -> `vocabulary` -> `harness` ->
+`config`, `worker` -> `registry` -> `worker` and the
+`dashboard`/`tui`/`term`/`tmux`/`log`/`registry` loop.
 
 ```text
-# SCC (17 modules)
-cli -> commands, config, dashboard, help, tmux, util
-commands -> cli, config, dashboard, feedback, harness, help, inbox, lock, log, messages, objective, registry, tmux, util, worker
-config -> cli, harness, log, objective, registry, util
+# SCC (15 modules)
+config -> harness, log, objective, registry, util, vocabulary
 dashboard -> config, feed, inbox, log, registry, term, tmux, tui, util, worker
-feed -> inbox, messages, registry, util, worker
-feedback -> log, registry, util
-harness -> config, log, util, worker
-help -> cli, harness, util
-inbox -> log, registry, util, worker
+events -> config, log, registry, util
+feed -> inbox, messages, registry
+harness -> config, log, util
+inbox -> log, registry, util
 log -> registry, util
 messages -> inbox, log, registry, util, worker
 objective -> registry, util
-registry -> inbox, log, util, worker
-term -> log, tui
+registry -> events, log, util, worker
+term -> log, tmux, tui
 tmux -> log, term, util
 tui -> config, dashboard, feed, registry, term, util, worker
-worker -> config, harness, inbox, log, messages, objective, registry, tmux, util
+vocabulary -> config, harness, skill, util
+worker -> config, events, harness, inbox, log, messages, objective, registry, tmux, util
 
 # Outside the SCC
-lock -> util
-main -> cli
-master -> registry, term, tui, util
+cli -> commands, config, dashboard, docs, tmux, util, vocabulary
+commands -> config, events, feedback, harness, inbox, log, messages, objective, registry, tmux, util, vocabulary, worker
+docs -> util
+doc_refs -> tui
+feedback -> log, registry, util
+main -> (none)
 robustness -> (none in production code; #![cfg(test)] file)
 skill -> (none)
 util -> (none)
 ```
 
-Outside the SCC: `main` -> `cli` only; `master` -> `registry`, `term`,
-`tui`, `util`; `lock` points only at `util`; `skill` and `util` have no
-outgoing `crate::<module>` reference. No module references `crate::main`.
-The `Backend` trait mentioned in older text was removed; its name survives
-only in `tmux` doc comments and is not a module node below.
-
-Method (reproducible, Python): for each `src/**/*.rs`, the source
-module is the first component below `src/` (`src/main.rs` -> `main`,
-`src/<m>.rs` -> `<m>`, `src/<m>/...` -> `<m>`). Remove every
-`#[cfg(test)] mod <name> { ... }` block (brace-match so braces inside
-strings/comments do not end a block early) and exclude
-`src/robustness.rs`, which is test-only as a whole (`#![cfg(test)]`).
-Count `crate::(<name>)` with a regex, keep only targets among the 23
-modules declared by `mod` in `src/main.rs`, and drop self-references.
-Compute SCCs (Tarjan/Kosaraju) over those edges. References are
-textual, so intra-doc links outside test modules count: e.g.
-`objective` -> `registry` is the doc link
-[`crate::registry::file_stem`] in `src/objective.rs`, and
-`term` -> `tui` / `inbox` -> `log` are likewise doc-only mentions.
-Dropping doc-link-only edges would leave a 16-module core SCC (the
-same list minus `objective`) -- still cycles, still not a DAG.
+Method (reproducible, Python): for each `src/**/*.rs`, the source module is
+the first component below `src/`. Exclude whole-file test modules (`tests.rs`,
+`*_tests.rs`, `tests_record.rs`, `tests_snapshot.rs`, `*/tests/*`) and
+`src/robustness.rs`, then remove every inline `#[cfg(test)] mod <name> { ... }`
+block. Count `crate::(<name>)` with a regex, keep targets among the modules
+declared by `mod` in `src/main.rs`, drop self-references, and compute SCCs
+(Tarjan/Kosaraju). References are textual, so intra-doc links outside test
+modules count.
 
 ## Where to change what
 
@@ -185,7 +170,6 @@ same list minus `objective`) -- still cycles, still not a DAG.
 | Change the shared objective | `src/objective.rs` | `src/worker/` spawn/restart, `src/config/` `brief`/`Vars`, `src/commands/` `cmd_objective` | objective tests |
 | Add a logged failure or warning | `src/log.rs` `error`/`warning` | the failing call site in `src/commands/`, `src/worker/` | the log integration test |
 | Change what `mx install` writes | `src/config/instructions.rs` | `src/commands/install.rs`, `harness::install`, `HarnessSpec::instructions_file`, the `INSTALL_HELP` page, the `<!-- mx:begin -->` block in `AGENTS.md` | `config::instructions` and `tests/install.rs` |
-| Change `mx lock` or advisory locking | `src/lock/` | the call site that needs the lock | lock tests |
 
 ## The dashboard
 

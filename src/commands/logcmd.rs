@@ -127,12 +127,3 @@ fn dump_log(path: &Path, args: &[String], label: &str) -> Result<i32, String> {
     }
     Ok(0)
 }
-
-/// `mx history` — the global audit trail of every mx invocation and error.
-///
-/// Reads `state_home()/history.log`, the cross-project counterpart to the
-/// per-project `mx log`. Works with no project state and a broken config, so it
-/// sits next to `log` in the early dispatch.
-pub(crate) fn cmd_history(args: &[String]) -> Result<i32, String> {
-    dump_log(&log::history_path(), args, "mx history")
-}

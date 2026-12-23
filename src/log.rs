@@ -64,13 +64,6 @@ pub(crate) fn candidate(root: &Path) -> Option<PathBuf> {
 /// Append one event. Never fails and never panics: the log is a diagnostic
 /// aid, and a broken log must not turn a working command into a failing one.
 fn record(level: &str, scope: &str, message: &str) {
-    // Every error is mirrored to the global history, even when this root has no
-    // state directory: the history is the cross-project audit trail, and an
-    // error must never be lost just because the project log has nowhere to go.
-    if level == "error" {
-        let cmd = context().map_or_else(command_line, |c| c.command.clone());
-        history("error", &format!("cmd={cmd} {scope}: {message}"));
-    }
     let Some(context) = context() else { return };
     append(&context.path, &event_line(level, scope, message, &context.command));
 }
@@ -121,41 +114,9 @@ pub(crate) fn warning(scope: &str, message: &str) {
     eprintln!("warning: {text}");
 }
 
-/// The global, cross-project history of every mx invocation and every error.
-///
-/// Unlike `mx.log` (per project, and only written once the project has a state
-/// directory), this lives under `state_home()` and is always written: it is the
-/// audit trail the user reads to see what mx was asked to do, in every project,
-/// and what went wrong. "Always" is per invocation; like `mx.log` the file is
-/// rotated to `history.log.1` once it reaches the 1 MiB cap (`MAX_BYTES`), so
-/// only the current and previous file are kept.
-pub(crate) fn history_path() -> PathBuf {
-    crate::util::state_home().join("history.log")
-}
-
-/// Append one event to the global history. Never fails, never panics.
-pub(crate) fn history(level: &str, message: &str) {
-    let path = history_path();
-    if let Some(parent) = path.parent() {
-        let _ = crate::util::ensure_dir(parent);
-    }
-    let mut line = String::with_capacity(160 + message.len());
-    line.push_str(&iso8601(crate::util::now_secs()));
-    line.push_str(" pid=");
-    line.push_str(&std::process::id().to_string());
-    line.push(' ');
-    line.push_str(level);
-    line.push(' ');
-    let mut text = crate::util::display_safe(message, false);
-    truncate(&mut text, MAX_MESSAGE);
-    line.push_str(&text);
-    line.push('\n');
-    append(&path, &line);
-}
-
 fn command_line() -> String {
     // `args_os` + `to_string_lossy`: `std::env::args()` panics on a non-UTF8
-    // argv, and this runs on the error path (record -> history), where a panic
+    // argv, and this runs on the error path, where a panic
     // would turn a logged failure into a dead mx. The argv is redacted
     // (LOG-02) before it can reach either log file: `cmd=` is a reproduction
     // line, not a place to persist a pasted task or a secret.
@@ -199,12 +160,12 @@ const VALUE_OPTIONS: &[&str] = &[
 ];
 
 /// The placeholder a redacted free value becomes: its byte length and a
-/// 64-bit FNV-1a hash, enough to correlate two history lines carrying the
-/// same text and to tell an empty value from a pasted page, without keeping
-/// the text. The hash is unsalted FNV, not a commitment scheme - a short
-/// or guessable secret can be dictionary-checked against it; that is the
-/// accepted trade for keeping history useful as an audit trail (see the
-/// LOG-02 note on `redact_argv`).
+    /// 64-bit FNV-1a hash, enough to correlate two log lines carrying the
+    /// same text and to tell an empty value from a pasted page, without keeping
+    /// the text. The hash is unsalted FNV, not a commitment scheme - a short
+    /// or guessable secret can be dictionary-checked against it; that is the
+    /// accepted trade for keeping the log useful (see the
+    /// LOG-02 note on `redact_argv`).
 fn redacted_placeholder(value: &str) -> String {
     format!(
         "<redacted len={} hash={:016x}>",
@@ -243,13 +204,10 @@ enum PositionalMode {
 /// one placeholder over the joined text, so its length/hash describe the
 /// message the caller sent, not single words.
 ///
-/// Audit-vs-leak trade (LOG-02): the global history is kept for years and
-/// read to reconstruct what was run, but a `--task` brief or a piped
-/// secret in argv is exactly the text least safe to persist forever and
-/// most likely to be handed out with a bug report. So history keeps the
-/// shape of every invocation (command, options, names, file lists) and
-/// reduces only free text to length+hash. Callers still run the result
-/// through `display_safe` (see `command_line` and `history`).
+/// Audit-vs-leak trade (LOG-02): the log keeps the shape of every
+/// invocation (command, options, names, file lists) and reduces free text
+/// to length+hash. Callers run the result through `display_safe` (see
+/// `command_line`).
 pub(crate) fn redact_argv(args: &[String]) -> String {
     // Classify by the command tokens, skipping leading global options
     // (`--root/--socket/-C` and their `=` forms), which are copied verbatim
@@ -485,7 +443,7 @@ pub(crate) fn read_tail(path: &Path, lines: usize) -> std::io::Result<Vec<String
 ///
 /// Only the tail of the file is read: a bounded window is widened (doubling)
 /// until it holds at least `lines` newlines or reaches the start of the file,
-/// so a `mx log`/`mx history` on the 1 MiB-capped log does not copy the whole
+/// so `mx log` on the 1 MiB-capped log does not copy the whole
 /// file. When the window starts mid-line the leading fragment is dropped,
 /// which is exactly the line a whole-file `lines()` would not count, keeping
 /// the result byte-identical to reading the file whole.

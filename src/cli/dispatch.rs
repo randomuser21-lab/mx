@@ -8,8 +8,8 @@ use crate::vocabulary::help::unimplemented_worker_hint;
 use crate::vocabulary::surface;
 use crate::commands::{
     cmd_approve, cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_deny,
-    cmd_doctor, cmd_feedback, cmd_history, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
-    cmd_lock, cmd_log, cmd_messages, cmd_models, cmd_objective, cmd_open,
+    cmd_doctor, cmd_feedback, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
+    cmd_log, cmd_messages, cmd_models, cmd_objective, cmd_open,
     cmd_prune, cmd_restart, cmd_restore, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status,
     cmd_submit_result, cmd_wait, cmd_watch, print_config_header,
 };
@@ -17,7 +17,7 @@ use crate::config::{self, Config};
 use crate::dashboard::run_tui;
 use crate::vocabulary::help::{flag_page, page_for, ORCHESTRATOR_SKILL_HELP};
 use crate::tmux::Tmux;
-use crate::{log, master, skill, util};
+use crate::{log, skill, util};
 use std::path::{Path, PathBuf};
 
 /// Refuse a tail on a command that takes no argument, with the same
@@ -94,8 +94,8 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
 }
 
 /// Commands that answer even when the config is broken: they repair or
-/// install the integration, read the audit trail, print baked-in guidance, or
-/// browse the global store. `Ok(None)` means the verb needs a loaded config.
+/// install the integration, read the diagnostics log, or print baked-in
+/// guidance. `Ok(None)` means the verb needs a loaded config.
 fn dispatch_before_config(
     root: &Path,
     socket_arg: &Option<String>,
@@ -145,24 +145,6 @@ fn dispatch_before_config(
         // project must go out even when that project's config is the thing
         // that is broken, so it answers before Config::load like the log does.
         "feedback" | "feedbacks" => Ok(Some(cmd_feedback(root, &rest[1..])?)),
-        // Global audit trail; needs no project state, so it answers before
-        // Config::load like the log does.
-        "history" => Ok(Some(cmd_history(&rest[1..])?)),
-        // Cross-project browser over the global store: needs no project
-        // config, so it answers before Config::load like history does.
-        "master" => {
-            // Strict tail: `master` takes options only, so a positional token is
-            // a usage mistake. `master::run` names an unknown *option* itself
-            // but ignores a bare word, which used to fall through to the
-            // interactive screen as if the invocation had been clean.
-            if let Some(extra) = rest[1..].iter().find(|a| !a.starts_with('-')) {
-                return Err(format!(
-                    "unexpected argument `{}`\n\n  usage: mx master [--list] [--json]",
-                    util::display_safe(extra, false)
-                ));
-            }
-            Ok(Some(master::run(&rest[1..])?))
-        }
         "install" => {
             Ok(Some(cmd_install(root, &rest[1..])?))
         }
@@ -231,9 +213,6 @@ fn dispatch_after_config(
         "objective" | "objectives" => {
             cmd_objective(&root, tail)
         }
-        // Coordination: any worker may take a lock, because the lock is what
-        // keeps two workers from colliding.
-        "lock" => cmd_lock(&root, tail),
         "worker" | "workers" => {
             // Help was already answered above: mx worker --help prints the
             // worker overview and mx worker spawn --help prints that

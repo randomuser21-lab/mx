@@ -93,7 +93,7 @@ pub(super) fn strip_root_socket(rest: &[String]) -> (Option<String>, Option<Stri
     let mut kept = Vec::new();
     let mut i = 0;
     while i < rest.len() {
-        // `--` opens a free tail (e.g. `lock acquire NAME -- CMD --root X`
+        // `--` opens a free tail (e.g. `worker send NAME -- --root X`
         // runs CMD with its own --root): never strip past it.
         if rest[i] == "--" {
             kept.extend(rest[i..].iter().cloned());
@@ -279,15 +279,11 @@ mod value_flag_tests {
             &["worker", "list", "--objective", "--root", "--json"][..],
             &["worker", "list", "-O", "--socket", "--json"][..],
             &["worker", "list", "--objective", "--root=/x", "--json"][..],
-            &["lock", "acquire", "build", "--owner", "--root", "--ttl", "5m"][..],
-            &["lock", "acquire", "build", "--owner", "-C", "--ttl", "5m"][..],
-            &["lock", "release", "build", "--token", "--socket"][..],
             &["worker", "inbox", "someone", "--since", "--root", "--json"][..],
             &["worker", "children", "someone", "--depth", "--root"][..],
             &["worker", "restart", "someone", "--model", "--root"][..],
             &["worker", "capture", "someone", "--lines", "--socket"][..],
             &["log", "--lines", "--root"][..],
-            &["history", "-n", "--socket=foo"][..],
             // Strip-safe verbs whose value flags the old hand-written list had
             // drifted away from the table on.
             &["worker", "messages", "x", "--since", "--root", "--json"][..],
@@ -408,8 +404,6 @@ mod value_flag_tests {
     fn value_flag_edges_keep_the_tail_verbatim() {
         for rest in [
             &["feedback", "report", "--feedback"][..],
-            &["lock", "acquire", "build", "--owner", "--", "--ttl", "5"][..],
-            &["lock", "acquire", "build", "--", "echo", "--root", "/x"][..],
         ] {
             let (root, socket, kept) = strip_root_socket(&strings(rest));
             assert_eq!(root, None, "{rest:?}");

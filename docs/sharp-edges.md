@@ -18,16 +18,17 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   still pending, `mx worker broadcast` when nothing was delivered,
   `mx worker spawn-team` on any partial team, `mx worker submit-result --fail`
   once the failure is recorded, and `mx doctor` when it found problems.
-  `mx lock acquire NAME -- CMD` instead propagates CMD's own exit code.
 - The status channel `.mx/status/<stem>.status` is how a worker that cannot write
   its own record reports a status. `spawn` clears a leftover channel first, so a
   stale report is never merged into the new record. `mx worker list` and
   `mx worker children` merge the channels with the project root.
 - `mx worker kill --forget NAME` and `mx worker kill NAME --forget` both work (the flag
   is no longer read as the name).
-- The legacy aliases (`mx list/open/send/capture/status/kill`) are plain
+- The documented aliases (`mx list/open/capture/status/kill`) are plain
   aliases of `mx worker ...`: no verb is gated, because there is no tool policy
-  any more. What still needs the caller identity is the
+  any more. There are no hidden spellings: the table in
+  `src/vocabulary/surface.rs` is the whole alias list, and the help page
+  prints it. What still needs the caller identity is the
   channel scope and the parent link, and that is resolved by the controlling tty
   matched against tmux pane sessions (never by an exported `TMUX_PANE`), before
   the environment.
@@ -216,11 +217,6 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   on it, and a name that cannot be represented (it slugifies to the fallback
   without being literally `worker`, or it truncates) gets a `-<4 hex>` session
   suffix so two such names cannot share one session.
-- A project's root is persisted in the store: `registry::ensure_state` writes
-  `<state dir>/root` (the canonical project path, global mode only), and
-  `mx master` reads it. A worker record's `dir` is that worker's cwd, not the
-  project root — `--directory` may point it at another project entirely — so it
-  is only the fallback, recovered by walking up from `dir` to the store.
 - Anything rendered from a record or config passes through
   `util::sanitize_terminal_text` / `display_safe`; `clip` and `display_width` share one
   cluster walk (emoji, ZWJ, flags).

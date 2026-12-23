@@ -86,9 +86,6 @@ Exit codes:
                              warnings alone still exit 0
   mx restore              1 when some workers could not be restored (the
                              report is still printed)
-  mx lock acquire NAME -- CMD
-                           mx exits with CMD's own exit code; a CMD killed by
-                           a signal has no exit code, so mx exits 1
   mx-<verb>               an external `mx-<verb>` on PATH is run as-is, and mx
                            exits with the code it returns (42 stays 42)
 
@@ -106,10 +103,10 @@ Global options:
   only from commands whose tail carries no free text: after spawn or send they
   are payload, not options.
 
-Paths: the project state directory holds config.toml, objectives/, locks/,
+Paths: the project state directory holds config.toml, objectives/,
 workers/ and mx.log. It is the global per-project store by default, and
 `<root>/.mx` only with MX_STATE_MODE=local. `mx config` prints it, and
-`mx log --path`, `mx history --path` and `mx feedback path` print the file each
+`mx log --path` and `mx feedback path` print the file each
 command reads.
 
 Examples:
@@ -206,60 +203,6 @@ path and MX_FEEDBACK_FILE overrides it. This channel is always available, even
 to a worker whose harness misbehaves.
 "#;
 
-pub(crate) const LOCK_HELP: &str = r#"mx lock — hold, inspect and release named advisory lock tokens
-
-Usage:
-  mx lock acquire NAME [--slots N] [--ttl D] [--wait D] [--owner NAME] [--json]
-                       [-- CMD ...]
-  mx lock status NAME [--json]
-  mx lock ls NAME ...             alias of status
-  mx lock release NAME --token ID
-
-Acquire takes one of N tokens and holds it. The token is a flock on
-slot-N.lock in the locks/NAME/ directory of the project state directory, so a
-holder that dies releases it in the kernel: there is no stale lock to break and
-no reaper to run.
-
-Options for acquire:
-  --slots N     how many tokens the lock has (default 1). Two compilations,
-                two GPUs, N concurrent requests: the rest wait. Asking for
-                more slots than the lock has grows it
-  --wait D      give up after D instead of waiting forever. A duration is
-                a bare number (seconds) or a number with a suffix: s, sec,
-                secs, second, seconds; m, min, mins, minute, minutes; h,
-                hour, hours; or ms, milli, millis, millisecond,
-                milliseconds (e.g. 30, 30s, 15m, 2h, 500ms). Anything else
-                is refused as an invalid duration
-  --ttl D       hold for at most D (same duration forms), then leave on its
-                own. This is the only way a holder that is wedged but alive
-                stops blocking. With `-- CMD` the ttl is never applied: the
-                token is held until CMD exits
-  --owner NAME  who holds it, for `status`. Defaults to $MX_WORKER, then cli
-  --json        print the token line on stdout as JSON (the token always goes
-                to stderr as JSON as well)
-  -- CMD ...    run CMD with the token held and release it when CMD exits;
-                mx exits with CMD's exit code (1 if CMD is killed before it
-                can exit with one, or cannot be run at all)
-
-Without --ttl and without `-- CMD`, acquire parks until the process is killed.
-That is the point: a token printed and dropped at exit would be free before
-the caller started working. In a non-interactive shell (stdout not a terminal)
-exactly that invocation is refused instead: it would park holding the token with
-no terminal to stop it. Pass --ttl or `-- CMD` there.
-
-Waiters are served in ticket order, oldest first. A waiter that dies leaves a
-ticket, which is reaped on the next pass, so a crashed process cannot wedge
-the queue.
-
-Scope is the project: two projects do not share a lock, because they do not
-share a root. A lock that must be machine-wide belongs in the resource itself.
-
-Examples:
-  mx lock acquire build --slots 2 --wait 30s -- ./heavy-build
-  mx lock acquire gpu --owner "$MX_WORKER" --ttl 20m
-  mx lock status gpu
-"#;
-
 pub(crate) const INIT_HELP: &str = r"mx init — write the project config and ORCHESTRATOR.md
 
 Writes config.toml and ORCHESTRATOR.md into the project state directory
@@ -329,26 +272,6 @@ exists.
   --path                      print the log file path only
 "#;
 
-pub(crate) const HISTORY_HELP: &str = r#"mx history — read the global audit trail
-
-Usage:
-  mx history [--lines|-n N] [--json] [--path]
-
-Every mx invocation appends a `call` line to the state home's history.log
-(~/.mx/history.log by default; MX_STATE_HOME moves it and `mx history --path`
-prints it) and a matching `exit` line with the exit code and duration; every
-error mx reports is mirrored there too. Unlike `mx log` (per project), this is
-one cross-project trail, so it answers even outside a project and with a broken
-config.
-
-  2026-11-15T14:57:06Z pid=4242 call worker spawn --name lead --task ...
-  2026-11-15T14:57:07Z pid=4242 exit code=0 ms=812
-
-  --lines, -n N (default 40)  how many trailing entries to print
-  --json                      {"path": ..., "lines": [...]}
-  --path                      print the history file path only
-"#;
-
 pub(crate) const DOCS_HELP: &str = r"mx docs — print the documentation compiled into mx
 
 Usage:
@@ -415,30 +338,6 @@ pending, denied and killed records are skipped, and sessions that are still
 alive are left untouched. Parents are restored before their children, so the
 dashboard tree is rebuilt in order. Set general.restore_on_start to run it with
 the dashboard.
-";
-
-pub(crate) const MASTER_HELP: &str = r"mx master — browse every project's workers
-
-The global state store ($MX_STATE_HOME/projects, ~/.mx/projects by default)
-holds every project's workers, so one screen can list them all. Select a
-project and press enter to open its dashboard, or select a worker to attach to
-its tmux session.
-
-Usage:
-  mx master                 interactive browser (arrows/j/k, enter, q, ctrl-c)
-  mx master --list, -l      plain text, one project per block
-  mx master --json          one JSON array of {root, workers:[...]}
-
---json wins when both --json and --list are given; any other option or
-argument is refused with a usage error. Local state mode (`MX_STATE_MODE=local`)
-keeps each project's records in its own `.mx`, so master refuses there instead
-of listing an empty global store.
-
-Keys:
-  up/down, k/j   move the selection
-  enter          open the selected project dashboard or worker tmux session
-  r              rescan the store
-  q, esc, ctrl-c quit
 ";
 
 pub(crate) const DASHBOARD_HELP: &str = r"mx tui — open the worker dashboard
@@ -901,8 +800,6 @@ pub(crate) const WORKER_SUBMIT_HELP: &str = r#"mx worker submit-result — recor
 Usage:
   mx worker submit-result [--ok|--fail|--error] [--summary TEXT] [--files PATHS]
                           [--blocked TEXT] [--artifact PATH] [--stdin]
-  mx worker submit_result ...             alias of submit-result
-  mx worker submit ...                    alias of submit-result
   mx worker submit-result NAME ...        report about another worker (orchestrator)
 
 Appends one line to the worker's outbox
@@ -1149,9 +1046,8 @@ pub(crate) fn index() -> &'static str {
     })
 }
 
-/// The alias paragraph: every accepted spelling, grouped by canonical verb,
-/// with the undocumented ones in parentheses. One list, so the later step that
-/// drops the redundant spellings edits one table row.
+/// The alias paragraph: every accepted spelling, grouped by canonical verb.
+/// One list, so changing a spelling edits one table row.
 fn alias_block() -> String {
     let mut out = String::from(
         "Aliases work from the top level (`mx <word>`) and inside `mx worker <word>`:\n",
@@ -1171,11 +1067,7 @@ fn alias_block() -> String {
             } else {
                 format!("mx {alias}")
             };
-            let text = if crate::vocabulary::surface::is_hidden_alias(verb, alias) {
-                format!("({text})")
-            } else {
-                format!("`{text}`")
-            };
+            let text = format!("`{text}`");
             if !shown.contains(&text) {
                 shown.push(text);
             }
@@ -1194,7 +1086,7 @@ fn alias_block() -> String {
         out.push_str(&format!("  mx {:<22} {}\n", group.path, shown.join(", ")));
     }
     out.push_str(
-        "\nA spelling in parentheses is accepted today but no page documents it. A bare\n`mx worker` is `mx worker list`. A verb mx does not know falls back to an\nexecutable `mx-<verb>` on PATH, so `mx foo` runs `mx-foo`.",
+        "\nA bare `mx worker` is `mx worker list`. A verb mx does not know falls back to\nan executable `mx-<verb>` on PATH, so `mx foo` runs `mx-foo`.",
     );
     out
 }
@@ -1372,17 +1264,14 @@ pub(crate) fn compiled_texts() -> Vec<(&'static str, &'static str)> {
         ("HELP", index()),
         ("OBJECTIVE_HELP", OBJECTIVE_HELP),
         ("FEEDBACK_HELP", FEEDBACK_HELP),
-        ("LOCK_HELP", LOCK_HELP),
         ("INIT_HELP", INIT_HELP),
         ("INSTALL_HELP", render(INSTALL_HELP)),
         ("DOCS_HELP", DOCS_HELP),
         ("DOCTOR_HELP", DOCTOR_HELP),
         ("LOG_HELP", LOG_HELP),
-        ("HISTORY_HELP", HISTORY_HELP),
         ("CONFIG_HELP", CONFIG_HELP),
         ("MODELS_HELP", MODELS_HELP),
         ("RESTORE_HELP", RESTORE_HELP),
-        ("MASTER_HELP", MASTER_HELP),
         ("DASHBOARD_HELP", DASHBOARD_HELP),
         ("BACK_HELP", BACK_HELP),
         ("ORCHESTRATOR_PROMPT_HELP", ORCHESTRATOR_PROMPT_HELP),
@@ -1466,7 +1355,6 @@ mod tests {
             "mx worker list",
             "mx tui",
             "mx dashboard",
-            "mx history",
             "mx worker children",
             "mx worker spawn",
             "mx worker spawn-team",
@@ -1483,12 +1371,9 @@ mod tests {
             "mx worker kill",
             "mx worker approve",
             "mx worker deny",
-            "mx lock acquire",
-            "mx lock status",
             "mx objective",
             "mx feedback",
             "mx back",
-            "mx master",
             "mx doctor",
             "mx log",
             "mx config",
@@ -1632,7 +1517,7 @@ mod tests {
             &["worker"][..],
             &["worker", "spawn"][..],
             &["objective", "list"][..],
-            &["lock", "acquire"][..],
+            &["worker", "kill"][..],
             &["log"][..],
             &["log", "anything"][..],
             &["spawn"][..],
@@ -1650,9 +1535,6 @@ mod tests {
         let err = page_for(&path(&["typo"])).expect_err("an unknown topic must be refused");
         assert!(err.contains("unknown help topic `typo`"), "{err}");
         assert!(err.contains("mx help"), "{err}");
-        // `start` is a worker spelling, not a top-level one.
-        let err = page_for(&path(&["start"])).expect_err("worker-only spelling");
-        assert!(err.contains("did you mean `mx restart`"), "{err}");
         // A group validates its second word; a leaf ignores it.
         assert!(page_for(&path(&["objective", "bogus"])).is_err());
         assert_eq!(page_for(&path(&["log", "anything"])), Ok(LOG_HELP));
@@ -1767,18 +1649,15 @@ mod tests {
             ("HELP", index()),
             ("OBJECTIVE_HELP", OBJECTIVE_HELP),
             ("FEEDBACK_HELP", FEEDBACK_HELP),
-            ("LOCK_HELP", LOCK_HELP),
-            ("INIT_HELP", INIT_HELP),
+                ("INIT_HELP", INIT_HELP),
             ("INSTALL_HELP", render(INSTALL_HELP)),
             ("DOCS_HELP", DOCS_HELP),
         ("DOCTOR_HELP", DOCTOR_HELP),
             ("LOG_HELP", LOG_HELP),
-            ("HISTORY_HELP", HISTORY_HELP),
-            ("CONFIG_HELP", CONFIG_HELP),
+                ("CONFIG_HELP", CONFIG_HELP),
             ("MODELS_HELP", MODELS_HELP),
             ("RESTORE_HELP", RESTORE_HELP),
-            ("MASTER_HELP", MASTER_HELP),
-            ("DASHBOARD_HELP", DASHBOARD_HELP),
+                ("DASHBOARD_HELP", DASHBOARD_HELP),
             ("BACK_HELP", BACK_HELP),
             ("ORCHESTRATOR_PROMPT_HELP", ORCHESTRATOR_PROMPT_HELP),
             ("ORCHESTRATOR_SKILL_HELP", ORCHESTRATOR_SKILL_HELP),

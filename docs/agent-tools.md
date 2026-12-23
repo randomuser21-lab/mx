@@ -19,7 +19,7 @@ Three layers stack in every harness started by `mx worker spawn`:
 2. **The mx CLI.** `mx worker spawn|list|wait|inbox|messages|send|broadcast|
    status|submit-result|watch`, plus `mx objective`, `mx feedback report` and
    `mx back`. Same verbs for the orchestrator and for a worker inside a pane.
-3. **The dashboard** (`mx`, `mx tui`, `mx master`) for the human, who can watch,
+3. **The dashboard** (`mx`, `mx tui`) for the human, who can watch,
    type into a worker, restart it or close it.
 
 A subagent is your harness's own helper: the harness runs it for a task and
@@ -702,7 +702,7 @@ the name does not inherit the predecessor's results.
 
 - There is no `mx worker log`/`logs`: read the terminal with
   `mx worker capture NAME`, and the project diagnostics log with `mx log`
-  (failures, warnings and failed commands; `mx history` is the global trail).
+  (failures, warnings and failed commands).
 - There is no `mx worker purge` / `rm-files`: `mx worker kill --forget` closes
   the session and deletes the record, and the sandbox directory stays on disk
   for inspection.
@@ -736,7 +736,7 @@ the name does not inherit the predecessor's results.
 | Share a written objective | `mx objective write NAME TEXT` then `--objective` at spawn | pass the goal in the task |
 | Rewrite an objective | `mx objective write NAME TEXT --force` | yes, and `mx objective rm` too: the document is shared state with no caller gate, so every worker of a team can rewrite the goal its siblings spawned from |
 | Return to the orchestrator | `mx back` | `mx back` |
-| Watch, type, restart, close | `mx`, `mx tui`, `mx master` | n/a |
+| Watch, type, restart, close | `mx`, `mx tui` | n/a |
 
 ## Source map
 

@@ -13,7 +13,6 @@ mod feedback;
 mod install;
 mod lifecycle;
 mod list;
-mod lock;
 mod logcmd;
 mod models;
 mod objective;
@@ -30,8 +29,7 @@ pub(crate) use lifecycle::{
     cmd_back, cmd_kill, cmd_open, cmd_prune, cmd_restart, cmd_restore, cmd_send, cmd_wait,
 };
 pub(crate) use list::{cmd_children, cmd_list};
-pub(crate) use lock::cmd_lock;
-pub(crate) use logcmd::{cmd_history, cmd_log};
+pub(crate) use logcmd::cmd_log;
 pub(crate) use models::cmd_models;
 pub(crate) use objective::cmd_objective;
 pub(crate) use spawn::{cmd_approve, cmd_deny, cmd_spawn, cmd_spawn_team};
@@ -83,7 +81,7 @@ where
 ///   starts with `-`: `--task --socket` and `--task --help` keep their
 ///   payload (the `lifecycle` tests pin `--root`/`--socket` inside a
 ///   task). A value is never re-scanned for flags or globals.
-/// - `rest`/`take_rest` hand back the remainder verbatim, with no
+/// - `rest` hands back the remainder verbatim, with no
 ///   option scanning at all, for the free-tail commands (`send`,
 ///   `broadcast` and friends) whose tail is payload by position. A
 ///   caller that wants that semantics stops calling `next` and takes
@@ -129,19 +127,10 @@ impl<'a> ArgCursor<'a> {
     }
 
     /// Every token not yet consumed, verbatim and unscanned. Group
-    /// commands (`objective`/`feedback`/`lock`) take this as their tail
+    /// commands (`objective`/`feedback`) take this as their tail
     /// after consuming the subcommand, and hand it to the sub-parser.
     pub(crate) fn rest(&self) -> &'a [String] {
         &self.args[self.pos..]
-    }
-
-    /// [`Self::rest`], consuming the remainder so a later `next`
-    /// answers `None`. `lock acquire` takes the command after `--`
-    /// this way.
-    pub(crate) fn take_rest(&mut self) -> &'a [String] {
-        let rest = self.rest();
-        self.pos = self.args.len();
-        rest
     }
 
     /// Whether `arg` reads as an option rather than a positional: the
@@ -484,7 +473,7 @@ mod cli_tests {
         assert_eq!(cursor.next(), None);
     }
 
-    /// CLI-01a: `rest`/`take_rest` are the free tail - every remaining
+    /// CLI-01a: `rest` is the free tail - every remaining
     /// token verbatim, unscanned - and `--flag=value` is not split
     /// anywhere in the cursor: the token stays whole (and option-like),
     /// so exact-match callers reject it as unknown as they did before.
@@ -496,9 +485,6 @@ mod cli_tests {
         assert_eq!(cursor.peek(), Some("--help"));
         let tail = strings(&["--help", "--name=x", "fix --help"]);
         assert_eq!(cursor.rest(), tail.as_slice());
-        assert_eq!(cursor.take_rest(), tail.as_slice());
-        assert_eq!(cursor.next(), None);
-        assert!(cursor.rest().is_empty());
 
         assert!(ArgCursor::looks_like_option("--name=x"));
         assert!(ArgCursor::looks_like_option("--help"));

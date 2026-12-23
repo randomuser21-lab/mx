@@ -283,28 +283,10 @@ fn back_and_kill_refuse_a_second_positional() {
     assert!(json.contains("\"status\":\"killed\""), "{json}");
 }
 
-/// A fresh, process-unique global state home so `master` reads an isolated
-/// store (same idea as `tests/master.rs`).
-fn unique_state_home(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "mx-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// P2-B strict tails: `feedback path` and `master` take no positional, so an
-/// extra token must be named and refused. Before this, `feedback path extra`
-/// printed the path at exit 0 and `master extra` fell through to the
-/// interactive screen, both pretending the invocation had been clean.
+/// P2-B strict tail: `feedback path` takes no positional, so an extra
+/// token must be named and refused instead of printing the path at exit 0.
 #[test]
-fn feedback_path_and_master_refuse_an_extra_positional() {
+fn feedback_path_refuses_an_extra_positional() {
     let p = Project::new("cli-parsing-strict-tails");
     write_config(&p.dir);
 
@@ -320,29 +302,6 @@ fn feedback_path_and_master_refuse_an_extra_positional() {
     assert!(ok, "{err}");
     assert!(!out.trim().is_empty(), "no path printed: {out:?}");
 
-    // `master extra`: a positional is a usage mistake, never a reason to try
-    // the interactive screen.
-    let (ok, _, err) = p.run(&["master", "extra"]);
-    assert!(!ok, "master extra succeeded");
-    assert!(err.contains("unexpected argument `extra`"), "{err}");
-    assert!(err.contains("usage: mx master"), "{err}");
-    assert!(!err.contains("interactive terminal"), "{err}");
-
-    // The clean `--list` form still lists, from the same global store the
-    // worker record was written to.
-    let state = unique_state_home("cli-parsing-master-state");
-    let tmux = [("TMUX", "/tmp/tmux-1000/default,1,0")];
-    let (ok, _, err) = p.run_global(
-        &["worker", "spawn", "--name", "alpha", "--task", "x"],
-        &state,
-        &tmux,
-    );
-    assert!(ok, "{err}");
-    let (ok, list, err) = p.run_global(&["master", "--list"], &state, &[]);
-    assert!(ok, "{err}");
-    assert!(list.contains("alpha"), "master --list empty: {list:?}");
-    assert!(!list.contains("interactive terminal"), "{list}");
-    let _ = fs::remove_dir_all(&state);
 }
 
 /// The index promises "a bare `mx worker` is `mx worker list`". A flag in the

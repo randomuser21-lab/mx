@@ -71,12 +71,6 @@ fn the_observation_outputs_are_json() {
     let p = Project::new("json-observe");
     write_config(&p.dir);
     spawn_one(&p, "alpha");
-    // `acquire --ttl` *holds* the token for that long (that is what a lock is
-    // for), so the TTL is kept short: the point here is a taken lock's JSON,
-    // not the holding.
-    let (ok, _out, err) = p.run(&["lock", "acquire", "build", "--owner", "me", "--ttl", "1"]);
-    assert!(ok, "{err}");
-    json_of(&p, "lock status --json", &["lock", "status", "build", "--json"]);
     json_of(&p, "feedback list --json", &["feedback", "list", "--json"]);
     let (ok, out, err) = p.run(&["worker", "messages", "alpha", "--json"]);
     eprintln!("messages: {ok} {err}");
