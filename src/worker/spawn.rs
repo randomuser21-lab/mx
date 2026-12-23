@@ -77,7 +77,19 @@ pub(crate) fn spawn_with_existing(
     // timestamp can tie with the record written below, and the merge applies a
     // channel that is not older — which would make the new worker read `done`
     // before it ran. Consume it here, whatever path is claiming the name.
-    let _ = std::fs::remove_file(crate::registry::status_channel(root, name));
+    let stale_channel = crate::registry::status_channel(root, name);
+    if let Err(e) = std::fs::remove_file(&stale_channel) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            crate::log::warning(
+                "spawn",
+                &format!(
+                    "cannot remove stale status channel {}: {}",
+                    display_safe(&stale_channel.to_string_lossy(), false),
+                    display_safe(&e.to_string(), false)
+                ),
+            );
+        }
+    }
     if tmux.has_session(&session) {
         return Err(format!(
             "tmux session `{}` already exists but is not tracked; close it or choose another name",

@@ -24,14 +24,14 @@ pub(crate) struct PaneInfo {
     pub(crate) activity: u64,
 }
 
-/// The tmux implementation of [`crate::backend::Backend`].
+/// The tmux command runner: every tmux call in mx goes through this type.
 #[derive(Debug)]
 pub(crate) struct Tmux {
     pub socket: String,
     /// The server version, parsed from `-V`. `None` until a probe succeeds
     /// (a failed probe is not cached: the next call re-probes). A `OnceLock`
-    /// rather than a cell is what keeps `Tmux` `Sync`, and so shareable as a
-    /// `dyn Backend`.
+    /// rather than a cell is what keeps `Tmux` `Sync`, so one instance can be
+    /// shared across threads.
     version: std::sync::OnceLock<Option<String>>,
 }
 
