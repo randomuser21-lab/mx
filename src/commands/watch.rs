@@ -4,8 +4,7 @@
 //! `submit-result` still produces a `worker.finished` event from the synthetic
 //! `exited` state), then drains the persisted event log after the caller's
 //! cursor. `--since` starts from an earlier sequence number or unix timestamp
-//! instead of the current end of the log; `--any` returns as soon as the first
-//! matching worker finishes.
+//! instead of the current end of the log.
 
 use super::{ArgCursor, unknown_option};
 use crate::config::Config;
@@ -17,20 +16,18 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-const USAGE: &str = "usage: mx worker watch [NAME...] [--all] [--json] [--any] [--since SEQ|TIMESTAMP]";
+const USAGE: &str = "usage: mx worker watch [NAME...] [--all] [--json] [--since SEQ|TIMESTAMP]";
 
 pub(crate) fn cmd_watch(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {
     let mut names: Vec<String> = Vec::new();
     let mut all = false;
     let mut json = false;
-    let mut any = false;
     let mut since: Option<u64> = None;
     let mut cursor = ArgCursor::new(args);
     while let Some(arg) = cursor.next() {
         match arg {
             "--all" => all = true,
             "--json" => json = true,
-            "--any" => any = true,
             "--since" => {
                 let raw = cursor.flag_value("--since needs a sequence number or unix timestamp")?;
                 let value = raw.parse::<u64>().map_err(|_| {
@@ -87,9 +84,6 @@ pub(crate) fn cmd_watch(root: &Path, cfg: &Config, args: &[String]) -> Result<i3
                     print_event_human(&mut out, &event).map_err(|e| e.to_string())?;
                 }
                 out.flush().map_err(|e| e.to_string())?;
-                if any && event.kind == "worker.finished" {
-                    return Ok(0);
-                }
             }
         }
 

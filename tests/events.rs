@@ -168,7 +168,7 @@ fn natural_exit_emits_finished_event_once_and_runs_hook() {
 }
 
 #[test]
-fn watch_since_replays_events_and_any_returns_on_finish() {
+fn watch_since_replays_events_from_an_earlier_cursor() {
     let p = Project::new("events-watch-since");
     write_config(&p.dir);
     spawn_one(&p, "gamma");
@@ -181,21 +181,15 @@ fn watch_since_replays_events_and_any_returns_on_finish() {
     ]);
     assert!(ok, "{err}");
 
-    let started = Instant::now();
-    let (ok, out, err) = p.run(&[
-        "worker",
-        "watch",
-        "--all",
-        "--json",
-        "--since",
-        "0",
-        "--any",
-    ]);
-    assert!(ok, "watch failed: {err}");
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "watch --any did not return promptly"
+    let mut child = spawn_watch_child(
+        &p,
+        &["worker", "watch", "--all", "--json", "--since", "0"],
     );
+    // Give the watcher time to replay the persisted history, then stop it.
+    std::thread::sleep(Duration::from_millis(700));
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
     let lines: Vec<&str> = out.lines().collect();
     assert!(!lines.is_empty(), "watch printed nothing");
     for line in &lines {
@@ -208,50 +202,4 @@ fn watch_since_replays_events_and_any_returns_on_finish() {
     assert!(finished.contains("\"name\":\"gamma\""), "{finished}");
     assert!(finished.contains("\"status\":\"done\""), "{finished}");
     assert!(finished.contains("\"report\":\"ready\""), "{finished}");
-}
-
-#[test]
-fn watch_streams_a_finish_that_happens_while_it_runs() {
-    let p = Project::new("events-watch-live");
-    write_config(&p.dir);
-    spawn_one(&p, "delta");
-    let mut child = spawn_watch_child(&p, &["worker", "watch", "--all", "--json", "--any"]);
-    // Let the watcher start and establish its starting cursor at the current
-    // end of the log before the finish happens.
-    std::thread::sleep(Duration::from_millis(900));
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "watch exited before any worker finished"
-    );
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "submit-result",
-        "delta",
-        "--summary",
-        "live finish",
-    ]);
-    assert!(ok, "{err}");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("watch --any did not return after a live finish");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let output = child.wait_with_output().unwrap();
-    let out = String::from_utf8_lossy(&output.stdout).to_string();
-    let err = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(output.status.success(), "watch failed: {out} {err}");
-    let finished = out
-        .lines()
-        .find(|l| l.contains("\"event\":\"worker.finished\""))
-        .unwrap_or_else(|| panic!("no live finish in {out} {err}"));
-    assert_json_wellformed("watch live NDJSON", finished);
-    assert!(finished.contains("\"name\":\"delta\""), "{finished}");
-    assert!(finished.contains("\"report\":\"live finish\""), "{finished}");
 }

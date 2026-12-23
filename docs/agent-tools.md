@@ -253,7 +253,7 @@ tmux sessions and records alive.
 ## mx worker watch
 
 ```
-mx worker watch [NAME...] [--all] [--json] [--any] [--since SEQ|TIMESTAMP]
+mx worker watch [NAME...] [--all] [--json] [--since SEQ|TIMESTAMP]
 ```
 
 Streams worker lifecycle transitions. Each tick refreshes statuses from tmux
@@ -265,7 +265,6 @@ between watchers.
 
 - `--all` watches every worker (the default when no `NAME` is given).
 - `--json` prints one compact JSON object per event (NDJSON).
-- `--any` returns as soon as a matching worker finishes.
 - `--since SEQ|TIMESTAMP` replays events after a sequence number (or since a
   unix timestamp in seconds) instead of starting at the current end of the log.
 

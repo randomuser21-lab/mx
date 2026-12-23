@@ -916,7 +916,7 @@ workers behind keeps their tmux sessions and records alive.
 pub(crate) const WORKER_WATCH_HELP: &str = r#"mx worker watch — stream worker lifecycle events
 
 Usage:
-  mx worker watch [NAME...] [--all] [--json] [--any] [--since SEQ|TIMESTAMP]
+  mx worker watch [NAME...] [--all] [--json] [--since SEQ|TIMESTAMP]
 
 Watches worker status transitions and prints one line per transition. Every
 tick refreshes statuses from tmux too, so a harness that exits without calling
@@ -927,7 +927,6 @@ that file, so events are not lost between watchers.
 
   --all                  watch every worker (the default when no NAME is given)
   --json                 print each event as one compact JSON object (NDJSON)
-  --any                  return as soon as a matching worker finishes
   --since SEQ|TIMESTAMP  replay events after sequence SEQ (or since a unix
                          timestamp in seconds) instead of starting at now
 
@@ -938,8 +937,8 @@ Each JSON event carries `seq`, `event` (`worker.spawned`, `worker.status` or
 
 Without `--since` the watch starts at the current end of the log and prints
 transitions observed from then on. With `--since` it first replays the log
-after that cursor, then continues. With `--any` it exits 0 after printing the
-first `worker.finished` event in scope.
+after that cursor, then continues. Use `mx worker wait` when you want to stop
+as soon as a worker finishes.
 
 Finish hook:
   [notifications]

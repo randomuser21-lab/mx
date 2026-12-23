@@ -387,15 +387,14 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[
             flag("--all", false),
             flag("--json", false),
-            flag("--any", false),
             flag("--since", true),
         ],
         takes_free_text: false,
         fixed_positionals: 0,
         one_line: "stream worker lifecycle events",
-        example: "mx worker watch --all --json --any",
+        example: "mx worker watch --all --json",
         usage: &[
-            "worker watch [NAME...] [--all] [--json] [--any] [--since SEQ|TIMESTAMP]",
+            "worker watch [NAME...] [--all] [--json] [--since SEQ|TIMESTAMP]",
             "             stream worker lifecycle events as NDJSON",
         ],
         page: WORKER_WATCH_HELP,
