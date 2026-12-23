@@ -489,6 +489,7 @@ pub(crate) const WORKER_SPAWN_TEAM_HELP: &str = r#"mx worker spawn-team — star
 
 Usage:
   mx worker spawn-team --file SPEC.json [--open]
+                       [--approve|--no-approve]
                        [--max-in-flight N] [--memory-budget MB]
                        [--stream-timeout SECS]
   mx worker spawn-team SPEC.json
@@ -555,9 +556,11 @@ The report is one JSON object on stdout:
    "warnings":[{"name":…,"warning":…}],
    "deferred":["name",…]}       only when a stream stopped early
 
-Under general.default_approve = true nothing is launched: every member is
-recorded `pending` and listed in `created`, the streaming budget is dropped,
-and the exit status is 0. Approve them with `mx worker approve NAME`.
+With approval on (--approve, or general.default_approve = true) nothing is
+launched: every member is recorded `pending` and listed in `created`, the
+streaming budget is dropped, and the exit status is 0. --no-approve forces
+launch on even when general.default_approve is true. Approve pending members
+with `mx worker approve NAME`.
 
 Exit status is 0 when every member either started or was recorded `pending`
 for approval. It is 1 when no member started, when any member failed after

@@ -190,6 +190,8 @@ pub(crate) const VERBS: &[Verb] = &[
         aliases: &[],
         top_level_aliases: &[],
         flags: &[
+            flag("--approve", false),
+            flag("--no-approve", false),
             flag("--file", true),
             flag("-f", true),
             flag("--open", false),

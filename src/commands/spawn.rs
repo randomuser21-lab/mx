@@ -300,12 +300,16 @@ pub(crate) fn cmd_spawn_team(
     let mut max_in_flight: Option<usize> = None;
     let mut memory_budget: Option<u64> = None;
     let mut settle_secs: Option<u64> = None;
+    // Approval gate: absent leaves general.default_approve in charge.
+    let mut approve: Option<bool> = None;
     let mut cursor = ArgCursor::new(args);
     while let Some(arg) = cursor.next() {
         match arg {
             "--open" => {
                 open = true;
             }
+            "--approve" => approve = Some(true),
+            "--no-approve" => approve = Some(false),
             // `--max-in-flight N` and `--memory-budget MB` are the two knobs
             // the wave script had and mx lacked: at most N members at once,
             // and only while their declared memory fits in MB.
@@ -347,7 +351,7 @@ pub(crate) fn cmd_spawn_team(
                 return Err(unknown_option(
                     "spawn-team",
                     other,
-                    "usage: mx worker spawn-team --file SPEC.json [--open] [--max-in-flight N] [--memory-budget MB] [--stream-timeout SECS]\n  run `mx worker spawn-team --help` for the spec shape",
+                    "usage: mx worker spawn-team --file SPEC.json [--open] [--approve|--no-approve] [--max-in-flight N] [--memory-budget MB] [--stream-timeout SECS]\n  run `mx worker spawn-team --help` for the spec shape",
                 ))
             }
             other => {
@@ -398,17 +402,17 @@ pub(crate) fn cmd_spawn_team(
         settle_secs: settle_secs.unwrap_or(spec_budget.settle_secs),
     };
     let mut requests = spec.requests(Some(parent.as_str()), &cfg.general.default_harness);
-    // Parity with single `spawn`: `TeamSpec::requests`
-    // leaves `pending` at the `SpawnRequest` default (`false`), so every
-    // member would launch under `general.default_approve = true` unless the
-    // surface applies the config here. There is no team `--no-approve`.
+    // Parity with single `spawn`: `TeamSpec::requests` leaves `pending` at
+    // its default (`false`), so apply `--approve`/`--no-approve`, or
+    // general.default_approve when neither is given.
+    let pending = approve.unwrap_or(cfg.general.default_approve);
     for request in &mut requests {
-        request.pending = cfg.general.default_approve;
+        request.pending = pending;
     }
     // Same streaming caveat as a started team: pending records hold no
     // in-flight slot and never settle, so keep none of the budget when
     // every member is only being recorded for approval.
-    let budget = if cfg.general.default_approve {
+    let budget = if pending {
         worker::StreamBudget::default()
     } else {
         budget

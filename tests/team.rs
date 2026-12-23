@@ -647,6 +647,36 @@ fn spawn_team_honours_default_approve() {
     }
 }
 
+/// `--no-approve` overrides `general.default_approve = true` for a team, so
+/// every member launches instead of being recorded pending.
+#[test]
+fn spawn_team_no_approve_overrides_default_approve() {
+    let p = Project::new("team-no-approve");
+    write_config(&p.dir);
+    enable_default_approve(&p);
+
+    let spec = p.dir.join("team.json");
+    fs::write(
+        &spec,
+        r#"{"workers": [{"name": "live-one", "task": "a"}]}"#,
+    )
+    .unwrap();
+    let (ok, out, err) = p.run(&[
+        "worker",
+        "spawn-team",
+        "--file",
+        spec.to_str().unwrap(),
+        "--no-approve",
+    ]);
+    assert!(ok, "{err}\n{out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(
+        !record_segment(&json, "live-one").contains("\"status\":\"pending\""),
+        "--no-approve must launch the member: {json}"
+    );
+    assert!(p.fake_sessions().contains("mx-live-one"), "{}", p.fake_sessions());
+}
+
 /// A streaming budget orders *running* members: pending members hold no
 /// session, no slot and never settle, so under `default_approve` a team
 /// must record every member at once instead of stalling on the settle wait
