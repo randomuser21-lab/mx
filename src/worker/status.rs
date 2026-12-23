@@ -140,7 +140,7 @@ fn pane_send_lock_dir(root: &Path) -> PathBuf {
 /// `socket + session`: the same tmux session name exists on several
 /// servers, and typing must not cross them. The returned file is the
 /// guard: dropping it releases the lock. Acquisition is bounded by
-/// `registry::lock_file` (10 s), and every failure is an `Err` saying
+/// `util::lock_file` (10 s), and every failure is an `Err` saying
 /// the message was not sent — there is no lock-free fallback, because
 /// typing without the lock is exactly the merge this lock exists to
 /// prevent.
@@ -182,7 +182,7 @@ pub(crate) fn acquire_pane_send_lock(
                 display_safe(&e.to_string(), false)
             )
         })?;
-    crate::registry::lock_file(&file).map_err(|e| {
+    crate::util::lock_file(&file).map_err(|e| {
         format!(
             "cannot lock the pane send lock for session `{shown}`: {}; message not sent",
             display_safe(&e.to_string(), false)

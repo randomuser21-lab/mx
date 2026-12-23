@@ -9,7 +9,7 @@ mod value;
 
 pub(crate) use brief::{brief, default_config_text, orchestrator_instructions};
 pub(crate) use build::expand;
-pub(crate) use value::toml_string;
+pub(crate) use crate::util::toml_string;
 
 use self::parse::parse_file;
 use self::spec::builtin_harnesses;

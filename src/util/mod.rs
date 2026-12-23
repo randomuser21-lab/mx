@@ -8,6 +8,7 @@
 mod file_stem;
 mod fs;
 mod id;
+mod lock_file;
 mod memory;
 mod paths;
 mod sanitize;
@@ -15,6 +16,7 @@ mod shell;
 mod slug;
 mod suggest;
 mod time;
+mod toml;
 mod version;
 mod width;
 
@@ -23,6 +25,7 @@ pub(crate) use file_stem::{file_stem, file_stem_into};
 pub(crate) use file_stem::{file_stem_derivations, reset_file_stem_derivations};
 pub(crate) use fs::{atomic_write, atomic_write_durable, ensure_dir, O_NOFOLLOW, O_NONBLOCK};
 pub(crate) use id::random_id;
+pub(crate) use lock_file::lock_file;
 pub(crate) use memory::{limit_malloc_arenas, release_free_memory};
 pub(crate) use paths::{
     global_config_path, has_outbox_at, home_dir, mx_binary,
@@ -35,6 +38,7 @@ pub(crate) use shell::shell_quote;
 pub(crate) use slug::{fnv1a, slug_fell_back, slugify, truncate_slug};
 pub(crate) use suggest::did_you_mean;
 pub(crate) use time::{human_age, now_secs, parse_rfc3339_secs};
+pub(crate) use toml::toml_string;
 pub(crate) use version::{parse_version, version};
 #[cfg(test)]
 pub(crate) use width::boundary_at;

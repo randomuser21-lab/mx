@@ -746,7 +746,7 @@ the name does not inherit the predecessor's results.
 | Static help pages, the text `--help` prints | `src/vocabulary/help.rs` |
 | Verb dispatch and global options | `src/cli/dispatch.rs`, `src/cli/globals.rs` |
 | Spawn, team spawn, restart, kill, wait, status transitions | `src/worker/`, `src/commands/spawn.rs`, `src/commands/lifecycle.rs`, `src/commands/status.rs` |
-| Caller resolution (pane tty, env fallback) and launch environment | `src/worker/identity.rs`, `src/worker/spawn_support.rs` |
+| Caller resolution (pane tty, env fallback) and launch environment | `src/identity.rs`, `src/worker/spawn_support.rs` |
 | Worker record, JSON store, flock, tree order | `src/registry/` |
 | Inbox/outbox, cursors, result line | `src/inbox/` |
 | Message log and per-pane sends | `src/messages/`, `src/worker/session.rs`, `src/worker/broadcast.rs` |

@@ -499,7 +499,7 @@ pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], co
                 w.status = fresh.status.clone();
                 w.updated = fresh.updated;
                 if status_changed {
-                    crate::events::record_transition(root, &fresh, &prev_status, None);
+                    super::events::record_transition(root, &fresh, &prev_status, None);
                 }
                 remove_claimed(&claimed, stamp);
                 persisted += 1;

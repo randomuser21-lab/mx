@@ -185,12 +185,37 @@ fn watch_since_replays_events_from_an_earlier_cursor() {
         &p,
         &["worker", "watch", "--all", "--json", "--since", "0"],
     );
-    // Give the watcher time to replay the persisted history, then stop it.
-    std::thread::sleep(Duration::from_millis(700));
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut lines: Vec<String> = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                let done = line.contains("\"event\":\"worker.finished\"");
+                lines.push(line);
+                if done {
+                    break;
+                }
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("watch did not replay a finished event in time");
+            }
+        }
+    }
     let _ = child.kill();
-    let output = child.wait_with_output().unwrap();
-    let out = String::from_utf8_lossy(&output.stdout).to_string();
-    let lines: Vec<&str> = out.lines().collect();
+    let _ = child.wait();
     assert!(!lines.is_empty(), "watch printed nothing");
     for line in &lines {
         assert_json_wellformed("watch NDJSON", line);
@@ -198,7 +223,7 @@ fn watch_since_replays_events_from_an_earlier_cursor() {
     let finished = lines
         .iter()
         .find(|l| l.contains("\"event\":\"worker.finished\""))
-        .unwrap_or_else(|| panic!("no finished event in {out}"));
+        .unwrap_or_else(|| panic!("no finished event in {lines:?}"));
     assert!(finished.contains("\"name\":\"gamma\""), "{finished}");
     assert!(finished.contains("\"status\":\"done\""), "{finished}");
     assert!(finished.contains("\"report\":\"ready\""), "{finished}");

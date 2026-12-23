@@ -96,7 +96,7 @@ fn old_records_without_prime_fields_still_load() {
     let path = workers_dir(&root).join("legacy.json");
     std::fs::write(
             &path,
-            r#"{"name":"legacy","harness":"claude","task":"old","dir":"/tmp","session":"mx-legacy","created":1,"updated":1,"status":"waiting","orchestrator":"main","parent":"","depth":0,"socket":""}"#,
+            r#"{"name":"legacy","harness":"claude","task":"old","dir":"/tmp","session":"mx-legacy","version":1,"created":1,"updated":1,"status":"waiting","orchestrator":"main","parent":"","depth":0,"socket":""}"#,
         )
         .unwrap();
     let worker = read_worker(&path).unwrap();

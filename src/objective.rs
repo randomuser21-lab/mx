@@ -45,7 +45,7 @@ pub(crate) fn dir(root: &Path) -> PathBuf {
 /// A name whose slug runs past 40 characters is cut and the cut carries a short
 /// hash of the whole slug, so two long names sharing a prefix do not share one
 /// file (and `--force` cannot rewrite another team's objective). Same shape as
-/// [`crate::registry::file_stem`]; the hash is over the folded slug, so the two
+/// `registry::file_stem`; the hash is over the folded slug, so the two
 /// spellings of one long name still fold together.
 pub(crate) fn slug(name: &str) -> String {
     // `slugify` falls back to `worker` when the name has no usable character,

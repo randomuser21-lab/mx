@@ -10,7 +10,7 @@
 //! plan and `mx install`) and the trust-profile writer.
 use std::path::{Path, PathBuf};
 
-use crate::config::toml_string;
+use crate::util::toml_string;
 use crate::harness::ctx::{HarnessCtx, HarnessDriver, SpawnPlan};
 use crate::util::{atomic_write_durable, display_safe, session_key};
 

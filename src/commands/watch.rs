@@ -8,7 +8,7 @@
 
 use super::{ArgCursor, unknown_option};
 use crate::config::Config;
-use crate::events::{self, Event};
+use crate::registry::events::{self, Event};
 use crate::registry;
 use crate::util::display_safe;
 use crate::worker;

@@ -1686,7 +1686,7 @@ fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
         }
         std::fs::write(
             &record,
-            r#"{"name":"late","harness":"claude","task":"x","dir":"/tmp","session":"mx-late","created":1,"updated":1,"status":"waiting","orchestrator":"","parent":"","depth":0,"socket":""}"#,
+            r#"{"name":"late","harness":"claude","task":"x","dir":"/tmp","session":"mx-late","version":1,"created":1,"updated":1,"status":"waiting","orchestrator":"","parent":"","depth":0,"socket":""}"#,
         )
         .unwrap();
     });

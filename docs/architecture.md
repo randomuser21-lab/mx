@@ -72,18 +72,19 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/cli/` | 2392 | argv, global options (the post-command strip takes its value flags from the command table), dispatch, socket resolution, `resolve_root` | adding or changing a command, flag, or top-level flow |
 | `src/vocabulary/surface.rs` | 1373 | the one command table: canonical path, aliases (documented/hidden), flags, free-text arity, usage, page | adding a verb, an alias, a flag, or a command-list line anywhere |
 | `src/commands/` | 4347 | every `cmd_*` body: list, spawn, spawn-team, capture, inbox, messages, broadcast, status, wait, watch, restart, kill, children, doctor, log, models, objective, feedback, install, lock, config, init, back, open, restore, approve, deny, prune | changing what a CLI command does after dispatch |
-| `src/events.rs` | 380 | worker lifecycle event log (`events.jsonl`), dedup against the last event per incarnation, and the `[notifications] on_worker_finish` hook | changing the event schema, watch cursor or finish hook |
+| `src/registry/events.rs` | 380 | worker lifecycle event log (`events.jsonl`), dedup against the last event per incarnation, and the `[notifications] on_worker_finish` hook (inside `registry/` so transitions are recorded by the registry itself) | changing the event schema, watch cursor or finish hook |
 | `src/vocabulary/help.rs` | 1822 | the static help pages and the one `page_for` resolver; they answer before config loads, alongside the table in `vocabulary::surface` — the two form one level that `config`, `harness` and `commands` all read | adding a command's `--help`, or fixing what an option list promises |
 | `src/skill.rs` | 52 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
 | `src/dashboard/` | 3182 | the dashboard loop (`mod.rs`), refresh thread (`refresh`), key/action bridge (`actions`), draw | changing what a tick does or how the list is refreshed |
 | `src/tui/` | 5034 | dashboard `App` state, `handle_key` (`keys`), filter/tree/state, and `tui/paint/` (compose/paint, rows, overlays) | changing keys, state, screen flow, layout or styling |
 | `src/term/` | 1893 | raw `/dev/tty`: ioctl size, `poll` wait, key parser, ANSI/width handling | changing terminal input and output |
-| `src/worker/` | 6759 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; per-pane serialised send (lock failure is an error, no lock-free fallback); caller identity (pane/tty); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
+| `src/worker/` | 6759 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; per-pane serialised send (lock failure is an error, no lock-free fallback); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
 | `src/registry/` | 5512 | `Worker` record, JSON store, flock, tree order, status channels, snapshot memo | changing the record shape, listing, ordering, persistence, or self-reports |
 | `src/tmux/` | 2138 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/docs.rs` | 200 | the documentation compiled into the binary: `mx docs [TOPIC]` prints `docs/*.md` with no checkout, no config and no network | adding a doc topic, or changing what `mx docs` prints |
 | `src/vocabulary/` | 3195 | the command vocabulary: the verb table (`surface.rs`) and the static pages (`help.rs`), which reference each other and nothing above them | adding a verb, a flag or a page |
 | `src/config/` | 3013 | dependency-free TOML subset, defaults < global < project, placeholders (model only in `model_args`), harness command building, the worker brief and the project instructions block (`instructions.rs`), built-in harness names in that block | adding an arg, placeholder, or config key, or changing what `mx install` writes |
+| `src/identity.rs` | 430 | caller identity: resolve the controlling tty against tmux pane sessions, then the environment fallbacks; parent inference and name generation | changing who mx thinks is calling |
 | `src/harness/` | 1946 | one `Builtin` per harness in `builtins/<name>.rs` (launch spec, driver, the instructions file it reads, login marker) + the `BUILTINS` registry, the single source of the harness list every surface renders; identity is the `Builtin` (no enum) | adding/removing a built-in harness (one file + one registry line) |
 | `src/feedback/` | 468 | machine-wide `feedback.jsonl`: append, rotate, read, identity from env/record; the only human channel left | changing what a problem report stores or where it lands |
 | `src/inbox/` | 3055 | worker `OUTBOX.jsonl` reader, result-line writer, persisted per-reader cursor (at-least-once), path-safe channel names | changing worker reporting or cursor semantics |
@@ -95,64 +96,58 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/robustness.rs` | 323 | test-only robustness pass (`#![cfg(test)]`): worker-controlled channels fed malformed/oversized data must return without panicking or unbounded reads | changing hostile-input handling; exact error text is pinned by per-module tests |
 | `tests/` | 12290 | fake tmux `PATH` shim (`common/mod.rs`), argv/JSON contract, end-to-end command tests (`lifecycle`, `team`, `inbox`, `sanitize`, `install`, `commfix-*`, ...) | changing any argv, env var, launch flag, or JSON shape |
 
-### Dependency graph: one 15-module SCC, not a DAG
+### Dependency graph: a DAG, not a cycle
 
 Regenerated from `crate::<module>` references in production code (method
-below), the graph contradicts any layered/DAG reading of this crate: there
-is one non-trivial strongly connected component (SCC), with 15 modules, and
-every module in it can reach every other module in it by a directed
-`crate::` path:
-
-`config`, `dashboard`, `events`, `feed`, `harness`, `inbox`, `log`,
-`messages`, `objective`, `registry`, `term`, `tmux`, `tui`, `vocabulary`,
-`worker`.
-
-`cli`, `commands`, `docs`, `doc_refs`, `feedback`, `skill`, `util` and
-`main` are outside the SCC: the CLI layer and the leaves sit on top of or
-below the cycle, not inside it. Examples of cycles still inside the SCC:
-`config` <-> `harness` (config builds launch commands and reads harness
-metadata; harness writes config), `config` -> `vocabulary` -> `harness` ->
-`config`, `worker` -> `registry` -> `worker` and the
-`dashboard`/`tui`/`term`/`tmux`/`log`/`registry` loop.
+below), the module graph is acyclic: there is no non-trivial strongly
+connected component. `util` (with `log` just above it) is the floor, `cli` and
+`commands` sit on top, and every other module has a single direction:
 
 ```text
-# SCC (15 modules)
-config -> harness, log, objective, registry, util, vocabulary
-dashboard -> config, feed, inbox, log, registry, term, tmux, tui, util, worker
-events -> config, log, registry, util
-feed -> inbox, messages, registry
-harness -> config, log, util
-inbox -> log, registry, util
-log -> registry, util
-messages -> inbox, log, registry, util, worker
-objective -> registry, util
-registry -> events, log, util, worker
-term -> log, tmux, tui
+# Edges (production code, acyclic)
+log -> util
+objective -> util
+harness -> log, util
+vocabulary -> harness, util
+config -> harness, objective, util, vocabulary
+term -> log
 tmux -> log, term, util
-tui -> config, dashboard, feed, registry, term, util, worker
-vocabulary -> config, harness, skill, util
-worker -> config, events, harness, inbox, log, messages, objective, registry, tmux, util
-
-# Outside the SCC
-cli -> commands, config, dashboard, docs, tmux, util, vocabulary
-commands -> config, events, feedback, harness, inbox, log, messages, objective, registry, tmux, util, vocabulary, worker
+registry -> config, log, util
+identity -> config, log, registry, tmux, util
+inbox -> log, registry, util
+messages -> identity, inbox, log, registry, util
+feed -> inbox, messages, registry
+worker -> config, harness, identity, inbox, log, messages, objective, registry, tmux, util
+tui -> config, feed, inbox, registry, term, util, worker
+dashboard -> config, feed, inbox, log, registry, term, tmux, tui, util, worker
+feedback -> log, registry, util
 docs -> util
 doc_refs -> tui
-feedback -> log, registry, util
-main -> (none)
-robustness -> (none in production code; #![cfg(test)] file)
-skill -> (none)
-util -> (none)
+cli -> commands, config, dashboard, docs, tmux, util, vocabulary
+commands -> config, feedback, harness, inbox, log, messages, objective, registry, tmux, util, vocabulary, worker
 ```
+
+Why the tricky edges go one way:
+- `registry/events.rs` lives inside `registry`: every transition is recorded by
+  a registry save or status merge, so the registry owns the event log. The
+  finish hook reads `Config`, and `config` no longer calls `registry` (the file
+  lock and TOML quoting it needed moved to `util`).
+- `harness` no longer writes instructions: it returns
+  `instructions_file(harness)` and `commands/install` calls
+  `config::instructions::write_instructions`.
+- `identity` was lifted out of `worker`: `messages` resolves the caller through
+  it, and `worker` re-exports the same items.
+- `ResultHead` lives in `inbox`, so `tui` no longer references `dashboard`.
 
 Method (reproducible, Python): for each `src/**/*.rs`, the source module is
 the first component below `src/`. Exclude whole-file test modules (`tests.rs`,
-`*_tests.rs`, `tests_record.rs`, `tests_snapshot.rs`, `*/tests/*`) and
-`src/robustness.rs`, then remove every inline `#[cfg(test)] mod <name> { ... }`
-block. Count `crate::(<name>)` with a regex, keep targets among the modules
-declared by `mod` in `src/main.rs`, drop self-references, and compute SCCs
-(Tarjan/Kosaraju). References are textual, so intra-doc links outside test
-modules count.
+`*_tests.rs`, `tests_record.rs`, `tests_snapshot.rs`, `test_support.rs`,
+`*/tests/*`) and `src/robustness.rs`, then remove every inline
+`#[cfg(test)] mod <name> { ... }` block. Count `crate::(<name>)` with a regex,
+keep targets among the modules declared by `mod` in `src/main.rs`, drop
+self-references, and check that the graph has no cycle (Tarjan/Kosaraju).
+References are textual, so intra-doc links outside test modules count; link a
+module only when its layer allows it.
 
 ## Where to change what
 
@@ -160,7 +155,7 @@ modules count.
 |---|---|---|---|
 | Add or change a CLI command/flag | `src/vocabulary/surface.rs` row + `src/vocabulary/help.rs` page, `src/cli/` parser and dispatch | the `cmd_*` body in `src/commands/` | `tests/` command tests |
 | Change spawn/restart argv, env, launch flags | `src/worker/` | `src/config/` placeholders | fake tmux log assertions |
-| Change lifecycle events or the finish hook | `src/events.rs` | `src/registry/store.rs`, `src/registry/status.rs`, `src/worker/refresh.rs`, `src/commands/watch.rs`, `src/config/` | `tests/events.rs` |
+| Change lifecycle events or the finish hook | `src/registry/events.rs` | `src/registry/store.rs`, `src/registry/status.rs`, `src/worker/refresh.rs`, `src/commands/watch.rs`, `src/config/` | `tests/events.rs` |
 | Change a worker record or `list --json` | `src/registry/` | `src/commands/` JSON output | `tests/` JSON shape |
 | Change tmux behavior | `src/tmux/` | - | command tests |
 | Add a harness or built-in args | a new `src/harness/builtins/<name>.rs` (spec + driver + install) + one `mod`/array line in `builtins/mod.rs` | `mx doctor`, the help pages that render `builtin_names()`, `docs/agent-tools.md` | config + harness tests |

@@ -1,5 +1,12 @@
 # Architecture audits
 
+> **Historical snapshot.** These reports describe commit `a999fb6`, before the
+> refactor that removed `mx lock`, `mx master`, `mx history`, hidden aliases,
+> `MX_STATE_MODE=local` and the legacy `.mx/agents/` directory, and that turned
+> the module graph into a DAG. Statements about those commands and paths
+> describe the tree at that commit, not current `mx`. The findings still listed
+> as open below are kept for the record.
+
 Five independent reviews of this crate, run in parallel by five `mx` workers
 (one concern each) at commit `a999fb6`, each reporting to a scratch file that
 would have been lost with `target/`. The reports are kept here because the

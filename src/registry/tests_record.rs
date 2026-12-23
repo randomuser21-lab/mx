@@ -519,7 +519,7 @@ fn a_record_stays_within_its_size_budget() {
 fn raw_record(name: &str, created: u64, extra: &str) -> String {
     format!(
         "{{\"name\":\"{name}\",\"harness\":\"claude\",\"task\":\"x\",\"dir\":\"/tmp\",\
-         \"session\":\"mx-{name}\",\"created\":{created},\"updated\":{created},\
+         \"session\":\"mx-{name}\",\"version\":1,\"created\":{created},\"updated\":{created},\
          \"status\":\"running\",\"orchestrator\":\"\",\"parent\":\"\",\"depth\":0,\
          \"socket\":\"\",\"objective\":\"\",\"model\":\"\"{extra}}}"
     )
@@ -531,15 +531,13 @@ fn write_raw_record(root: &std::path::Path, name: &str, text: &str) -> PathBuf {
     path
 }
 
-/// RG-01 downgrade round-trip: a legacy (version-less) record carrying an
-/// unknown, potentially restrictive field is read, mutated, rewritten and
-/// re-read — the unknown field must survive the rewrite, and the rewrite
-/// must gain `version: 1` exactly once.
+/// RG-01 downgrade round-trip: a record carrying an unknown, potentially
+/// restrictive field is read, mutated, rewritten and re-read — the unknown
+/// field must survive the rewrite, and `version: 1` appears once.
 #[test]
 fn unknown_fields_survive_a_downgrade_rewrite() {
     let root = TempRoot::new("regunknown");
     ensure_state(&root).unwrap();
-    // No `version` key: a legacy v0 record, tolerated on read.
     let raw = raw_record(
         "rg01downgrade",
         424_242,
@@ -674,7 +672,7 @@ fn an_oversized_or_non_regular_record_is_refused() {
 fn t02_record(name: &str, created: u64) -> String {
     format!(
         "{{\"name\":\"{name}\",\"harness\":\"claude\",\"task\":\"x\",\"dir\":\"/tmp\",\
-         \"session\":\"mx-{name}\",\"created\":{created},\"updated\":{created},\
+         \"session\":\"mx-{name}\",\"version\":1,\"created\":{created},\"updated\":{created},\
          \"status\":\"running\",\"orchestrator\":\"\",\"parent\":\"\",\"depth\":0,\
          \"socket\":\"\",\"objective\":\"\",\"model\":\"\"}}"
     )
@@ -806,37 +804,27 @@ fn a_record_missing_its_name_or_a_session_is_rejected() {
     assert_eq!(&*worker.session, "");
 }
 
-/// The current defaults of a bare record. This pins today's lax reading
-/// (RG-05's target); it is not a claim that a record with almost every
-/// field absent *should* load.
+/// A record without `version` is a legacy v0 record and is refused. A
+/// versioned record without the identity fields is refused too: no defaults
+/// mask a truncated or hand-corrupted file.
 #[test]
-fn a_record_with_only_a_name_and_a_session_gets_the_current_defaults() {
+fn a_versionless_or_bare_record_is_refused() {
     let root = TempRoot::new("t02bare");
     ensure_state(&root).unwrap();
-    let before = crate::util::now_secs();
-    let worker = t02_scan(
+    let err = t02_scan(
         &root,
         "bare.json",
         "{\"name\":\"t02bare\",\"session\":\"mx-t02bare\"}",
     )
-    .unwrap();
-    let after = crate::util::now_secs();
-    assert_eq!(&*worker.harness, "claude");
-    assert_eq!(&*worker.task, "");
-    assert_eq!(&*worker.dir, std::path::Path::new("."));
-    assert_eq!(&*worker.status, "waiting");
-    assert_eq!(&*worker.orchestrator, "");
-    assert_eq!(&*worker.parent, "");
-    assert_eq!(worker.depth, 0);
-    assert_eq!(&*worker.socket, "");
-    assert_eq!(&*worker.objective, "");
-    assert_eq!(&*worker.model, "");
-    assert!(
-        worker.created >= before.saturating_sub(2) && worker.created <= after + 2,
-        "created {} must be the scanner's now, inside {before}..={after}",
-        worker.created
-    );
-    assert_eq!(worker.updated, worker.created);
+    .unwrap_err();
+    assert!(err.contains("missing version"), "{err}");
+    let err = t02_scan(
+        &root,
+        "barev1.json",
+        "{\"name\":\"t02bare\",\"session\":\"mx-t02bare\",\"version\":1}",
+    )
+    .unwrap_err();
+    assert!(err.contains("missing created"), "{err}");
 }
 
 /// Duplicated keys: the first occurrence wins (`read_worker_text` match
@@ -959,18 +947,18 @@ fn values_nested_past_the_scanner_limit_are_rejected() {
 
 /// `created`/`updated`/`depth` go through `Scan::u64`, which yields `None`
 /// for any valid JSON value that is not a `u64` (string, float, exponent,
-/// negative, bool, null, array, object). The record then falls back
-/// exactly as if the key were absent. This pins that current semantics;
-/// RG-05 intends to revisit the silent `created` default.
+/// negative, bool, null, array, object). For the identity fields `created`
+/// and `updated` that is a refusal; `depth` still falls back to 0.
 #[test]
 fn numeric_record_fields_with_wrong_types_fall_back_like_missing_values() {
     let root = TempRoot::new("t02num");
     ensure_state(&root).unwrap();
-    let before = crate::util::now_secs();
 
     let bad_values = [
         "\"730999\"", "1.5", "1e3", "-7", "true", "null", "{\"x\":1}", "[1,2]",
     ];
+    // A wrong-typed `created` or `updated` reads as missing and refuses the
+    // record instead of silently defaulting its identity.
     for (index, bad) in bad_values.iter().enumerate() {
         let created = 730_300 + index as u64;
         let name = format!("t02created{index}");
@@ -980,18 +968,9 @@ fn numeric_record_fields_with_wrong_types_fall_back_like_missing_values() {
             &format!("\"created\":{created}"),
             &format!("\"created\":{bad}"),
         );
-        let worker = t02_scan(&root, &format!("created{index}.json"), text.as_str()).unwrap();
-        let after = crate::util::now_secs();
-        assert!(
-            worker.created >= before.saturating_sub(2) && worker.created <= after + 2,
-            "created:{bad} must fall back to now, got {}",
-            worker.created
-        );
-        assert_ne!(worker.created, 730_999, "a string created must not be parsed");
-        assert_eq!(worker.updated, created, "a valid updated is untouched");
+        let err = t02_scan(&root, &format!("created{index}.json"), text.as_str()).unwrap_err();
+        assert!(err.contains("missing created"), "created:{bad}: {err}");
     }
-
-    // The same fallback for `updated` lands on the (valid) `created`.
     for (index, bad) in bad_values.iter().enumerate() {
         let created = 730_350 + index as u64;
         let name = format!("t02updated{index}");
@@ -1001,9 +980,8 @@ fn numeric_record_fields_with_wrong_types_fall_back_like_missing_values() {
             &format!("\"updated\":{created}"),
             &format!("\"updated\":{bad}"),
         );
-        let worker = t02_scan(&root, &format!("updated{index}.json"), text.as_str()).unwrap();
-        assert_eq!(worker.created, created);
-        assert_eq!(worker.updated, created, "updated:{bad} must fall back to created");
+        let err = t02_scan(&root, &format!("updated{index}.json"), text.as_str()).unwrap_err();
+        assert!(err.contains("missing updated"), "updated:{bad}: {err}");
     }
 
     // And for `depth` it lands on 0.
@@ -1116,11 +1094,11 @@ fn a_version_field_of_any_shape_is_tolerated_and_rewritten_once_as_1() {
         assert!(written.contains("\"version\": 1"), "{written}");
     }
 
-    // Absent (legacy v0) tolerated too, upgraded on rewrite.
+    // Absent (legacy v0) is refused now: a record must carry `version`.
     let base = t02_record("t02versionabsent", 730_720);
-    let worker = t02_scan(&root, "absent.json", base.as_str()).unwrap();
-    let written = to_json(&worker);
-    assert_eq!(written.matches("\"version\"").count(), 1, "{written}");
+    let absent = t02_replaced(&base, "\"version\":1,", "");
+    let err = t02_scan(&root, "absent.json", absent.as_str()).unwrap_err();
+    assert!(err.contains("missing version"), "{err}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1247,8 +1225,7 @@ fn an_unknown_status_is_read_verbatim_and_named_not_invented_away() {
 fn a_versioned_record_missing_an_identity_field_is_refused() {
     let root = TempRoot::new("rg05identity");
     ensure_state(&root).unwrap();
-    let base = t02_record("rg05v1", 740_001)
-        .replacen("{\"name\"", "{\"version\":1,\"name\"", 1);
+    let base = t02_record("rg05v1", 740_001);
     assert!(t02_scan(&root, "rg05ok.json", &base).is_ok(), "complete v1 parses");
 
     let cases: Vec<(&str, String, &str)> = vec![
@@ -1269,33 +1246,10 @@ fn a_versioned_record_missing_an_identity_field_is_refused() {
         assert!(err.contains(needle), "{label}: expected {needle:?}, got {err}");
     }
 
-    // The version-less legacy form keeps the historical defaults (the
-    // warning is the RG-05 change there, asserted by the bare-record
-    // behaviour pinned in TST-02a, which still parses).
-    let legacy = t02_replaced(&t02_record("rg05legacy", 740_002), "\"created\":740002,", "");
-    let worker = t02_scan(&root, "rg05legacy.json", &legacy).unwrap();
-    // The default is the file's own mtime, not the clock: a clock read made the
-    // same unchanged record parse to a different identity on every pass (and
-    // left the preserved-unknown-fields table growing forever). Pinned here so
-    // it cannot silently go back to `now`.
-    let mtime = std::fs::metadata(workers_dir(&root).join("rg05legacy.json"))
-        .unwrap()
-        .modified()
-        .unwrap()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    assert!(
-        worker.created.abs_diff(mtime) <= 1,
-        "legacy `created` must default to the file mtime {mtime}, got {}",
-        worker.created
-    );
-    // And it is stable across parses of the same bytes (the identity used by
-    // `Worker::incarnation_key`, which keys the preserved-fields table).
-    assert_eq!(
-        worker.created,
-        t02_scan(&root, "rg05legacy.json", &legacy).unwrap().created
-    );
+    // The version-less legacy form is refused now (no v0 reader).
+    let legacy = t02_replaced(&t02_record("rg05legacy", 740_002), "\"version\":1,", "");
+    let err = t02_scan(&root, "rg05legacy.json", &legacy).unwrap_err();
+    assert!(err.contains("missing version"), "{err}");
 }
 
 // ---- RG-06: periodic orphan sweep ----

@@ -112,7 +112,7 @@ pub(crate) fn append(root: &Path, name: &str, from: &str, text: &str) -> Result<
     let worker = if from.trim().is_empty() {
         // The bare CLI names no sender; the caller's own identity decides
         // which queue is writable.
-        crate::worker::caller_identity(root)
+        crate::identity::caller_identity(root)
             .and_then(|who| registry::find(root, &who).ok().flatten())
     } else {
         registry::find(root, from).ok().flatten()

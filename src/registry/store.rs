@@ -158,10 +158,10 @@ pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
         match previous.filter(|p| p.same_incarnation(worker)) {
             Some(prev) => {
                 if prev.status != worker.status {
-                    crate::events::record_transition(root, worker, &prev.status, None);
+                    super::events::record_transition(root, worker, &prev.status, None);
                 }
             }
-            None => crate::events::record_transition(root, worker, "", None),
+            None => super::events::record_transition(root, worker, "", None),
         }
     }
     written.map_err(|e| {

@@ -268,7 +268,7 @@ impl Terminal {
     }
 
     /// Erase the screen and home the cursor: the whole-screen form of what
-    /// [`crate::tui::paint`] writes row by row. The caller must drop its
+    /// `tui::paint` writes row by row. The caller must drop its
     /// cached frame (`paint`'s `prev`) whenever this is used, so the next
     /// frame is painted in full; a diff against the stale frame would redraw
     /// only the rows that happen to differ and leave the rest of the cleared

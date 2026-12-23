@@ -233,7 +233,7 @@ fn lock_instructions(path: &Path) -> Result<std::fs::File, String> {
                 display_safe(&e.to_string(), false)
             )
         })?;
-    crate::registry::lock_file(&file).map_err(|e| {
+    crate::util::lock_file(&file).map_err(|e| {
         format!(
             "cannot lock {}: {}",
             display_safe(&lock_path.display().to_string(), false),

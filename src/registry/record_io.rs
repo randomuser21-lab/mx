@@ -1,7 +1,7 @@
 use super::json::Json;
 use super::record::{KNOWN_STATUSES, Worker};
 use super::scan::{scan_literal, scan_number, scan_slice, scan_string, scan_string_into};
-use crate::util::{display_safe, now_secs, O_NOFOLLOW, O_NONBLOCK};
+use crate::util::{display_safe, O_NOFOLLOW, O_NONBLOCK};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read as _;
@@ -148,24 +148,6 @@ pub(crate) fn read_worker(path: &Path) -> Result<Worker, String> {
 /// skips the rest without materialising them, removes that churn. It validates as it
 /// goes (the same escapes, numbers and nesting rules as `Json::parse`) so a
 /// truncated or corrupt record is still rejected instead of half-read.
-/// Age anchor for a legacy record written before `created` existed: the file's
-/// own modification time.
-///
-/// Reading the clock here (`now_secs`) made the *same* unchanged record parse
-/// to a different identity on every pass: `created` is part of
-/// [`Worker::incarnation_key`], which keys [`PRESERVED_UNKNOWN_FIELDS`], so each
-/// 2 s dashboard pass inserted a fresh entry that no later rewrite could ever
-/// remove — an unbounded table on a record that never changes. The mtime is
-/// stable across parses and is a truthful age for the file. `now` only when the
-/// file cannot be stamped at all.
-fn record_created(path: &Path) -> u64 {
-    fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or_else(now_secs, |since| since.as_secs())
-}
-
 /// Record files whose status this process already reported as unreadable, so a
 /// 2 s refresh does not log the same line forever.
 static UNKNOWN_STATUS_WARNED: LazyLock<Mutex<HashSet<String>>> =
@@ -292,45 +274,19 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
     }
     let name = name.ok_or("missing name")?;
     let session = session.ok_or("missing session")?;
+    // Schema version 1 is required: there is no legacy v0 reader any more.
+    if !version_seen {
+        return Err("missing version".to_string());
+    }
     // RG-05: `created`/`updated`/`harness`/`status` are identity-bearing
-    // fields a current writer always emits, so their absence means the
-    // record was truncated or hand-corrupted — and the defaults below
-    // would mask it (a defaulted `created` of "now" never matches
-    // `update()`'s identity check, silently orphaning the worker). A
-    // record carrying a `version` key (every writer since RG-01) is
-    // therefore *required* to carry them all. A version-less legacy
-    // record keeps the historical defaults, but the defaulting is now
-    // warned about instead of silent. Presence is the `Option` check:
-    // a present-but-wrong-typed numeric field reads as missing, exactly
-    // as before, and now refuses (or warns) instead of falling back
-    // invisibly.
-    let mut missing_identity: Vec<&str> = Vec::new();
-    if created.is_none() {
-        missing_identity.push("created");
-    }
-    if updated.is_none() {
-        missing_identity.push("updated");
-    }
-    if harness.is_none() {
-        missing_identity.push("harness");
-    }
-    if status.is_none() {
-        missing_identity.push("status");
-    }
-    if !missing_identity.is_empty() {
-        if version_seen {
-            return Err(format!("missing {}", missing_identity[0]));
-        }
-        crate::log::warning(
-            "registry",
-            &format!(
-                "record {} is a legacy version-less record missing identity field(s) {}: defaults applied instead of refusing the record",
-                display_safe(&path.display().to_string(), false),
-                missing_identity.join(",")
-            ),
-        );
-    }
-    let created = created.unwrap_or_else(|| record_created(path));
+    // fields every writer emits, so their absence means the record was
+    // truncated or hand-corrupted, and defaults would mask it (a defaulted
+    // `created` never matches `update()`'s identity check, silently orphaning
+    // the worker). Presence is the `Option` check: a present-but-wrong-typed
+    // numeric field reads as missing and refuses.
+    let created = created.ok_or("missing created")?;
+    let updated = updated.ok_or("missing updated")?;
+    let harness = harness.ok_or("missing harness")?;
     // A status outside the vocabulary is read verbatim and never invented away
     // (SPEC-01 §1: `mx worker list --json` reports what the record says). Every
     // row of `can_transition` treats an unknown `from` as immovable, so such a
@@ -338,19 +294,19 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
     // `--forget`; the refusal message names the corrupt value so the operator
     // sees the cause instead of a transition they cannot explain
     // (`worker::kill::kill_refusal`).
-    let status = status.unwrap_or_else(|| "waiting".to_string());
+    let status = status.ok_or("missing status")?;
     if !KNOWN_STATUSES.contains(&status.as_str()) {
         warn_unknown_status_once(path, &status);
     }
     let worker = Worker {
         name: name.into(),
-        harness: intern(&harness.unwrap_or_else(|| "claude".to_string())),
+        harness: intern(&harness),
         task: task.unwrap_or_default().into(),
         dir: PathBuf::from(dir.unwrap_or_else(|| ".".to_string())).into(),
         session: session.into(),
         incarnation: incarnation.unwrap_or_default().into(),
         created,
-        updated: updated.unwrap_or(created),
+        updated,
         status: intern(&status),
         orchestrator: orchestrator.unwrap_or_default().into(),
         parent: parent.unwrap_or_default().into(),

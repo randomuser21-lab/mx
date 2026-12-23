@@ -1005,7 +1005,7 @@ pub(crate) fn write_record(
 ) {
     fs::create_dir_all(state_dir(dir).join("workers")).unwrap();
     let record = format!(
-        "{{\"name\":{},\"harness\":{},\"task\":{},\"dir\":{},\"session\":{},\"created\":1,\"updated\":1,\"status\":{},\"orchestrator\":\"\",\"parent\":{},\"depth\":0,\"socket\":\"\"}}",
+        "{{\"name\":{},\"harness\":{},\"task\":{},\"dir\":{},\"session\":{},\"version\":1,\"created\":1,\"updated\":1,\"status\":{},\"orchestrator\":\"\",\"parent\":{},\"depth\":0,\"socket\":\"\"}}",
         json_lit(name),
         json_lit(harness),
         json_lit(task),

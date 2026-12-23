@@ -12,7 +12,7 @@
 //! - the post-command `--root`/`--socket` rule ([`strip_safe_worker`],
 //!   [`strip_safe_command`]),
 //! - the brief's command list ([`brief_lines`]) and the harness instructions'
-//!   capability lines (`crate::config::instructions::capability_cli_lines`,
+//!   capability lines (`config::instructions::capability_cli_lines`,
 //!   printed through the `capability_cli_lines` render slot in `help.rs`),
 //! - `--help` position scanning ([`help_query`], which needs
 //!   `takes_free_text` to know where payload begins).

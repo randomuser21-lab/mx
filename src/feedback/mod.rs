@@ -50,7 +50,7 @@ fn lock_box(path: &Path) -> Result<std::fs::File, String> {
         .write(true)
         .open(&lock_path)
         .map_err(|e| format!("cannot open {}: {}", shown(&lock_path), display_safe(&e.to_string(), false)))?;
-    crate::registry::lock_file(&file)
+    crate::util::lock_file(&file)
         .map_err(|e| format!("cannot lock {}: {}", shown(&lock_path), display_safe(&e.to_string(), false)))?;
     Ok(file)
 }

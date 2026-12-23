@@ -28,7 +28,8 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
         ));
     }
     let harness = args.first().map(String::as_str);
-    let (file, path) = crate::harness::install(root, harness)?;
+    let file = crate::harness::instructions_file(harness)?;
+    let path = crate::config::instructions::write_instructions(root, file)?;
     match harness {
         Some(name) => println!(
             "{} integration installed for {}",

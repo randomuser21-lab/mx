@@ -115,7 +115,7 @@ pub(crate) struct App {
     pub(crate) seen: HashMap<String, u64>,
     /// The latest structured result per worker, from the refresh thread. Only
     /// the SELECTED row renders it, so this is one lookup per frame.
-    pub(crate) results: HashMap<String, crate::dashboard::ResultHead>,
+    pub(crate) results: HashMap<String, crate::inbox::ResultHead>,
     /// True while keystrokes go to the selected worker's pane instead of the
     /// dashboard: the worker's session becomes a terminal you can type into.
     pub(crate) input: bool,
@@ -293,7 +293,7 @@ pub(crate) struct Refresh {
     pub(crate) feed: Vec<crate::feed::Feed>,
     /// Latest structured result per worker, read by the refresh thread only for
     /// workers whose outbox grew this pass. Empty on an idle pass.
-    pub(crate) results: Vec<(String, crate::dashboard::ResultHead)>,
+    pub(crate) results: Vec<(String, crate::inbox::ResultHead)>,
 }
 
 /// One composed screen. `rows[row]` holds the styled text of a whole terminal

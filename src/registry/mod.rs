@@ -14,6 +14,7 @@
 //! - [`status`] — the per-worker status channel and its merge.
 
 mod json;
+pub(crate) mod events;
 mod lock;
 mod health;
 mod record;
@@ -55,7 +56,6 @@ pub(crate) use write::{to_json, to_json_line};
 #[cfg(test)]
 #[cfg(test)]
 pub(crate) use lock::reset_temp_sweep_for_test;
-pub(crate) use lock::lock_file;
 #[cfg(test)]
 pub(crate) use record_io::read_worker;
 #[cfg(test)]

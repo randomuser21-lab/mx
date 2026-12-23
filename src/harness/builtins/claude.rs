@@ -102,7 +102,8 @@ mod tests {
     #[test]
     fn install_claude_writes_the_instructions_block_only() {
         let root = crate::util::TempRoot::new("cl-install");
-        crate::harness::install(&root, Some("claude")).unwrap();
+        let file = crate::harness::instructions_file(Some("claude")).unwrap();
+        crate::config::instructions::write_instructions(&root, file).unwrap();
         assert!(root.join("CLAUDE.md").exists());
         let written: Vec<String> = std::fs::read_dir(root.path())
             .unwrap()

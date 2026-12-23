@@ -11,8 +11,8 @@
 //! so the same synthetic transition is observed on every refresh tick; the log
 //! check is what keeps it one event (and one hook run) instead of one per tick.
 
+use super::{Json, Worker};
 use crate::config::Config;
-use crate::registry::{Json, Worker};
 use crate::util::{
     O_NOFOLLOW, display_safe, ensure_dir, now_secs, outbox_path_into, project_state_dir,
 };
@@ -196,7 +196,7 @@ fn acquire_lock(root: &Path) -> Result<EventLock, String> {
         .write(true)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    crate::registry::lock_file(&file)
+    crate::util::lock_file(&file)
         .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
     Ok(EventLock { _file: file })
 }
@@ -230,13 +230,13 @@ fn render_event(
     use std::fmt::Write as _;
     let mut out = String::with_capacity(256);
     let _ = write!(out, "{{\"seq\":{seq},\"event\":");
-    crate::registry::json_string_into(&mut out, kind);
+    super::json_string_into(&mut out, kind);
     out.push_str(",\"name\":");
-    crate::registry::json_string_into(&mut out, &worker.name);
+    super::json_string_into(&mut out, &worker.name);
     out.push_str(",\"status\":");
-    crate::registry::json_string_into(&mut out, &worker.status);
+    super::json_string_into(&mut out, &worker.status);
     out.push_str(",\"prev_status\":");
-    crate::registry::json_string_into(&mut out, prev_status);
+    super::json_string_into(&mut out, prev_status);
     out.push_str(",\"exit_code\":");
     match exit_code {
         Some(code) => {
@@ -245,13 +245,13 @@ fn render_event(
         None => out.push_str("null"),
     }
     out.push_str(",\"report\":");
-    crate::registry::json_string_into(&mut out, report);
+    super::json_string_into(&mut out, report);
     out.push_str(",\"dir\":");
-    crate::registry::json_string_into(&mut out, &worker.dir.to_string_lossy());
+    super::json_string_into(&mut out, &worker.dir.to_string_lossy());
     out.push_str(",\"harness\":");
-    crate::registry::json_string_into(&mut out, &worker.harness);
+    super::json_string_into(&mut out, &worker.harness);
     out.push_str(",\"incarnation\":");
-    crate::registry::json_string_into(&mut out, &incarnation_key(worker));
+    super::json_string_into(&mut out, &incarnation_key(worker));
     let _ = write!(out, ",\"ts\":{ts}}}");
     out
 }

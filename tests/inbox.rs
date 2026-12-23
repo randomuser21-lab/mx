@@ -585,14 +585,14 @@ fn list_is_project_wide_where_children_is_scoped() {
     spawn_one(&p, "beta");
     // The parent is whoever is calling: MX_AGENT, exactly as a worker's own
     // shell sees it.
-    let (ok, out, err) = p.run_env(
+    let (ok, _out, err) = p.run_env(
         &["worker", "spawn", "--name", "alpha-kid", "--task", "x"],
         &[("MX_AGENT", "alpha"), ("MX_ACTOR", "alpha")],
     );
     assert!(ok, "{err}");
     // The parent is whoever is calling: MX_AGENT, exactly as a worker's own
     // shell sees it.
-    let (ok, out, err) = p.run_env(
+    let (ok, _out, err) = p.run_env(
         &["worker", "spawn", "--name", "beta-kid", "--task", "x"],
         &[("MX_AGENT", "beta"), ("MX_ACTOR", "beta")],
     );

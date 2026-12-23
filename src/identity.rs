@@ -621,7 +621,7 @@ pub(crate) fn unmanaged_session(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::identity::*;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
     /// One lock for every test that mutates the process environment.
@@ -679,7 +679,7 @@ mod tests {
         // stay under `approvals/` even for a name validation would pass.
         let root = Path::new("/tmp/mx-approval-root");
         for name in ["../escape", "a/b", "/abs", "plain"] {
-            let path = super::super::approve::approval_file(root, name);
+            let path = crate::worker::approval_file(root, name);
             let approvals = crate::util::project_state_dir(root).join("approvals");
             assert!(
                 path.parent() == Some(approvals.as_path()),

@@ -8,6 +8,7 @@
 use super::{refresh_statuses, LoopState};
 use crate::config::Config;
 use crate::log;
+use crate::inbox::ResultHead;
 use crate::registry;
 use crate::tui::{self, App};
 use crate::util::{now_secs, O_NOFOLLOW, O_NONBLOCK};
@@ -32,13 +33,6 @@ enum Outcome {
 /// draw path never touches the filesystem, and clipped there, so it never
 /// measures or trims. Every field is small and `Clone`, so absorbing a pass
 /// allocates only for a worker whose result actually changed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ResultHead {
-    pub ok: bool,
-    pub summary: Box<str>,
-    pub artifact: Box<str>,
-}
-
 /// Cap on the bytes one result read touches: the last 4 KiB of an outbox is
 /// several hundred records, so a pass never walks a worker's history for this.
 const RESULT_TAIL_CAP: u64 = 4 << 10;

@@ -26,7 +26,7 @@ pub(crate) enum Key {
     CtrlA,
     CtrlE,
     /// Any other control byte: in input mode it is forwarded to the worker
-    /// pane as its tmux name `C-x` by [`crate::tmux::Tmux::send_key`], so a
+    /// pane as its tmux name `C-x` by `tmux::Tmux::send_key`, so a
     /// session can receive the keys a terminal would send.
     Ctrl(char),
     /// A whole bracketed paste (`ESC[200~` … `ESC[201~`) as one event

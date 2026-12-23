@@ -313,7 +313,7 @@ impl Tmux {
     /// Best-effort `display-message -p FORMAT` probe: a transport failure or
     /// an empty answer reads as "absent" on purpose. Its callers only record
     /// a return target on the pressing session (`bind_return_key`), feed the
-    /// orchestrator-name heuristic (`worker/identity.rs`, `#S`) or pick the
+    /// orchestrator-name heuristic (`identity.rs`, `#S`) or pick the
     /// client `switch_client` moves (`#{client_tty}`); all degrade safely to
     /// no recording / the next fallback when tmux cannot answer, so no
     /// `Result` variant here.

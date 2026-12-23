@@ -144,7 +144,7 @@ pub(crate) fn refresh_statuses_full(
             }
             set_health(worker, pane, now);
             if worker.status != previous_status {
-                crate::events::record_transition(root, worker, &previous_status, cfg);
+                crate::registry::events::record_transition(root, worker, &previous_status, cfg);
             }
             continue;
         }
@@ -162,7 +162,7 @@ pub(crate) fn refresh_statuses_full(
         // give a wedged turn a bounded retry before declaring it failed.
         maybe_retry_turn_failure(root, worker, pane, now, cfg);
         if worker.status != previous_status {
-            crate::events::record_transition(root, worker, &previous_status, cfg);
+            crate::registry::events::record_transition(root, worker, &previous_status, cfg);
         }
     }
     // Derive the idle visibility signal last, so it sees the activity clock

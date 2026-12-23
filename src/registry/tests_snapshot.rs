@@ -1,7 +1,6 @@
 use super::tests::sample;
 use super::*;
 use crate::util::TempRoot;
-use std::path::PathBuf;
 
 /// Resident bytes the record memo holds, for the size test below.
 fn memo_bytes() -> usize {

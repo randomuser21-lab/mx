@@ -371,7 +371,7 @@ fn append_limited(path: &Path, line: &str, limit: u64) -> std::io::Result<()> {
         .truncate(false)
         .write(true)
         .open(lock_path(path))?;
-    crate::registry::lock_file(&lock_file)?;
+    crate::util::lock_file(&lock_file)?;
     // Rotation keeps the log bounded without a daemon: the previous file is
     // one rename away, and losing the oldest lines is the right trade for a
     // diagnostics trail. No fsync: a log line is not worth stalling the

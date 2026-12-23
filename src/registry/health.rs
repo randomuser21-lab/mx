@@ -3,7 +3,7 @@
 //! It lives beside the record because it is a field of it, and a data module
 //! that has to name the lifecycle layer to describe its own field is a
 //! back-edge (`registry -> worker`). `worker` re-exports it, so the call sites
-//! and their spelling (`crate::worker::Health`) are unchanged.
+//! and their spelling (`worker::Health`) are unchanged.
 
 /// Liveness of one worker's harness, derived from its pane.
 ///

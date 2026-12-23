@@ -300,7 +300,7 @@ pub(super) fn lock_cursor(root: &Path, cursor_file: &Path) -> Result<CursorLockG
                 display_safe(&e.to_string(), false)
             )
         })?;
-    registry::lock_file(&file).map_err(|e| {
+    crate::util::lock_file(&file).map_err(|e| {
         format!(
             "cannot lock {}: {}",
             display_safe(&path.display().to_string(), false),

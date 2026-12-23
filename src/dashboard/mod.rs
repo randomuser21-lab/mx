@@ -11,7 +11,6 @@ mod actions;
 mod draw;
 mod refresh;
 
-pub(crate) use refresh::ResultHead;
 
 use crate::config::Config;
 use crate::registry::{self, Worker};

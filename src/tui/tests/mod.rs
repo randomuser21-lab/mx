@@ -134,10 +134,10 @@ fn result_of(
     ok: bool,
     summary: &str,
     artifact: &str,
-) -> (String, crate::dashboard::ResultHead) {
+) -> (String, crate::inbox::ResultHead) {
     (
         name.to_string(),
-        crate::dashboard::ResultHead {
+        crate::inbox::ResultHead {
             ok,
             summary: summary.into(),
             artifact: artifact.into(),

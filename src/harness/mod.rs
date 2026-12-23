@@ -19,24 +19,17 @@ mod tests;
 pub(crate) use builtins::{builtin_names, from_name, Builtin, BUILTINS};
 pub(crate) use ctx::{HarnessCtx, TaskDelivery};
 
-/// `mx install`: write the project instructions block into the one file the
-/// harness reads.
+/// The instructions file `mx install <harness>` writes for one harness name.
 ///
 /// A worker is controlled through the CLI alone, so there is nothing
 /// harness-specific to install: eight of the nine built-ins read `AGENTS.md`
 /// and Claude Code reads `CLAUDE.md`, which is a field on the spec rather than
 /// a hook. A name mx does not ship is still refused, because a silent success
-/// would leave a project believing it was wired.
-pub(crate) fn install(
-    root: &std::path::Path,
-    harness: Option<&str>,
-) -> Result<(String, std::path::PathBuf), String> {
-    let spec = match harness {
-        None => {
-            // No harness named: the file every harness but Claude Code reads.
-            return crate::config::instructions::write_instructions(root, "AGENTS.md")
-                .map(|path| ("AGENTS.md".to_string(), path));
-        }
+/// would leave a project believing it was wired. The caller does the write
+/// (`config::instructions`), so the harness layer stays below config.
+pub(crate) fn instructions_file(harness: Option<&str>) -> Result<&'static str, String> {
+    match harness {
+        None => Ok("AGENTS.md"),
         Some(name) => {
             let builtin = from_name(name);
             if std::ptr::eq(builtin, &builtins::CUSTOM) {
@@ -46,9 +39,7 @@ pub(crate) fn install(
                     builtin_names()
                 ));
             }
-            builtin.spec
+            Ok(builtin.spec.instructions_file)
         }
-    };
-    crate::config::instructions::write_instructions(root, spec.instructions_file)
-        .map(|path| (spec.instructions_file.to_string(), path))
+    }
 }
