@@ -134,51 +134,6 @@ fn a_record_stored_under_an_old_filename_is_reused() {
 }
 
 #[test]
-fn workers_directory_wins_over_a_legacy_duplicate() {
-    let root = TempRoot::new("regprec");
-    ensure_state(&root).unwrap();
-    let worker = Worker {
-        incarnation: "".into(),
-        name: "dup".into(),
-        harness: "claude".into(),
-        task: "x".into(),
-        dir: PathBuf::from("/tmp").into(),
-        session: "mx-dup".into(),
-        created: 1,
-        updated: 1,
-        status: "running".into(),
-        orchestrator: "".into(),
-        parent: "".into(),
-        depth: 0,
-        socket: "".into(),
-        model: "".into(),
-        objective: "".into(),
-        health: crate::registry::Health::Unknown,
-        last_output_secs: None,
-        turn_failures: 0,
-        turn_retry_at: None,
-        idle: false,
-    };
-    save(&root, &worker).unwrap();
-    // A legacy copy with the same canonical filename and a much newer
-    // timestamp must not shadow the workers/ record.
-    let legacy = legacy_agents_dir(&root);
-    std::fs::create_dir_all(&legacy).unwrap();
-    let mut stale = worker.clone();
-    stale.updated = worker.updated + 100;
-    std::fs::write(
-        legacy.join(format!("{}.json", file_stem(&worker.name))),
-        to_json(&stale),
-    )
-    .unwrap();
-    let listed = list(&root).unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].updated, 1);
-    let found = find(&root, "dup").unwrap().unwrap();
-    assert_eq!(found.updated, 1);
-}
-
-#[test]
 fn a_list_older_than_the_parse_does_not_revive_a_stale_record() {
     let root = TempRoot::new("regstale");
     ensure_state(&root).unwrap();
@@ -284,10 +239,10 @@ fn a_corrupt_record_warns_once_per_stamp() {
     assert_eq!(corrupt_warning_count(), 2, "a new stamp re-warns");
 }
 
-/// A second file for one name (workers/ + a legacy copy) ranks onto the *same*
-/// slot, so `ranked.len() == total` stops proving that every slot's file is
-/// still on disk. When it hid a deleted record, the steady path emitted that
-/// dead record's row again on every pass, unchanged, as a ghost line.
+/// A second file for one name (a renamed copy under workers/) ranks onto the
+/// *same* slot, so `ranked.len() == total` stops proving that every slot's
+/// file is still on disk. When it hid a deleted record, the steady path
+/// emitted that dead record's row again on every pass, unchanged.
 #[test]
 fn a_duplicate_name_never_resurrects_a_vanished_record_in_a_steady_pass() {
     let root = TempRoot::new("regdupe");
@@ -297,10 +252,12 @@ fn a_duplicate_name_never_resurrects_a_vanished_record_in_a_steady_pass() {
     let previous = list_snapshot(&root, None).unwrap();
     assert_eq!(previous.workers.len(), 2);
 
-    // A legacy copy of `alpha` under a second file name, and beta's file gone.
-    let agents = legacy_agents_dir(&root);
-    std::fs::create_dir_all(&agents).unwrap();
-    std::fs::write(agents.join("alpha-legacy.json"), to_json(&sample("alpha", 2))).unwrap();
+    // A renamed copy of `alpha` under a second file name, and beta's file gone.
+    std::fs::write(
+        workers_dir(&root).join("alpha-renamed.json"),
+        to_json(&sample("alpha", 2)),
+    )
+    .unwrap();
     std::fs::remove_file(workers_dir(&root).join(format!("{}.json", file_stem("beta")))).unwrap();
 
     let listing = list_snapshot(&root, Some(previous)).unwrap();

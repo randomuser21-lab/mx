@@ -79,7 +79,7 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/tui/` | 5034 | dashboard `App` state, `handle_key` (`keys`), filter/tree/state, and `tui/paint/` (compose/paint, rows, overlays) | changing keys, state, screen flow, layout or styling |
 | `src/term/` | 1893 | raw `/dev/tty`: ioctl size, `poll` wait, key parser, ANSI/width handling | changing terminal input and output |
 | `src/worker/` | 6759 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; per-pane serialised send (lock failure is an error, no lock-free fallback); caller identity (pane/tty); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
-| `src/registry/` | 5512 | `Worker` record, JSON store, flock, tree order, legacy records, status channels, snapshot memo, and the per-store `root` marker naming the project it holds | changing the record shape, listing, ordering, persistence, or self-reports |
+| `src/registry/` | 5512 | `Worker` record, JSON store, flock, tree order, status channels, snapshot memo | changing the record shape, listing, ordering, persistence, or self-reports |
 | `src/tmux/` | 2138 | every tmux call: exact targets, new session, capture, send, panes, pane ttys, liveness, status hint | changing how mx talks to tmux; never call tmux elsewhere |
 | `src/docs.rs` | 200 | the documentation compiled into the binary: `mx docs [TOPIC]` prints `docs/*.md` with no checkout, no config and no network | adding a doc topic, or changing what `mx docs` prints |
 | `src/vocabulary/` | 3195 | the command vocabulary: the verb table (`surface.rs`) and the static pages (`help.rs`), which reference each other and nothing above them | adding a verb, a flag or a page |
@@ -430,8 +430,8 @@ the previous dashboard produced no frame at all within 6 s.
   `workers.lock`. The filename is derived but not authoritative:
   listing also matches by content, and legacy records under
 - Worker records are local runtime state, not source. `.gitignore` ignores the
-  whole `/.mx/` tree (records, `workers.lock`, generated `agents/`, `omp/`,
-  `ORCHESTRATOR.md`), so worker state never appears in `git status`. This
+  whole `/.mx/` tree, and the state store lives under `~/.mx/projects/`,
+  so worker state never appears in `git status`. This
   repository ships without a `.mx/` directory, and `mx init` creates
   the optional project config when needed.
 - `mx worker list --json` and the dashboard read one record shape through

@@ -162,25 +162,22 @@ fn nesting_limit_is_still_enforced() {
     assert!(Json::parse(&ok).is_ok());
 }
 
-/// `record_paths` maps each record's name to its real on-disk path, reading
-/// `workers/` first and then the legacy `agents/` directory, content-matching
-/// a renamed file and skipping anything that is not a readable `.json`
-/// record. The status merge depends on this to find a legacy record whose
-/// file name is not `file_stem(name)`.
+/// `record_paths` maps each record's name to its real on-disk path,
+/// content-matching a renamed file and skipping anything that is not a
+/// readable `.json` record. The status merge depends on this to find a
+/// record whose file name is not `file_stem(name)`.
 #[test]
-fn record_paths_resolves_renamed_and_legacy_records() {
+fn record_paths_resolves_renamed_records() {
     let root = TempRoot::new("record-paths");
     ensure_state(&root).unwrap();
     let canonical = sample("alpha", 1);
     save(&root, &canonical).unwrap();
     let canonical_path = workers_dir(&root).join(format!("{}.json", file_stem(&canonical.name)));
 
-    // A legacy record under agents/ whose file name is not the canonical stem.
-    let legacy_dir = legacy_agents_dir(&root);
-    std::fs::create_dir_all(&legacy_dir).unwrap();
-    let legacy = sample("beta", 2);
-    let legacy_path = legacy_dir.join("old-copy.json");
-    std::fs::write(&legacy_path, to_json(&legacy)).unwrap();
+    // A renamed record under workers/ whose file name is not the canonical stem.
+    let renamed = sample("beta", 2);
+    let renamed_path = workers_dir(&root).join("old-copy.json");
+    std::fs::write(&renamed_path, to_json(&renamed)).unwrap();
 
     // Noise that must be ignored: a non-json file and an unreadable json file.
     std::fs::write(workers_dir(&root).join("notes.txt"), "ignore me").unwrap();
@@ -196,8 +193,8 @@ fn record_paths_resolves_renamed_and_legacy_records() {
     assert_eq!(by_name("alpha").as_deref(), Some(canonical_path.as_path()));
     assert_eq!(
         by_name("beta").as_deref(),
-        Some(legacy_path.as_path()),
-        "a renamed legacy record resolves to its real path"
+        Some(renamed_path.as_path()),
+        "a renamed record resolves to its real path"
     );
     assert!(!paths.iter().any(|(_, p)| p.ends_with("notes.txt")));
     assert!(!paths.iter().any(|(_, p)| p.ends_with("broken.json")));

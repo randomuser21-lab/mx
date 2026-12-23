@@ -33,12 +33,6 @@ pub(crate) fn workers_dir(root: &Path) -> PathBuf {
     project_state_dir(root).join("workers")
 }
 
-/// Directory created by mx <= 0.1. Kept readable so existing workers survive
-/// the rename.
-pub(crate) fn legacy_agents_dir(root: &Path) -> PathBuf {
-    project_state_dir(root).join("agents")
-}
-
 /// A temp file left by `atomic_write` is `<stem>.tmp.<pid>.<rand>`: a crash
 /// between `File::create` and `rename` orphans it. Older than this, it is safe
 /// to sweep; a live write finishes in milliseconds, so an hour never races one.
@@ -62,16 +56,14 @@ pub(crate) fn reset_temp_sweep_for_test() {
 pub(crate) fn ensure_state(root: &Path) -> Result<(), String> {
     let dir = workers_dir(root);
     ensure_dir(&dir).map_err(|e| format!("cannot create state directory: {e}"))?;
-    // Hygiene: reap temp files a crashed writer left behind — in the
-    // workers directory and in the legacy `agents/` directory alike
-    // (RG-06), periodically rather than only once per process, so a
-    // long-lived dashboard does not accumulate them until restart. A
-    // racing second sweeper is harmless: removals are idempotent.
+    // Hygiene: reap temp files a crashed writer left behind (RG-06),
+    // periodically rather than only once per process, so a long-lived
+    // dashboard does not accumulate them until restart. A racing second
+    // sweeper is harmless: removals are idempotent.
     let now = crate::util::now_secs();
     if now >= LAST_TMP_SWEEP.load(Ordering::Relaxed) + TMP_SWEEP_INTERVAL_SECS {
         LAST_TMP_SWEEP.store(now, Ordering::Relaxed);
         sweep_temp_files(&dir);
-        sweep_temp_files(&legacy_agents_dir(root));
     }
     Ok(())
 }

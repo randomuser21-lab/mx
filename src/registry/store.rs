@@ -1,4 +1,4 @@
-use super::lock::{legacy_agents_dir, lock, workers_dir};
+use super::lock::{lock, workers_dir};
 use super::record::Worker;
 use super::record_io::read_worker;
 use crate::util::file_stem;
@@ -46,12 +46,11 @@ pub(crate) fn find_with_listing(
 /// name with no file anywhere gets the canonical path.
 ///
 /// Resolving by content costs a scan, so the scan result is memoised per
-/// root in `DIR_INDEX`, keyed to the identity stamp of both record
-/// directories: a create/delete/rename in either directory changes the
-/// stamp and forces one rebuild, while a content rewrite (which cannot
-/// move a record) leaves the index valid. `save` refreshes the stamp
-/// after every write, canonical or legacy, so a bulk creation costs one
-/// scan total instead of one per record.
+/// root in `DIR_INDEX`, keyed to the identity stamp of the workers
+/// directory: a create/delete/rename changes the stamp and forces one
+/// rebuild, while a content rewrite (which cannot move a record) leaves
+/// the index valid. `save` refreshes the stamp after every write, so a
+/// bulk creation costs one scan total instead of one per record.
 fn save_path(root: &Path, name: &str) -> PathBuf {
     let canonical = workers_dir(root).join(format!("{}.json", file_stem(name)));
     if read_worker(&canonical).is_ok_and(|live| &*live.name == name) {
@@ -72,15 +71,12 @@ fn dir_stamp(dir: &Path) -> (u64, u64, SystemTime) {
     }
 }
 
-fn dirs_stamp(root: &Path) -> ((u64, u64, SystemTime), (u64, u64, SystemTime)) {
-    (
-        dir_stamp(&workers_dir(root)),
-        dir_stamp(&legacy_agents_dir(root)),
-    )
+fn dirs_stamp(root: &Path) -> (u64, u64, SystemTime) {
+    dir_stamp(&workers_dir(root))
 }
 
 struct DirIndex {
-    stamp: ((u64, u64, SystemTime), (u64, u64, SystemTime)),
+    stamp: (u64, u64, SystemTime),
     paths: HashMap<String, PathBuf>,
 }
 
@@ -288,40 +284,31 @@ where
 }
 
 /// Map each record's name to its real on-disk path, content-matching non-
-/// canonical files the way [`remove`] does: a renamed or legacy record whose
-/// file name is not `file_stem(name)` still resolves. The status merge needs
-/// this because it otherwise rebuilds a canonical path that does not exist for
-/// those records and silently drops their report. `workers/` is read first and
-/// a read error there is fatal (matching [`list`](super::list)); a broken
-/// legacy directory is skipped.
+/// canonical files the way [`remove`] does: a renamed record whose file
+/// name is not `file_stem(name)` still resolves. The status merge needs
+/// this because it otherwise rebuilds a canonical path that does not exist
+/// for those records and silently drops their report. A read error is
+/// fatal (matching [`list`](super::list)).
 pub(crate) fn record_paths(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut out = Vec::new();
-    for (index, dir) in [workers_dir(root), legacy_agents_dir(root)]
-        .iter()
-        .enumerate()
-    {
-        if !dir.exists() {
+    let dir = workers_dir(root);
+    if !dir.exists() {
+        return Ok(out);
+    }
+    let entries = fs::read_dir(&dir).map_err(|e| {
+        format!(
+            "cannot read {}: {}",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
             continue;
         }
-        let entries = match fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) if index > 0 => continue,
-            Err(e) => {
-                return Err(format!(
-                    "cannot read {}: {}",
-                    display_safe(&dir.display().to_string(), false),
-                    display_safe(&e.to_string(), false)
-                ))
-            }
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|x| x.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(w) = read_worker(&path) {
-                out.push((w.name.to_string(), path));
-            }
+        if let Ok(w) = read_worker(&path) {
+            out.push((w.name.to_string(), path));
         }
     }
     Ok(out)
@@ -338,10 +325,8 @@ pub(crate) fn remove(root: &Path, name: &str) -> Result<(), String> {
     // non-canonical file is content-checked, never skipped: a copy of the same
     // record under another name must not survive the forget, whatever order the
     // directory returns its entries in.
-    for dir in [workers_dir(root), legacy_agents_dir(root)] {
-        if !dir.exists() {
-            continue;
-        }
+    let dir = workers_dir(root);
+    if dir.exists() {
         let entries = fs::read_dir(&dir).map_err(|e| {
             format!(
                 "cannot read {}: {}",
@@ -370,9 +355,7 @@ pub(crate) fn remove(root: &Path, name: &str) -> Result<(), String> {
                 })?;
                 continue;
             }
-            if read_worker(&path)
-                .is_ok_and(|a| &*a.name == name)
-            {
+            if read_worker(&path).is_ok_and(|a| &*a.name == name) {
                 fs::remove_file(&path).map_err(|e| {
                     format!(
                         "cannot remove {}: {}",

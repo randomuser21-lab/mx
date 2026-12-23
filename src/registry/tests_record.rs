@@ -1298,10 +1298,10 @@ fn a_versioned_record_missing_an_identity_field_is_refused() {
     );
 }
 
-// ---- RG-06: periodic orphan sweep, workers/ and legacy agents/ ----
+// ---- RG-06: periodic orphan sweep ----
 
 #[test]
-fn the_temp_sweep_repeats_and_covers_the_legacy_agents_dir() {
+fn the_temp_sweep_repeats() {
     let root = TempRoot::new("rg06sweep");
     reset_temp_sweep_for_test();
     ensure_state(&root).unwrap();
@@ -1317,23 +1317,16 @@ fn the_temp_sweep_repeats_and_covers_the_legacy_agents_dir() {
     let stale_workers = workers_dir(&root).join("alpha.tmp.4242.abcdef");
     std::fs::write(&stale_workers, "orphan").unwrap();
     backdate(&stale_workers);
-    let agents = legacy_agents_dir(&root);
-    std::fs::create_dir_all(&agents).unwrap();
-    let stale_agents = agents.join("beta.tmp.4242.abcdef");
-    std::fs::write(&stale_agents, "orphan").unwrap();
-    backdate(&stale_agents);
     let fresh = workers_dir(&root).join("gamma.tmp.4242.abcdef");
     std::fs::write(&fresh, "live writer").unwrap();
 
     // Without the interval elapsing a second ensure_state sweeps nothing;
-    // with the clock reset (interval elapsed) both stale orphans go, in
-    // workers/ and in the legacy agents/ directory alike, and the fresh
-    // temp of a live writer survives.
+    // with the clock reset (interval elapsed) the stale orphan goes and the
+    // fresh temp of a live writer survives.
     ensure_state(&root).unwrap();
     assert!(stale_workers.exists(), "no sweep before the interval elapses");
     reset_temp_sweep_for_test();
     ensure_state(&root).unwrap();
     assert!(!stale_workers.exists(), "stale workers/ temp swept");
-    assert!(!stale_agents.exists(), "stale agents/ temp swept");
     assert!(fresh.exists(), "a fresh temp is never swept");
 }

@@ -1,4 +1,4 @@
-use super::lock::{legacy_agents_dir, workers_dir};
+use super::lock::workers_dir;
 use super::record::Worker;
 use super::record_io::read_worker;
 use crate::util::file_stem;
@@ -172,9 +172,7 @@ pub(crate) struct Remembered {
     /// `root_id`). A file name + directory rank is unique only inside one
     /// root; without this the memo could move a record across projects.
     root: u32,
-    /// 0 for `workers/`, 1 for the legacy `agents/` directory. A file name is
-    /// only unique within one directory, and the directory is a constant per
-    /// file, so a byte is the whole rule.
+    /// Directory rank; always 0 now that only `workers/` exists.
     dir: u8,
     pub(crate) file: Box<str>,
     stamp: RecordStamp,
@@ -314,18 +312,11 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
         p.set(next);
         next
     });
-    let mut dirs = vec![workers_dir(root)];
-    let legacy = legacy_agents_dir(root);
-    if legacy.exists() {
-        dirs.push(legacy);
-    }
-    // Deterministic precedence: a record in workers/ wins over the legacy
-    // agents/ directory, then the canonical filename within that directory,
-    // then the most recently updated copy. The directory rank must be part of
-    // the key: `canonical` is relative to each directory, so a legacy record
-    // stored under its canonical name used to tie with the workers/ copy.
-    // Ranked records are deduplicated by name below, which keeps the previous
-    // copy of a name only when the copy just ranked higher.
+    let dirs = vec![workers_dir(root)];
+    // Deterministic precedence: the canonical filename wins, then the most
+    // recently updated copy. Ranked records are deduplicated by name below,
+    // which keeps the previous copy of a name only when the copy just ranked
+    // higher.
     let mut ranked: Vec<((u8, u8, u64), usize)> = Vec::new();
     let mut ranked_slots: HashSet<usize> = HashSet::new();
     let mut duplicate_slot = false;
@@ -335,8 +326,6 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
         }
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
-            // A broken legacy directory must not hide a healthy registry.
-            Err(_) if index > 0 => continue,
             Err(e) => {
                 return Err(format!(
                     "cannot read {}: {}",
@@ -436,8 +425,8 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
                 parsed_new.push(Some(parsed));
             }
             let at = chosen.expect("a record is either reused or just parsed");
-            // Two files for one name (workers/ + a legacy copy, or the fork
-            // RG-04 prevents) both rank onto the *same* slot through the reuse
+            // Two files for one name (a renamed copy, or the fork RG-04
+            // prevents) both rank onto the *same* slot through the reuse
             // key, so `ranked.len() == total` no longer proves every slot's file
             // is still on disk: it can hide a slot whose file was deleted
             // behind a duplicate that pushed a second rank. The steady path

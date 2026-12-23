@@ -53,7 +53,6 @@ pub(crate) use store::save_if_identity;
 pub(crate) use write::{to_json, to_json_line};
 
 #[cfg(test)]
-pub(crate) use lock::legacy_agents_dir;
 #[cfg(test)]
 pub(crate) use lock::reset_temp_sweep_for_test;
 pub(crate) use lock::lock_file;
