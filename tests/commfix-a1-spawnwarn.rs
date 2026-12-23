@@ -21,7 +21,7 @@ use std::fs;
 /// Turn on `general.default_approve` in the fixture config, so a spawn
 /// lands on the pending path without a `--approve` flag.
 fn enable_default_approve(p: &Project) {
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let text = fs::read_to_string(&config).unwrap();
     fs::write(
         &config,
@@ -73,7 +73,7 @@ fn spawn_with_unknown_objective_warns_and_stays_pending() {
     );
     assert!(out.contains("pending approval"), "{out}");
     let project_log =
-        fs::read_to_string(p.dir.join(".mx/mx.log")).unwrap_or_default();
+        fs::read_to_string(state_dir(&p.dir).join("mx.log")).unwrap_or_default();
     assert!(
         project_log.contains("warn spawn objective `ghost-objective` has no document yet"),
         "the warning also reaches the project log: {project_log}"

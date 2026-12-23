@@ -24,7 +24,7 @@ fn inbox_reads_appends_once_and_persists_the_cursor() {
         "cursor must be encoded: {out}"
     );
     // The cursor file lives beside the worker records.
-    let cursors: Vec<_> = fs::read_dir(p.dir.join(".mx/workers"))
+    let cursors: Vec<_> = fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with(".inbox.cursor"))
@@ -191,7 +191,7 @@ fn inbox_since_replays_without_moving_the_cursor() {
     assert!(ok, "{err}");
     assert_eq!(out.matches("\"line\":").count(), 2, "{out}");
     // The stored cursor still points after line 1, and --since moved nothing.
-    let saved: Vec<_> = fs::read_dir(p.dir.join(".mx/workers"))
+    let saved: Vec<_> = fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with(".inbox.cursor"))
@@ -284,9 +284,9 @@ fn inbox_reads_a_killed_worker_and_forget_seeds_the_cursor_at_eof() {
     let (ok, out, err) = p.run(&["worker", "inbox", "gone", "--json"]);
     assert!(ok, "{err}");
     assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
-    assert!(p.dir.join(".mx/workers").exists());
+    assert!(state_dir(&p.dir).join("workers").exists());
     let cursors = |p: &Project| {
-        fs::read_dir(p.dir.join(".mx/workers"))
+        fs::read_dir(state_dir(&p.dir).join("workers"))
             .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(".inbox.cursor"))

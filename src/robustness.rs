@@ -42,7 +42,7 @@ fn worker(dir: &Path, name: &str) -> Worker {
 
 fn inbox_root(tag: &str) -> TempRoot {
     let root = TempRoot::new(&format!("robust-inbox-{tag}"));
-    fs::create_dir_all(root.join(".mx/workers")).unwrap();
+    fs::create_dir_all(crate::util::project_state_dir(&root).join("workers")).unwrap();
     root
 }
 
@@ -89,7 +89,7 @@ fn read_now(root: &Path, w: &Worker) -> Outcome {
 #[test]
 fn record_truncated_and_invalid_never_panics() {
     let root = TempRoot::new("robust-rec-bad");
-    let dir = root.join(".mx/workers");
+    let dir = crate::util::project_state_dir(&root).join("workers");
     fs::create_dir_all(&dir).unwrap();
     let cases: &[&[u8]] = &[
         b"",
@@ -114,7 +114,7 @@ fn record_truncated_and_invalid_never_panics() {
 #[test]
 fn record_deeply_nested_returns_err_not_stack_overflow() {
     let root = TempRoot::new("robust-rec-deep");
-    let dir = root.join(".mx/workers");
+    let dir = crate::util::project_state_dir(&root).join("workers");
     fs::create_dir_all(&dir).unwrap();
     // Unknown key with a value nested far past the 64-deep guard.
     let mut text = String::from("{\"name\":\"x\",\"session\":\"s\",\"extra\":");
@@ -133,7 +133,7 @@ fn record_deeply_nested_returns_err_not_stack_overflow() {
 #[test]
 fn record_oversized_and_symlink_are_refused() {
     let root = TempRoot::new("robust-rec-big");
-    let dir = root.join(".mx/workers");
+    let dir = crate::util::project_state_dir(&root).join("workers");
     fs::create_dir_all(&dir).unwrap();
 
     // > 1 MiB: refused by the size guard, not read.

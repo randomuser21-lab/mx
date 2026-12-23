@@ -322,7 +322,7 @@ fn a_refused_binding_warns_and_the_worker_starts() {
     // The binding only exists when a return key is configured, so the fixture
     // has to ask for one: `return_key = ""` (the default) means the branch is
     // never reached and a green test would prove nothing.
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,

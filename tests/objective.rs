@@ -13,7 +13,7 @@ fn spawn_records_the_objective_and_passes_it_in_the_brief() {
         "Acceptance: forge test green.",
     ]);
     assert!(ok, "{err}");
-    assert!(p.dir.join(".mx/objectives/de-risk-mx.md").is_file());
+    assert!(state_dir(&p.dir).join("objectives/de-risk-mx.md").is_file());
 
     // A second write refuses to clobber, and --force replaces.
     let (ok, _, err) = p.run(&["objective", "write", "de-risk-mx", "nope"]);
@@ -119,7 +119,7 @@ fn objective_write_reads_stdin_and_rm_keeps_workers() {
     assert!(shown.contains("line two"), "{shown}");
     let (ok, _, err) = p.run(&["objective", "rm", "piped"]);
     assert!(ok, "{err}");
-    assert!(!p.dir.join(".mx/objectives/piped.md").is_file());
+    assert!(!state_dir(&p.dir).join("objectives/piped.md").is_file());
     let (ok, _, err) = p.run(&["objective", "rm", "piped"]);
     assert!(!ok);
     assert!(err.contains("no objective named"), "{err}");
@@ -146,7 +146,7 @@ fn a_worker_may_write_the_shared_objective() {
     assert!(shown.contains("moved"), "{shown}");
     let (ok, _, err) = p.run_env(&["objective", "rm", "shared"], &env);
     assert!(ok, "{err}");
-    assert!(!p.dir.join(".mx/objectives/shared.md").is_file());
+    assert!(!state_dir(&p.dir).join("objectives/shared.md").is_file());
 }
 
 /// CLI-02 strict tails: a surplus positional is refused *before* anything
@@ -163,7 +163,7 @@ fn objective_rm_show_and_list_refuse_surplus_arguments() {
     assert!(err.contains("unexpected argument `goal-b`"), "{err}");
     assert!(err.contains("usage: mx objective rm NAME"), "{err}");
     assert!(
-        p.dir.join(".mx/objectives/goal-a.md").is_file(),
+        state_dir(&p.dir).join("objectives/goal-a.md").is_file(),
         "goal-a was deleted despite the refusal"
     );
 
@@ -178,7 +178,7 @@ fn objective_rm_show_and_list_refuse_surplus_arguments() {
     // A clean rm still works afterwards.
     let (ok, _, err) = p.run(&["objective", "rm", "goal-a"]);
     assert!(ok, "{err}");
-    assert!(!p.dir.join(".mx/objectives/goal-a.md").exists());
+    assert!(!state_dir(&p.dir).join("objectives/goal-a.md").exists());
 }
 
 /// CLI-03: --root written *after* the command is a global option for

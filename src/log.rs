@@ -566,8 +566,9 @@ mod tests {
     fn candidate_needs_an_existing_state_dir() {
         let dir = temp_dir("candidate");
         assert!(candidate(&dir).is_none());
-        std::fs::create_dir_all(dir.join(".mx")).unwrap();
-        assert_eq!(candidate(&dir).unwrap(), dir.join(".mx").join("mx.log"));
+        let state = crate::util::project_state_dir(&dir);
+        std::fs::create_dir_all(&state).unwrap();
+        assert_eq!(candidate(&dir).unwrap(), state.join("mx.log"));
     }
 
     #[test]

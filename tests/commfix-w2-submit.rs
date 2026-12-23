@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 /// The on-disk record for a `write_record` fixture (file stem is the name).
 fn fixture_record(p: &Project, name: &str) -> String {
-    fs::read_to_string(p.dir.join(".mx/workers").join(format!("{name}.json"))).unwrap()
+    fs::read_to_string(state_dir(&p.dir).join("workers").join(format!("{name}.json"))).unwrap()
 }
 
 /// Whether an on-disk record text carries `status`.
@@ -41,7 +41,7 @@ fn record_has_status(text: &str, status: &str) -> bool {
 /// Spawned records are pretty-printed on disk (`"name": "queuew"`), so the
 /// compact spelling alone never matches them (see `record_has_status`).
 fn spawned_record(p: &Project, name: &str) -> PathBuf {
-    fs::read_dir(p.dir.join(".mx/workers"))
+    fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
@@ -60,7 +60,7 @@ fn spawned_record(p: &Project, name: &str) -> PathBuf {
 /// queued in `.mx/status/<stem>.status` for the host to merge, and the
 /// record on disk keeps its old status. Returns the lock path to undo.
 fn break_registry_lock(p: &Project) -> PathBuf {
-    let lock = p.dir.join(".mx/workers.lock");
+    let lock = state_dir(&p.dir).join("workers.lock");
     let _ = fs::remove_file(&lock);
     fs::create_dir(&lock).unwrap();
     lock
@@ -73,7 +73,7 @@ fn break_registry_lock(p: &Project) -> PathBuf {
 /// mx queues to `queuew-<hash>.status`, so a fixture would look unqueued.
 fn status_channel(p: &Project, record: &Path) -> PathBuf {
     let stem = record.file_stem().unwrap().to_str().unwrap();
-    p.dir.join(".mx/status").join(format!("{stem}.status"))
+    state_dir(&p.dir).join("status").join(format!("{stem}.status"))
 }
 
 /// A refused transition (`registry::record`: Direct writes may only move

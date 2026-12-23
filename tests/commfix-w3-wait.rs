@@ -31,7 +31,6 @@ fn spawn_wait_child(p: &Project, args: &[&str]) -> Child {
     let mut command = Command::new(mx());
     command.args(args).current_dir(&p.dir).env("PATH", path);
     scrub_worker_env(&mut command);
-    command.env("MX_STATE_MODE", "local");
     command.env("MX_STATE_HOME", p.dir.join("state-home"));
     command.env("HOME", p.dir.join("test-home"));
     command
@@ -46,7 +45,7 @@ fn spawn_wait_child(p: &Project, args: &[&str]) -> Child {
 /// name is a derived stem, not the worker name. Spawned records
 /// are pretty-printed on disk (`"name": "vanish"`).
 fn record_file(p: &Project, name: &str) -> std::path::PathBuf {
-    fs::read_dir(p.dir.join(".mx/workers"))
+    fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())

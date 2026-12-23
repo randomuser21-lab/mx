@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 fn project(tag: &str) -> crate::util::TempRoot {
     let root = crate::util::TempRoot::new(&format!("inbox-{tag}"));
-    fs::create_dir_all(root.join(".mx/workers")).unwrap();
+    fs::create_dir_all(crate::util::project_state_dir(&root).join("workers")).unwrap();
     root
 }
 fn worker(root: &Path, name: &str) -> Worker {
@@ -414,7 +414,7 @@ fn a_read_only_state_directory_reads_without_persisting() {
     let root = project("ro-state");
     let w = worker(&root, "w");
     append(&w, "{\"n\":1}\n");
-    let state = root.join(".mx");
+    let state = crate::util::project_state_dir(&root);
     // The read-only shape: the lock cannot be created, but the channel is
     // readable. The read must still return the lines.
     fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();

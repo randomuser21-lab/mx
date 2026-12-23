@@ -228,12 +228,12 @@ fn inbox_sanitizes_name_and_outbox_lines() {
 #[test]
 fn config_labels_and_commands_are_sanitized() {
     let p = Project::new("sanitize-config");
-    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
     // Put the raw control bytes in the file: the config reader preserves them
     // verbatim inside a quoted value.
     let evil = "\x1b]0;owned\x07";
     fs::write(
-        p.dir.join(".mx/config.toml"),
+        state_dir(&p.dir).join("config.toml"),
         format!(
             r#"
 [general]
@@ -316,7 +316,7 @@ fn record_newlines_cannot_forge_a_second_stderr_line() {
     // harness label, and a config error reaches the same sink.
     let evil = format!("Evil\n{forged}");
     fs::write(
-        p.dir.join(".mx/config.toml"),
+        state_dir(&p.dir).join("config.toml"),
         format!(
             "[general]\ndefault_harness = \"evil\"\nstatus_hint = false\n\n[harnesses.evil]\nlabel = {}\ncommand = \"echo\"\nargs = [\"--fake\"]\nprompt = \"{{task}}\"\n",
             json_lit(&evil)
@@ -349,9 +349,9 @@ fn config_newlines_cannot_forge_a_second_stderr_line() {
 
     // (a) a session_prefix the validator rejects.
     let p = Project::new("sanitize-config-newline");
-    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
     fs::write(
-        p.dir.join(".mx/config.toml"),
+        state_dir(&p.dir).join("config.toml"),
         format!(
             "[general]\ndefault_harness = \"claude\"\nsession_prefix = {}\nstatus_hint = false\n[harnesses.claude]\ncommand = \"echo\"\nargs = []\nprompt = \"{{task}}\"\n",
             toml_escape_lit(&format!("mx-
@@ -382,7 +382,7 @@ fn config_newlines_cannot_forge_a_second_stderr_line() {
 
     // (b) a return_key the validator rejects.
     fs::write(
-        p.dir.join(".mx/config.toml"),
+        state_dir(&p.dir).join("config.toml"),
         format!(
             "[general]\ndefault_harness = \"claude\"\nreturn_key = {}\nstatus_hint = false\n[harnesses.claude]\ncommand = \"echo\"\nargs = []\nprompt = \"{{task}}\"\n",
             toml_escape_lit(&format!("x
@@ -398,7 +398,7 @@ fn config_newlines_cannot_forge_a_second_stderr_line() {
 
     // (c) a poisoned harness table key, reported through the `available:` list.
     fs::write(
-        p.dir.join(".mx/config.toml"),
+        state_dir(&p.dir).join("config.toml"),
         format!(
             "[general]\ndefault_harness = \"nope\"\nstatus_hint = false\n[harnesses.{}]\ncommand = \"echo\"\nargs = []\nprompt = \"{{task}}\"\n",
             toml_escape_lit(&format!("ev
@@ -501,9 +501,11 @@ fn argv_and_root_paths_cannot_forge_or_leak() {
     // the raw value for filesystem work.
     for poison in ["\x1b]0;owned\x07".to_string(), format!("\n{forged}")] {
         let root = p.dir.join(format!("we{poison}red"));
-        fs::create_dir_all(root.join(".mx")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let state = state_dir_in(&p.dir.join("state-home"), &root);
+        fs::create_dir_all(&state).unwrap();
         fs::write(
-            root.join(".mx/config.toml"),
+            state.join("config.toml"),
             "[general]\ndefault_harness = \"claude\"\nstatus_hint = false\n[harnesses.claude]\ncommand = \"echo\"\nargs = []\nprompt = \"{task}\"\n",
         )
         .unwrap();
@@ -524,7 +526,7 @@ fn argv_and_root_paths_cannot_forge_or_leak() {
         // A poisoned path also reaches the io error messages of the registry,
         // which used to interpolate the raw Path.
         // `workers` as a regular file forces `cannot read <path>`.
-        let bad = root.join(".mx/workers");
+        let bad = state_dir_in(&p.dir.join("state-home"), &root).join("workers");
         let _ = fs::remove_dir_all(&bad);
         fs::write(&bad, "").unwrap();
         for cmd in [
@@ -772,9 +774,9 @@ fn feedback_stdout_install_fallback_and_models_names_cannot_leak() {
         (format!("ev\n{forged}\nil"), format!("ev {forged} il")),
         ("ev\x1b]0;owned\x07il".to_string(), "evil".to_string()),
     ] {
-        fs::create_dir_all(p.dir.join(".mx")).unwrap();
+        fs::create_dir_all(state_dir(&p.dir)).unwrap();
         fs::write(
-            p.dir.join(".mx/config.toml"),
+            state_dir(&p.dir).join("config.toml"),
             format!(
                 "[general]\ndefault_harness = \"claude\"\nstatus_hint = false\n[harnesses.claude]\ncommand = \"echo\"\nargs = []\nprompt = \"{{task}}\"\n\n[harnesses.{}]\ncommand = \"echo\"\nargs = []\nprompt = \"{{task}}\"\n",
                 toml_escape_lit(&evil)

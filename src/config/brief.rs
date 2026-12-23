@@ -7,12 +7,11 @@ pub(crate) fn default_config_text() -> String {
     let mut out = String::new();
     out.push_str("# Multiplexeur — mx workers, each in its own harness session\n");
     out.push_str(
-        "# Layered over the global config. In the default global state mode this file lives in\n",
+        "# Layered over the global config. This file lives in the global\n",
     );
     out.push_str(
-        "# the global per-project store (see `mx config` for the path in effect); with\n",
+        "# per-project store (see `mx config` for the path in effect).\n\n",
     );
-    out.push_str("# MX_STATE_MODE=local it is <root>/.mx/config.toml and safe to commit.\n\n");
     out.push_str("[general]\n");
     let _ = writeln!(out, 
         "default_harness = \"{}\"",
@@ -157,10 +156,8 @@ as one selected worker is finished. When a worker is finished and its result
 is read, clean it up: `mx worker kill NAME --forget` closes the session and
 deletes the record, and `mx worker prune --done --forget` does it for a batch.
 
-Configuration: run `mx config` for the project file in effect. By default
-(global state mode) that is the global per-project store, not
-<root>/.mx/config.toml; the local path applies only with
-MX_STATE_MODE=local.
+Configuration: run `mx config` for the project file in effect. It lives in
+the global per-project store, not <root>/.mx/config.toml.
 "#,
         commands = crate::vocabulary::surface::brief_lines().join("\n")
     )
@@ -172,9 +169,8 @@ fn objective_block(vars: &Vars<'_>) -> String {
     if vars.objective.is_empty() {
         return String::new();
     }
-    // Objectives live in the project state directory: the global store
-    // by default, `<root>/.mx` only in local mode. Naming the real
-    // directory keeps the brief true in both modes (CF-01).
+    // Objectives live in the project state directory: the global store.
+    // Naming the real directory keeps the brief accurate.
     let objective_path = crate::objective::dir(Path::new(vars.root))
         .join(format!("{}.md", crate::objective::slug(vars.objective)));
     let mut out = format!(

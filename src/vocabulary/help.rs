@@ -104,9 +104,10 @@ Global options:
   are payload, not options.
 
 Paths: the project state directory holds config.toml, objectives/,
-workers/ and mx.log. It is the global per-project store by default, and
-`<root>/.mx` only with MX_STATE_MODE=local. `mx config` prints it, and
-`mx log --path` and `mx feedback path` print the file each
+workers/ and mx.log. It is the global per-project store under ~/.mx
+(MX_STATE_HOME moves it); `<root>/.mx` is never written or read.
+`mx config` prints it, and `mx log --path` and `mx feedback path` print the
+file each
 command reads.
 
 Examples:
@@ -137,8 +138,7 @@ Usage:
   mx objective rm NAME               delete the document (workers keep the slug)
 
 An objective is a slug plus one Markdown file, <slug>.md in the objectives
-directory of the project state directory (`mx config` prints that directory;
-`<root>/.mx` is used only with MX_STATE_MODE=local).
+directory of the project state directory (`mx config` prints that directory).
 
 `mx worker spawn --objective NAME` records the slug on the worker and folds the
 document into its brief, so every worker of a team starts from the same text
@@ -206,8 +206,7 @@ to a worker whose harness misbehaves.
 pub(crate) const INIT_HELP: &str = r"mx init — write the project config and ORCHESTRATOR.md
 
 Writes config.toml and ORCHESTRATOR.md into the project state directory
-(`mx config` prints that directory; `<root>/.mx` is used only with
-MX_STATE_MODE=local). An existing valid config is kept. If the file no longer
+(`mx config` prints that directory). An existing valid config is kept. If the file no longer
 parses, mx saves a config.toml.invalid backup and writes a fresh one.
 ";
 
@@ -297,10 +296,8 @@ empty page.
 pub(crate) const CONFIG_HELP: &str = r"mx config — show the project root, the config files and every harness
 
 Prints the project root, the project and global config.toml paths, the state
-mode (global, the default, or local under MX_STATE_MODE=local), any
-<root>/.mx/config.toml that exists but is ignored in global mode, the default
-harness and session prefix, then one row per configured harness with its label,
-whether its command is installed and that command.
+directory, the default harness and session prefix, then one row per configured
+harness with its label, whether its command is installed and that command.
 ";
 
 pub(crate) const MODELS_HELP: &str = r#"mx models — list the models a harness offers

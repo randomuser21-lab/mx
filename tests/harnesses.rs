@@ -148,9 +148,9 @@ fn run_iso(p: &Project, args: &[&str]) -> (bool, String, String) {
 /// field (`resume_args`, `brief_args`, prompt) and disable the multi-line brief so
 /// the task stays on one logged line.
 fn write_config(p: &Project, name: &str) {
-    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
     fs::write(
-        p.dir.join(".mx/config.toml"),
+        state_dir(&p.dir).join("config.toml"),
         format!(
             "[general]\ndefault_harness = \"{name}\"\nbrief = false\n\n[harnesses.{name}]\ncommand = \"{FAKE_BIN}\"\n"
         ),
@@ -332,13 +332,13 @@ fn unharnessed_spawns_resumes_and_reinstalls() {
 #[test]
 fn forget_removes_the_conversation_directory_of_every_isolating_harness() {
     for (harness, dir) in [
-        ("omp", ".mx/omp/sessions/mx-alpha"),
-        ("unharnessed", ".mx/unharnessed/sessions/mx-alpha"),
+        ("omp", "omp/sessions/mx-alpha"),
+        ("unharnessed", "unharnessed/sessions/mx-alpha"),
     ] {
         let p = Project::new(&format!("forget-dir-{harness}"));
-        fs::create_dir_all(p.dir.join(".mx")).unwrap();
+        fs::create_dir_all(state_dir(&p.dir)).unwrap();
         fs::write(
-            p.dir.join(".mx/config.toml"),
+            state_dir(&p.dir).join("config.toml"),
             format!(
                 "[general]\ndefault_harness = \"{harness}\"\nbrief = false\nstatus_hint = false\n\n[harnesses.{harness}]\ncommand = \"echo\"\nargs = []\nprompt = \"{{task}}\"\n"
             ),
@@ -346,7 +346,7 @@ fn forget_removes_the_conversation_directory_of_every_isolating_harness() {
         .unwrap();
         let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alpha", "--task", "x"]);
         assert!(ok, "[{harness}] spawn failed: {err}");
-        let session_dir = p.dir.join(dir);
+        let session_dir = state_dir(&p.dir).join(dir);
         assert!(
             session_dir.is_dir(),
             "[{harness}] the spawn plan created no per-worker directory"
@@ -381,9 +381,9 @@ fn a_declared_alias_names_the_harness() {
     assert!(err.contains("known:"), "{err}");
     // The default harness written as an alias loads and is rewritten to the
     // configured spelling.
-    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
     fs::write(
-        p.dir.join(".mx/config.toml"),
+        state_dir(&p.dir).join("config.toml"),
         "[general]\ndefault_harness = \"Free-Pi\"\n",
     )
     .unwrap();

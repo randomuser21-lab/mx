@@ -134,7 +134,7 @@ fn a_parked_message_gets_one_more_enter() {
         3,
         "text, first Enter, recovery Enter"
     );
-    let trail = fs::read_to_string(p.dir.join(".mx/mx.log")).unwrap_or_default();
+    let trail = fs::read_to_string(state_dir(&p.dir).join("mx.log")).unwrap_or_default();
     assert!(trail.contains("still parked"), "{trail}");
     // No message-log line claims the parked text was delivered.
     let (ok, out, err) = p.run(&["worker", "messages", "lead", "--json"]);
@@ -321,7 +321,7 @@ fn a_send_whose_locks_cannot_be_taken_fails_before_typing() {
     // Same shape as the e2e read-only segment: drop the lock file,
     // then make the state dirs read-only so neither the registry
     // lock nor the per-pane send lock can be created.
-    let state = p.dir.join(".mx");
+    let state = state_dir(&p.dir);
     let workers = state.join("workers");
     let _ = fs::remove_file(state.join("workers.lock"));
     fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
@@ -406,9 +406,9 @@ fn spawn_is_idempotent_and_validates_names() {
 #[test]
 fn spawn_refuses_a_harness_that_is_not_installed() {
     let p = Project::new("harness-preflight");
-    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
     fs::write(
-        p.dir.join(".mx/config.toml"),
+        state_dir(&p.dir).join("config.toml"),
         r#"
 [general]
 default_harness = "claude"
@@ -442,7 +442,7 @@ prompt = "{task}"
     let log = p.logged();
     assert!(!log.contains("new-session"), "no session may be created: {log}");
     assert!(
-        !p.dir.join(".mx/workers/ghost.json").exists(),
+        !state_dir(&p.dir).join("workers/ghost.json").exists(),
         "a missing harness must leave no worker record"
     );
 }
@@ -487,7 +487,7 @@ fn restart_refuses_pending_and_denied_before_any_kill() {
     assert!(sessions.contains("mx-penw"), "{sessions}");
     for (name, status) in [("denw", "denied"), ("penw", "pending")] {
         let on_disk =
-            fs::read_to_string(p.dir.join(".mx/workers").join(format!("{name}.json")))
+            fs::read_to_string(state_dir(&p.dir).join("workers").join(format!("{name}.json")))
                 .unwrap();
         assert!(
             on_disk.contains(&format!("\"status\":\"{status}\"")),
@@ -501,7 +501,7 @@ fn restart_refuses_pending_and_denied_before_any_kill() {
 /// without depending on any internal API, so these tests also run (and
 /// fail for the missing behaviour) on a build without the token.
 fn record_file_text(p: &Project, name: &str) -> String {
-    let dir = p.dir.join(".mx/workers");
+    let dir = state_dir(&p.dir).join("workers");
     let mut paths: Vec<_> = fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("workers dir unreadable: {e}"))
         .flatten()
@@ -723,8 +723,8 @@ fn list_json_exposes_the_parent_tree_shape() {
         )
         .env("MX_AGENT", "lead")
         .env("MX_PROJECT", &p.dir)
-        .env("MX_STATE_MODE", "local")
-        .env("MX_STATE_HOME", p.dir.join("state-home"))
+        
+            .env("MX_STATE_HOME", p.dir.join("state-home"))
         .output()
         .unwrap();
     assert!(
@@ -764,8 +764,8 @@ fn status_done_can_infer_agent_from_environment() {
         .env_remove("MX_TMUX_SOCKET")
         .env("MX_AGENT", "envagent")
         .env("MX_PROJECT", &p.dir)
-        .env("MX_STATE_MODE", "local")
-        .env("MX_STATE_HOME", p.dir.join("state-home"))
+        
+            .env("MX_STATE_HOME", p.dir.join("state-home"))
         .env(
             "PATH",
             format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
@@ -800,7 +800,7 @@ fn kill_without_forget_keeps_the_record_and_forget_removes_it() {
     assert!(ok, "{err}");
     let (_, out, _) = p.run(&["list", "--json"]);
     assert!(!out.contains("\"name\":\"gone2\""));
-    assert!(!p.dir.join(".mx/workers").read_dir().unwrap().any(|e| {
+    assert!(!state_dir(&p.dir).join("workers").read_dir().unwrap().any(|e| {
         e.ok()
             .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("gone2")))
             .unwrap_or(false)
@@ -824,7 +824,7 @@ fn deleting_a_parent_deletes_its_children() {
                 format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
             )
             .env("MX_PROJECT", &p.dir)
-            .env("MX_STATE_MODE", "local")
+            
             .env("MX_STATE_HOME", p.dir.join("state-home"))
             .env("MX_AGENT", if name == "child" { "lead" } else { "child" });
         let _ = &parent_env;
@@ -905,7 +905,7 @@ fn forget_removes_a_record_whose_filename_was_renamed() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["spawn", "--name", "legacy", "--task", "x"]);
     assert!(ok, "{err}");
-    let dir = p.dir.join(".mx/workers");
+    let dir = state_dir(&p.dir).join("workers");
     let original = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()
@@ -977,7 +977,7 @@ fn kill_flag_before_the_name_still_forgets() {
     let (_, out, _) = p.run(&["worker", "list", "--json"]);
     assert!(!out.contains("\"name\":\"ghost\""), "{out}");
     assert!(
-        !p.dir.join(".mx/workers").read_dir().unwrap().any(|e| e
+        !state_dir(&p.dir).join("workers").read_dir().unwrap().any(|e| e
             .ok()
             .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("ghost")))
             .unwrap_or(false)),
@@ -1048,7 +1048,7 @@ fn prune_bulk_removes_done_and_failed_and_dry_run_removes_nothing() {
         );
     }
     // The record file is gone too, not just the listing.
-    assert!(!p.dir.join(".mx/workers/d1.json").exists());
+    assert!(!state_dir(&p.dir).join("workers/d1.json").exists());
 
     // --failed clears the error workers and leaves the running one.
     let (ok, _, err) = p.run(&["worker", "prune", "--failed", "--yes"]);
@@ -1106,7 +1106,7 @@ fn prune_without_yes_refuses_and_removes_nothing() {
             "refused prune removed {name}: {json}"
         );
     }
-    assert!(p.dir.join(".mx/workers/d1.json").exists());
+    assert!(state_dir(&p.dir).join("workers/d1.json").exists());
 
     // --dry-run alone lists and removes nothing, and --yes does not turn
     // a dry run into a removal.
@@ -1118,7 +1118,7 @@ fn prune_without_yes_refuses_and_removes_nothing() {
         assert!(ok, "{err}");
         assert!(out.contains("would prune 1 worker(s):"), "{out}");
         assert!(out.contains("d1"), "{out}");
-        assert!(p.dir.join(".mx/workers/d1.json").exists(), "dry run removed d1");
+        assert!(state_dir(&p.dir).join("workers/d1.json").exists(), "dry run removed d1");
     }
 
     // --yes alone executes the default (done) prune.
@@ -1126,7 +1126,7 @@ fn prune_without_yes_refuses_and_removes_nothing() {
     assert!(ok, "{err}");
     assert!(out.contains("d1 pruned"), "{out}");
     assert!(out.contains("pruned 1 worker(s)"), "{out}");
-    assert!(!p.dir.join(".mx/workers/d1.json").exists());
+    assert!(!state_dir(&p.dir).join("workers/d1.json").exists());
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(!json.contains("\"name\":\"d1\""), "{json}");
     assert!(json.contains("\"name\":\"e1\""), "default prune took e1: {json}");
@@ -1161,7 +1161,7 @@ fn prune_excludes_and_names_a_living_descendant_of_a_done_parent() {
     // spawner by pane (SPEC-02) and ignores `MX_AGENT`, so the env-spawned
     // children would be roots. The on-disk records are the fixture here.
     for name in ["child", "donekid"] {
-        let record = fs::read_dir(p.dir.join(".mx/workers"))
+        let record = fs::read_dir(state_dir(&p.dir).join("workers"))
             .unwrap()
             .flatten()
             .map(|entry| entry.path())
@@ -1223,7 +1223,7 @@ fn forget_on_a_corrupt_record_errors_before_removing_anything() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "broken", "--task", "x"]);
     assert!(ok, "{err}");
-    let record = fs::read_dir(p.dir.join(".mx/workers"))
+    let record = fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
@@ -1262,7 +1262,7 @@ fn forget_without_a_record_still_refuses_the_callers_own_session() {
     // the env spawn cannot be relied on here), then delete lead's record
     // so only the derived-session forget path remains for it.
     let record_of = |name: &str| {
-        fs::read_dir(p.dir.join(".mx/workers"))
+        fs::read_dir(state_dir(&p.dir).join("workers"))
             .unwrap()
             .flatten()
             .map(|entry| entry.path())
@@ -1372,14 +1372,14 @@ fn kill_clears_the_approval_deadline_and_forget_purges_the_status_channel() {
     fs::write(p.dir.join("sessions"), "").unwrap();
     let sidecar = tst02_sidecar(&p, "pendingone");
     assert!(sidecar.is_file(), "pending spawn must write its deadline sidecar");
-    let record = fs::read_dir(p.dir.join(".mx/workers"))
+    let record = fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .expect("pending spawn must write a record");
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = p.dir.join(".mx/status").join(format!("{stem}.status"));
+    let channel = state_dir(&p.dir).join("status").join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     fs::write(&channel, "done\n9999999999\n").unwrap();
 
@@ -1676,8 +1676,8 @@ fn wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn() {
     let handle = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(UNKNOWN_NAME_GRACE_SECS) / 3);
         append_fake_session(&dir, "mx-late");
-        let mut record = dir.join(".mx/workers/late-0000000000000000.json");
-        if let Ok(entries) = dir.join(".mx/workers").read_dir() {
+        let mut record = state_dir(&dir).join("workers/late-0000000000000000.json");
+        if let Ok(entries) = state_dir(&dir).join("workers").read_dir() {
             for entry in entries.flatten() {
                 if entry.file_name().to_string_lossy().starts_with("late") {
                     record = entry.path();
@@ -1861,7 +1861,7 @@ fn failed_restart_validates_before_stopping_and_keeps_the_record() {
 /// plus a hash, never just the worker name), located by content.
 fn spawned_record_text(dir: &Path, name: &str) -> String {
     let needle = format!("\"name\": \"{name}\"");
-    for entry in fs::read_dir(dir.join(".mx/workers")).unwrap().flatten() {
+    for entry in fs::read_dir(state_dir(dir).join("workers")).unwrap().flatten() {
         let text = fs::read_to_string(entry.path()).unwrap_or_default();
         if text.contains(&needle) {
             return text;
@@ -1881,7 +1881,7 @@ fn restart_spawn_plan_failure_leaves_the_live_harness_running() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "keep", "--task", "x"]);
     assert!(ok, "{err}");
     let record_before = spawned_record_text(&p.dir, "keep");
-    let session_dir = p.dir.join(".mx/omp/sessions/mx-keep");
+    let session_dir = state_dir(&p.dir).join("omp/sessions/mx-keep");
     fs::remove_dir_all(&session_dir).unwrap();
     fs::write(&session_dir, "not a directory").unwrap();
     let before = p.logged();
@@ -2052,7 +2052,7 @@ fn restore_skips_a_pending_worker_and_spawns_nothing_for_it() {
     assert!(out.contains("runw"), "restore skipped the running control: {out}");
     assert!(sessions.contains("mx-runw"), "{sessions}");
     let on_disk =
-        fs::read_to_string(p.dir.join(".mx/workers/pendw.json")).unwrap();
+        fs::read_to_string(state_dir(&p.dir).join("workers/pendw.json")).unwrap();
     assert!(
         on_disk.contains("\"status\":\"pending\""),
         "pending record moved: {on_disk}"
@@ -2202,7 +2202,6 @@ fn wait_unblocks_when_a_pending_worker_is_denied() {
             .current_dir(&dir)
             .env("PATH", &path);
         scrub_worker_env(&mut command);
-        command.env("MX_STATE_MODE", "local");
         command.env("MX_STATE_HOME", dir.join("state-home"));
         command.env("HOME", dir.join("test-home"));
         let out = command.output().unwrap();
@@ -2243,8 +2242,7 @@ fn wait_unblocks_when_a_pending_worker_is_approved_and_finishes() {
             let mut command = Command::new(mx());
             command.args(args).current_dir(&dir).env("PATH", &path);
             scrub_worker_env(&mut command);
-            command.env("MX_STATE_MODE", "local");
-            command.env("MX_STATE_HOME", dir.join("state-home"));
+                command.env("MX_STATE_HOME", dir.join("state-home"));
             command.env("HOME", dir.join("test-home"));
             let out = command.output().unwrap();
             assert!(
@@ -2361,7 +2359,7 @@ fn forget_removes_the_omp_session_directory() {
     write_omp_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "alpha", "--task", "x"]);
     assert!(ok, "{err}");
-    let dir = p.dir.join(".mx/omp/sessions/mx-alpha");
+    let dir = state_dir(&p.dir).join("omp/sessions/mx-alpha");
     assert!(dir.is_dir(), "OMP session directory was not created");
     let (ok, _, err) = p.run(&["worker", "kill", "alpha", "--forget"]);
     assert!(ok, "{err}");
@@ -2376,7 +2374,7 @@ fn forget_closes_an_untracked_session_with_no_record() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "orphan", "--task", "x"]);
     assert!(ok, "{err}");
-    let workers = p.dir.join(".mx/workers");
+    let workers = state_dir(&p.dir).join("workers");
     for entry in fs::read_dir(&workers).unwrap().flatten() {
         if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
             fs::remove_file(entry.path()).unwrap();
@@ -2406,7 +2404,7 @@ fn spawn_pins_the_model_on_the_command_line_and_in_the_record() {
 
     // A harness whose launch command takes no model must refuse the flag
     // instead of silently dropping it.
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str("\n[harnesses.plain]\ncommand = \"echo\"\nprompt = \"\"\n");
     fs::write(&config, text).unwrap();
@@ -2471,7 +2469,7 @@ fn models_lists_a_harness_from_its_command_then_its_static_list() {
         r#"{"harness":"claude","models":["sonnet","opus","haiku"]}"#
     );
 
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str(
         "\n[harnesses.plain]\ncommand = \"echo\"\nprompt = \"\"\n\
@@ -2493,7 +2491,7 @@ fn models_lists_a_harness_from_its_command_then_its_static_list() {
 fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
     let p = Project::new("models-json");
     write_config(&p.dir);
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str(
         "\n[harnesses.jsony]\ncommand = \"echo\"\nprompt = \"\"\n\
@@ -2558,7 +2556,7 @@ fn models_reads_a_json_catalog_and_a_disabled_harness_is_gone() {
 fn models_reads_a_table_by_column() {
     let p = Project::new("models-table");
     write_config(&p.dir);
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str(
         "\n[harnesses.tabled]\ncommand = \"echo\"\nprompt = \"\"\n\
@@ -2581,7 +2579,7 @@ fn models_reads_a_table_by_column() {
 fn models_command_failure_is_an_error_with_stderr() {
     let p = Project::new("models-fail");
     write_config(&p.dir);
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str(
         "\n[harnesses.boom]\ncommand = \"echo\"\nprompt = \"\"\n\
@@ -2600,7 +2598,7 @@ fn models_command_failure_is_an_error_with_stderr() {
 fn models_command_with_no_output_falls_back_to_static_list() {
     let p = Project::new("models-quiet");
     write_config(&p.dir);
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str(
         "\n[harnesses.quiet]\ncommand = \"echo\"\nprompt = \"\"\n\
@@ -2622,7 +2620,7 @@ fn models_command_with_no_output_falls_back_to_static_list() {
 fn models_json_key_on_unparsable_output_falls_back_to_static_list() {
     let p = Project::new("models-badjson");
     write_config(&p.dir);
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str(
         "\n[harnesses.badjson]\ncommand = \"echo\"\nprompt = \"\"\n\
@@ -2677,14 +2675,14 @@ fn status_channel_cannot_revive_a_terminal_worker_or_set_killed() {
     spawn_one(&p, "chan");
     let (ok, _, err) = p.run(&["worker", "status", "chan", "done"]);
     assert!(ok, "{err}");
-    let record = fs::read_dir(p.dir.join(".mx/workers"))
+    let record = fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .unwrap();
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = p.dir.join(".mx/status").join(format!("{stem}.status"));
+    let channel = state_dir(&p.dir).join("status").join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     fs::write(&channel, "running\n9999999999\n").unwrap();
 
@@ -2699,7 +2697,7 @@ fn status_channel_cannot_revive_a_terminal_worker_or_set_killed() {
 
     // `killed` through the channel: consumed, never applied.
     spawn_one(&p, "chank");
-    let record = fs::read_dir(p.dir.join(".mx/workers"))
+    let record = fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
@@ -2708,7 +2706,7 @@ fn status_channel_cannot_revive_a_terminal_worker_or_set_killed() {
         })
         .unwrap();
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = p.dir.join(".mx/status").join(format!("{stem}.status"));
+    let channel = state_dir(&p.dir).join("status").join(format!("{stem}.status"));
     fs::write(&channel, "killed\n9999999999\n").unwrap();
     let (ok, json, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
@@ -2759,7 +2757,7 @@ fn status_writes_cannot_revive_terminal_or_pending_workers() {
             err.contains("refused"),
             "{name} -> running refusal must name the transition: {err}"
         );
-        let on_disk = fs::read_to_string(p.dir.join(".mx/workers").join(format!("{name}.json")))
+        let on_disk = fs::read_to_string(state_dir(&p.dir).join("workers").join(format!("{name}.json")))
             .unwrap();
         assert!(
             on_disk.contains(&format!("\"status\":\"{status}\"")),
@@ -2932,9 +2930,9 @@ fn idle_timeout_surfaces_a_stuck_worker_as_waiting() {
     let p = Project::new("idle");
     write_config(&p.dir);
     // Turn the idle check on with a 1 s threshold.
-    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
+    let cfg = fs::read_to_string(state_dir(&p.dir).join("config.toml")).unwrap();
     let cfg = cfg.replacen("[general]\n", "[general]\nidle_timeout_secs = 1\n", 1);
-    fs::write(p.dir.join(".mx/config.toml"), cfg).unwrap();
+    fs::write(state_dir(&p.dir).join("config.toml"), cfg).unwrap();
     let (ok, _, err) = p.run(&["spawn", "--name", "stuck", "--task", "x"]);
     assert!(ok, "{err}");
 
@@ -2972,7 +2970,7 @@ fn idle_timeout_surfaces_a_stuck_worker_as_waiting() {
     );
     // The persisted record is untouched: still running on disk. The file name
     // is a slug plus a hash, so read the single record in the directory.
-    let workers = p.dir.join(".mx/workers");
+    let workers = state_dir(&p.dir).join("workers");
     let record = fs::read_to_string(
         fs::read_dir(&workers)
             .unwrap()
@@ -3178,9 +3176,9 @@ fn a_turn_failure_loop_ends_in_error_status_and_a_log_line() {
     let p = Project::new("turn-retry");
     write_config(&p.dir);
     // Spend the whole retry budget on the first sighting.
-    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
+    let cfg = fs::read_to_string(state_dir(&p.dir).join("config.toml")).unwrap();
     let cfg = cfg.replacen("[general]\n", "[general]\nturn_retry_max = 0\n", 1);
-    fs::write(p.dir.join(".mx/config.toml"), cfg).unwrap();
+    fs::write(state_dir(&p.dir).join("config.toml"), cfg).unwrap();
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "wedged", "--task", "x"]);
     assert!(ok, "{err}");
 
@@ -3219,14 +3217,14 @@ fn restart_clears_a_leftover_status_channel() {
     let p = Project::new("restart-stale-channel");
     write_config(&p.dir);
     spawn_one(&p, "stale");
-    let record = fs::read_dir(p.dir.join(".mx/workers"))
+    let record = fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .unwrap();
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = p.dir.join(".mx/status").join(format!("{stem}.status"));
+    let channel = state_dir(&p.dir).join("status").join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     // The report the earlier incarnation wrote, stamped past the record.
     fs::write(&channel, "done\n9999999999\n").unwrap();
@@ -3262,9 +3260,9 @@ fn end_to_end_lifecycle_contract() {
     // `status_hint` on plus an `orchestrator_session` make the spawn emit both
     // the status-right hint and the prefix return-key binding, so the argv
     // contract covers all three post-session touches (hint, return-key, launch).
-    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
     fs::write(
-        p.dir.join(".mx/config.toml"),
+        state_dir(&p.dir).join("config.toml"),
         r#"
 [general]
 default_harness = "claude"
@@ -3361,7 +3359,7 @@ prompt = "{task}"
     // fallback that typed anyway, returned `Ok` on a snapshot and queued its
     // log line beside the caller's own OUTBOX (`sandbox/sender/MESSAGES.jsonl`).
     // No keystroke reaches the pane and no maildrop line claims a delivery.
-    let state = p.dir.join(".mx");
+    let state = state_dir(&p.dir);
     let workers = state.join("workers");
     // The lock file already exists (an earlier spawn created it) and is itself
     // writable, so opening it would succeed whatever the directory mode says.
@@ -3476,7 +3474,7 @@ fn an_approve_timeout_past_u64_max_does_not_panic() {
 /// colon, `write_record` fixtures without; compare space-free).
 fn tst02_record_path(p: &Project, name: &str) -> std::path::PathBuf {
     let needle = format!("\"name\":\"{name}\"");
-    for entry in fs::read_dir(p.dir.join(".mx/workers")).unwrap().flatten() {
+    for entry in fs::read_dir(state_dir(&p.dir).join("workers")).unwrap().flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
@@ -3533,13 +3531,13 @@ fn tst02_listed_status(json: &str, name: &str) -> String {
 /// The approval-deadline sidecar: `.mx/approvals/NAME` in local state mode
 /// (`src/worker/approve.rs:94-96`, `project_state_dir` local arm).
 fn tst02_sidecar(p: &Project, name: &str) -> std::path::PathBuf {
-    p.dir.join(".mx/approvals").join(name)
+    state_dir(&p.dir).join("approvals").join(name)
 }
 
 fn tst02_add_general_config(p: &Project, line: &str) {
-    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
+    let cfg = fs::read_to_string(state_dir(&p.dir).join("config.toml")).unwrap();
     let cfg = cfg.replacen("[general]\n", &format!("[general]\n{line}\n"), 1);
-    fs::write(p.dir.join(".mx/config.toml"), cfg).unwrap();
+    fs::write(state_dir(&p.dir).join("config.toml"), cfg).unwrap();
 }
 
 /// Snapshot of `list --json` statuses for the given names, in order.
@@ -4073,7 +4071,6 @@ fn tst02_spawn_wait(p: &Project, args: &[&str]) -> std::process::Child {
     let mut command = Command::new(mx());
     command.args(args).current_dir(&p.dir).env("PATH", path);
     scrub_worker_env(&mut command);
-    command.env("MX_STATE_MODE", "local");
     command.env("MX_STATE_HOME", p.dir.join("state-home"));
     command.env("HOME", p.dir.join("test-home"));
     command
@@ -4375,7 +4372,7 @@ fn config_names_the_state_dir_and_survives_a_broken_config() {
     // the one sanitized stderr line every command emits.
     // An unterminated value: the parser cannot load this file at all.
     fs::write(
-        p.dir.join(".mx/config.toml"),
+        state_dir(&p.dir).join("config.toml"),
         "[general]\nsession_prefix = \"mx-\n",
     )
     .unwrap();
@@ -4422,7 +4419,7 @@ fn approve_timeout_is_refused_unless_the_spawn_waits_for_approval() {
     ]);
     assert!(ok, "{err}");
     assert!(out.contains("pending approval"), "{out}");
-    let deadline = fs::read_to_string(p.dir.join(".mx/approvals/later")).unwrap();
+    let deadline = fs::read_to_string(state_dir(&p.dir).join("approvals/later")).unwrap();
     assert_eq!(deadline.trim(), u64::MAX.to_string(), "{deadline}");
 }
 
@@ -4433,9 +4430,9 @@ fn approve_timeout_is_refused_unless_the_spawn_waits_for_approval() {
 fn spawn_team_open_survives_a_fully_pending_team() {
     let p = Project::new("team-open-pending");
     write_config(&p.dir);
-    let cfg = fs::read_to_string(p.dir.join(".mx/config.toml")).unwrap();
+    let cfg = fs::read_to_string(state_dir(&p.dir).join("config.toml")).unwrap();
     fs::write(
-        p.dir.join(".mx/config.toml"),
+        state_dir(&p.dir).join("config.toml"),
         cfg.replacen("[general]\n", "[general]\ndefault_approve = true\n", 1),
     )
     .unwrap();
@@ -4519,7 +4516,7 @@ fn a_record_less_forget_seeds_the_cursor_instead_of_dropping_it() {
     let (ok, _, err) = p.run(&["worker", "kill", "ghost", "--forget"]);
     assert!(ok, "{err}");
 
-    let workers = p.dir.join(".mx/workers");
+    let workers = state_dir(&p.dir).join("workers");
     let cursor = fs::read_dir(&workers)
         .ok()
         .into_iter()

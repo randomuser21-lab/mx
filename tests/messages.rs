@@ -485,7 +485,7 @@ fn a_message_still_parked_in_the_composer_is_not_a_success() {
 /// Locate one worker's on-disk record file (<stem>.json under the local
 /// workers dir), by content rather than by guessing the stem.
 fn record_file_for(p: &Project, victim: &str) -> std::path::PathBuf {
-    let dir = p.dir.join(".mx").join("workers");
+    let dir = state_dir(&p.dir).join("workers");
     let mut paths: Vec<std::path::PathBuf> = fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("workers dir {dir:?}: {e}"))
         .filter_map(|entry| entry.ok().map(|e| e.path()))

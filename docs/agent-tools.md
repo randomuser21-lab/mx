@@ -519,8 +519,8 @@ mx objective rm NAME               delete the document (workers keep the slug)
 ```
 
 An objective is a slug plus one Markdown file in the objectives directory of the
-project state directory (`mx config` prints that directory; `<root>/.mx` only
-with `MX_STATE_MODE=local`). The slug is lowercased, accented letters are folded
+project state directory (`mx config` prints that directory). The slug is
+lowercased, accented letters are folded
 to ASCII, non-alphanumerics become dashes, a name longer than 40 characters is
 truncated and hashed, and an empty name becomes `worker`; every spelling of the
 same name names the same objective.

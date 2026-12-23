@@ -61,7 +61,6 @@ pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
     // In global mode a leftover `<root>/.mx/config.toml` is not the
     // file this command writes: say so before writing the store copy
     // (deduped against any `Config::load` warning in this process).
-    config::warn_if_local_config_ignored(root);
     let state_dir = project_state_dir(root);
     ensure_dir(&state_dir).map_err(|e| {
         format!(
@@ -155,26 +154,12 @@ pub(crate) fn print_config_header(root: &Path) {
         util::display_safe(&util::global_config_path().display().to_string(), false)
     );
     println!(
-        "state mode    {}",
-        if util::state_mode_is_local() {
-            "local (MX_STATE_MODE=local)"
-        } else {
-            "global (default)"
-        }
-    );
-    println!(
         "state dir     {}",
         util::display_safe(
             &util::project_state_dir(root).display().to_string(),
             false
         )
     );
-    if let Some(ignored) = util::ignored_local_project_config_path(root) {
-        println!(
-            "ignored       {} (exists but ignored in global mode; set MX_STATE_MODE=local to use it)",
-            util::display_safe(&ignored.display().to_string(), false)
-        );
-    }
 }
 
 pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> i32 {

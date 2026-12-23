@@ -229,11 +229,11 @@ fn init_refuses_an_extra_argument_before_writing() {
     assert!(!ok);
     assert!(err.contains("unexpected argument `extra`"), "{err}");
     assert!(err.contains("usage: mx init"), "{err}");
-    assert!(!p.dir.join(".mx/config.toml").exists());
+    assert!(!state_dir(&p.dir).join("config.toml").exists());
 
     let (ok, _, err) = p.run(&["init"]);
     assert!(ok, "{err}");
-    assert!(p.dir.join(".mx/config.toml").exists());
+    assert!(state_dir(&p.dir).join("config.toml").exists());
 }
 
 /// P2-B strict tails in `lifecycle`: `back` refuses a second argument,
@@ -352,8 +352,8 @@ broadcast|status|submit-result|wait|watch|restart|kill|prune|approve|deny"
 #[test]
 fn feedback_answers_with_a_broken_config() {
     let p = Project::new("cli-parsing-feedback-broken-config");
-    fs::create_dir_all(p.dir.join(".mx")).unwrap();
-    fs::write(p.dir.join(".mx/config.toml"), "this is = not toml [[\n").unwrap();
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
+    fs::write(state_dir(&p.dir).join("config.toml"), "this is = not toml [[\n").unwrap();
     let box_file = p.dir.join("feedback.jsonl");
     let env = [("MX_FEEDBACK_FILE", box_file.to_str().unwrap())];
 

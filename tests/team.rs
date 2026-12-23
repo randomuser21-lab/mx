@@ -334,7 +334,7 @@ fn spawn_team_json_carries_a_parked_task_warning() {
     write_config(&p.dir);
     // The brief is prepended to the task, so the composer's last 32 characters
     // would include the brief. With no brief the tail is the task itself.
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let text = fs::read_to_string(&config).unwrap();
     fs::write(
         &config,
@@ -588,7 +588,7 @@ fn spawn_team_reapplies_the_scrollback_cap_per_session() {
 /// Turn on `general.default_approve` in the fixture config: every spawn
 /// must then be recorded `pending` instead of launching its harness.
 fn enable_default_approve(p: &Project) {
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let text = fs::read_to_string(&config).unwrap();
     fs::write(
         &config,

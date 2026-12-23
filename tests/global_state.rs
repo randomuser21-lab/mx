@@ -7,8 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 /// The whole point of the global store: a project's workers live under
 /// `MX_STATE_HOME/projects/<key>`, keyed by the canonical project path, so
 /// deleting and recreating the project folder at the same location recovers
-/// them. In local mode (`MX_STATE_MODE=local`, what every other test uses) the
-/// record would have died with the folder.
+/// them.
 #[test]
 fn global_store_survives_project_folder_deletion() {
     let p = Project::new("global");
@@ -31,8 +30,8 @@ fn global_store_survives_project_folder_deletion() {
     );
     assert!(ok, "{err}");
 
-    // Global mode must not drop a local `.mx` into the project.
-    assert!(!p.dir.join(".mx").exists(), "global mode wrote a local .mx");
+    // The state store never writes a local `.mx` into the project.
+    assert!(!p.dir.join(".mx").exists(), "wrote a local .mx");
     // The record is under the global store, not the project.
     let (ok, json, _) = p.run_global(&["worker", "list", "--json"], &state, &[]);
     assert!(ok);

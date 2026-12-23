@@ -16,7 +16,7 @@ use common::*;
 #[test]
 fn docs_answer_with_no_config_and_no_state() {
     let p = Project::new("docs-bare");
-    assert!(!p.dir.join(".mx").exists(), "fixture must start empty");
+    assert!(!state_dir(&p.dir).exists(), "fixture must start empty");
     let (ok, out, err) = p.run(&["docs"]);
     assert!(ok, "{err}");
     // The default topic is the agents guide, and it says which file it is.

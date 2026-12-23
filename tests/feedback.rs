@@ -158,14 +158,14 @@ fn setting_a_status_on_the_host_clears_a_stale_channel() {
     let p = Project::new("status-stale");
     write_config(&p.dir);
     spawn_one(&p, "quiet");
-    let record = fs::read_dir(p.dir.join(".mx/workers"))
+    let record = fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .unwrap();
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = p.dir.join(".mx/status").join(format!("{stem}.status"));
+    let channel = state_dir(&p.dir).join("status").join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     fs::write(&channel, "waiting\n1\n").unwrap();
     let (ok, _, err) = p.run(&["worker", "status", "quiet", "done"]);

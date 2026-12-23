@@ -25,10 +25,10 @@ pub(crate) use fs::{atomic_write, atomic_write_durable, ensure_dir, O_NOFOLLOW, 
 pub(crate) use id::random_id;
 pub(crate) use memory::{limit_malloc_arenas, release_free_memory};
 pub(crate) use paths::{
-    global_config_path, has_outbox_at, home_dir, ignored_local_project_config_path, mx_binary,
+    global_config_path, has_outbox_at, home_dir, mx_binary,
     outbox_path_into, outbox_path_into_buf, project_config_path, project_state_dir,
     runtime_dir, session_key, shorten_path, socket_dir, state_home,
-    state_mode_is_local, uid, which,
+    uid, which,
 };
 pub(crate) use sanitize::{display_safe, sanitize_terminal_text};
 pub(crate) use shell::shell_quote;

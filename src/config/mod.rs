@@ -14,7 +14,7 @@ pub(crate) use value::toml_string;
 use self::parse::parse_file;
 use self::spec::builtin_harnesses;
 use crate::util::{
-    display_safe, global_config_path, ignored_local_project_config_path, project_config_path,
+    display_safe, global_config_path, project_config_path,
 };
 use std::path::Path;
 
@@ -218,42 +218,8 @@ fn validate_placeholder_templates(h: &Harness) -> Result<(), String> {
     Ok(())
 }
 
-/// Warn (once per process and path) when `<root>/.mx/config.toml`
-/// exists but the shipped global default means it will not be loaded.
-///
-/// The warning is the visible half of CF-01: the paths are aligned on
-/// the global store, and a leftover local file must never be mistaken
-/// for the config in effect. Deduped because `Config::load` runs on
-/// hot paths (the dashboard re-checks the orchestrator config) where
-/// the same stderr line per load would flood the terminal and the log.
-pub(crate) fn warn_if_local_config_ignored(project_root: &Path) {
-    static WARNED: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
-    let Some(ignored) = ignored_local_project_config_path(project_root) else {
-        return;
-    };
-    {
-        let mut warned = WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if warned.as_deref() == Some(ignored.as_path()) {
-            return;
-        }
-        *warned = Some(ignored.clone());
-    }
-    crate::log::warning(
-        "config",
-        &format!(
-            "{} exists but is ignored in global state mode (the shipped default): the project config in effect is {}; set MX_STATE_MODE=local to load the local file instead",
-            display_safe(&ignored.display().to_string(), false),
-            display_safe(
-                &project_config_path(project_root).display().to_string(),
-                false
-            ),
-        ),
-    );
-}
-
 impl Config {
     pub(crate) fn load(project_root: &Path) -> Result<Config, String> {
-        warn_if_local_config_ignored(project_root);
         let mut cfg = Config::default();
         let global = global_config_path();
         if global.exists() {

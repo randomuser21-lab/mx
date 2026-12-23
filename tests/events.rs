@@ -22,7 +22,7 @@ fn add_finish_hook(p: &Project) -> std::path::PathBuf {
     let mut perms = fs::metadata(&script).unwrap().permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&script, perms).unwrap();
-    let config = p.dir.join(".mx/config.toml");
+    let config = state_dir(&p.dir).join("config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str(&format!(
         "\n[notifications]\non_worker_finish = {}\n",
@@ -33,7 +33,7 @@ fn add_finish_hook(p: &Project) -> std::path::PathBuf {
 }
 
 fn event_lines(p: &Project) -> Vec<String> {
-    fs::read_to_string(p.dir.join(".mx/events.jsonl"))
+    fs::read_to_string(state_dir(&p.dir).join("events.jsonl"))
         .unwrap_or_default()
         .lines()
         .map(str::to_string)
@@ -64,7 +64,6 @@ fn spawn_watch_child(p: &Project, args: &[&str]) -> Child {
     let mut command = Command::new(mx());
     command.args(args).current_dir(&p.dir).env("PATH", path);
     scrub_worker_env(&mut command);
-    command.env("MX_STATE_MODE", "local");
     command.env("MX_STATE_HOME", p.dir.join("state-home"));
     command.env("HOME", p.dir.join("test-home"));
     command

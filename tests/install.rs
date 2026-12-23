@@ -293,7 +293,7 @@ fn a_task_that_cannot_be_typed_is_reported_and_logged() {
     let home_s = home.to_str().unwrap().to_string();
     // The spawn is the first command in this project, and `log::init` binds to
     // the project's state directory only when it already exists.
-    fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
     let task = format!("big {} tailmarker", "payload-".repeat(1800));
     let (ok, _out, err) = p.run_env(
         &[
@@ -310,7 +310,7 @@ fn a_task_that_cannot_be_typed_is_reported_and_logged() {
     );
     assert!(ok, "{err}");
     assert!(err.contains("could not type the task"), "{err}");
-    let log = fs::read_to_string(p.dir.join(".mx/mx.log")).unwrap_or_default();
+    let log = fs::read_to_string(state_dir(&p.dir).join("mx.log")).unwrap_or_default();
     assert!(log.contains("could not type the task"), "{log}");
     assert!(log.contains("error"), "the failure must be logged as an error: {log}");
 }
@@ -434,8 +434,8 @@ fn unharnessed_spawn_resumes_its_session() {
     // The brief is multi-line and rides in argv for this harness; the fake
     // tmux logs a command per line, so the brief is disabled here to keep the
     // task on the same logged line. The default config is otherwise used.
-    fs::create_dir_all(p.dir.join(".mx")).unwrap();
-    fs::write(p.dir.join(".mx/config.toml"), "[general]\nbrief = false\n").unwrap();
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
+    fs::write(state_dir(&p.dir).join("config.toml"), "[general]\nbrief = false\n").unwrap();
     let task = "tune the scheduler";
     let (ok, _, err) = p.run(&[
         "worker",
@@ -483,13 +483,13 @@ fn unharnessed_spawn_resumes_its_session() {
 #[test]
 fn init_keeps_invalid_config_when_backup_copy_fails() {
     let p = Project::new("init-backup-fail");
-    fs::create_dir_all(p.dir.join(".mx")).unwrap();
-    let config = p.dir.join(".mx/config.toml");
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
+    let config = state_dir(&p.dir).join("config.toml");
     let broken = "this is not valid toml [[[\n";
     fs::write(&config, broken).unwrap();
     // A directory at the backup path makes `fs::copy` fail (EISDIR), the
     // cheapest portable way to force a copy error without touching permissions.
-    fs::create_dir_all(p.dir.join(".mx/config.toml.invalid")).unwrap();
+    fs::create_dir_all(state_dir(&p.dir).join("config.toml.invalid")).unwrap();
 
     let (ok, out, err) = p.run(&["init"]);
     assert!(!ok, "a failed backup must fail init: {out}");
@@ -513,14 +513,14 @@ fn init_keeps_invalid_config_when_backup_copy_fails() {
 #[test]
 fn init_backs_up_invalid_config_on_copy_success() {
     let p = Project::new("init-backup-ok");
-    fs::create_dir_all(p.dir.join(".mx")).unwrap();
-    let config = p.dir.join(".mx/config.toml");
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
+    let config = state_dir(&p.dir).join("config.toml");
     let broken = "not valid toml [[[\n";
     fs::write(&config, broken).unwrap();
 
     let (ok, out, err) = p.run(&["init"]);
     assert!(ok, "{err}");
-    let backup = p.dir.join(".mx/config.toml.invalid");
+    let backup = state_dir(&p.dir).join("config.toml.invalid");
     assert_eq!(fs::read_to_string(&backup).unwrap(), broken);
     assert!(out.contains("backup: "), "{out}");
     assert_ne!(fs::read_to_string(&config).unwrap(), broken);

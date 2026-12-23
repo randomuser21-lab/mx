@@ -412,10 +412,11 @@ mod cli_tests {
     #[test]
     fn named_in_result_propagates_a_listing_failure() {
         let root = crate::util::TempRoot::new("tm03-named-in");
-        std::fs::create_dir_all(root.join(".mx")).unwrap();
+        let state = crate::util::project_state_dir(&root);
+        std::fs::create_dir_all(&state).unwrap();
         // `workers` as a regular file: the primary registry directory
         // cannot be read, so `registry::list` fails instead of listing.
-        std::fs::write(root.join(".mx/workers"), b"not a directory").unwrap();
+        std::fs::write(state.join("workers"), b"not a directory").unwrap();
         let mut listed: Option<Vec<Worker>> = None;
         let err = named_in_result(&mut listed, &root, "--weird").unwrap_err();
         assert!(err.contains("cannot read"), "{err}");

@@ -567,6 +567,36 @@ case $verb in
     ;;
 esac"#;
 
+
+/// Per-project state directory under the global store layout:
+/// `<project>/state-home/projects/<name>-<hash>` (same key derivation as
+/// `util::project_key`). Tests that write fixtures or read records use this.
+pub(crate) fn state_dir(dir: &Path) -> PathBuf {
+    state_dir_in(&dir.join("state-home"), dir)
+}
+
+/// Per-project state directory for `root` under an explicit global state home.
+pub(crate) fn state_dir_in(state_home: &Path, dir: &Path) -> PathBuf {
+    let abs = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in abs.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let name = abs.file_name().map_or_default(|n| n.to_string_lossy().to_string());
+    let slug: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let slug = slug.trim_matches('-').to_string();
+    let key = if slug == "worker" || slug.is_empty() {
+        format!("{hash:016x}")
+    } else {
+        format!("{slug}-{hash:016x}")
+    };
+    state_home.join("projects").join(key)
+}
+
 pub(crate) struct Project {
     pub dir: PathBuf,
     pub logs: PathBuf,
@@ -603,7 +633,6 @@ impl Project {
         let mut command = Command::new(mx());
         command.args(args).current_dir(&self.dir).env("PATH", path);
         scrub_worker_env(&mut command);
-        command.env("MX_STATE_MODE", "local");
         command.env("MX_STATE_HOME", self.dir.join("state-home"));
         // Isolate HOME from the developer's real one, so tests never depend
         // on the machine's global state.
@@ -619,8 +648,8 @@ impl Project {
         )
     }
 
-    /// Like `run_env`, but in global state mode: the store lives under
-    /// `state_home` (keyed by the project path) instead of `dir/.mx`.
+    /// Like `run_env`, but with an explicit state home (keyed by the project
+    /// path) instead of `dir/state-home`.
     /// Used to prove the store survives the project folder being deleted.
     pub(crate) fn run_global(
         &self,
@@ -742,7 +771,6 @@ prompt = "{task}"
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         scrub_worker_env(&mut command);
-        command.env("MX_STATE_MODE", "local");
         command.env("MX_STATE_HOME", self.dir.join("state-home"));
         for (key, value) in envs {
             command.env(key, value);
@@ -872,9 +900,9 @@ pub(crate) fn shell_quote(s: &str) -> String {
 pub(crate) const UNKNOWN_NAME_GRACE_SECS: u64 = 2;
 
 pub(crate) fn write_config(dir: &Path) {
-    fs::create_dir_all(dir.join(".mx")).unwrap();
+    fs::create_dir_all(state_dir(dir)).unwrap();
     fs::write(
-        dir.join(".mx/config.toml"),
+        state_dir(dir).join("config.toml"),
         r#"
 [general]
 default_harness = "claude"
@@ -897,9 +925,9 @@ prompt = ""
 }
 
 pub(crate) fn write_omp_config(dir: &Path) {
-    fs::create_dir_all(dir.join(".mx")).unwrap();
+    fs::create_dir_all(state_dir(dir)).unwrap();
     fs::write(
-        dir.join(".mx/config.toml"),
+        state_dir(dir).join("config.toml"),
         r#"
 [general]
 default_harness = "omp"
@@ -975,7 +1003,7 @@ pub(crate) fn write_record(
     task: &str,
     parent: &str,
 ) {
-    fs::create_dir_all(dir.join(".mx/workers")).unwrap();
+    fs::create_dir_all(state_dir(dir).join("workers")).unwrap();
     let record = format!(
         "{{\"name\":{},\"harness\":{},\"task\":{},\"dir\":{},\"session\":{},\"created\":1,\"updated\":1,\"status\":{},\"orchestrator\":\"\",\"parent\":{},\"depth\":0,\"socket\":\"\"}}",
         json_lit(name),
@@ -986,7 +1014,7 @@ pub(crate) fn write_record(
         json_lit(status),
         json_lit(parent),
     );
-    fs::write(dir.join(".mx/workers").join(file), record).unwrap();
+    fs::write(state_dir(dir).join("workers").join(file), record).unwrap();
 }
 
 pub(crate) fn assert_no_escapes(stream: &str, what: &str) {
