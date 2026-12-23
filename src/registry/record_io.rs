@@ -11,9 +11,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 /// Read one worker record from an arbitrary path.
 ///
-/// `mx master` walks the global store, where a record's directory — not a
-/// project root it is handed — is what it has, so it cannot go through
-/// [`list`](super::list). The same symlink and size guards as the registry scan apply.
+/// Callers that hold a record's path rather than its project root (the kill
+/// sweep and the robustness tests) cannot go through [`list`](super::list).
+/// The same symlink and size guards as the registry scan apply.
 pub(crate) fn read_record(path: &Path) -> Result<Worker, String> {
     read_worker(path)
 }

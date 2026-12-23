@@ -208,10 +208,10 @@ Know what is normal before deleting anything:
 | Path | Status | What to do |
 |---|---|---|
 | `target/` | ignored | Build output; never commit, never copy between worktrees |
-| `.mx/config.toml` | local, created by `mx init` | Project config; don't commit it unless the team explicitly wants it |
-| `.mx/workers/*.json` | local, ignored | Worker records; remove a probe with `mx worker kill NAME --forget`; never commit |
-| `.mx/workers.lock` | local, ignored | Registry flock; leave it, never commit |
-| `.mx/agents/`, `omp/`, `ORCHESTRATOR.md` | ignored | Generated at runtime; safe to leave |
+| `~/.mx/projects/<key>/config.toml` | global store, created by `mx init` | Project config for this checkout (`mx config` prints the path) |
+| `~/.mx/projects/<key>/workers/*.json` | global store | Worker records; remove a probe with `mx worker kill NAME --forget` |
+| `~/.mx/projects/<key>/workers.lock` | global store | Registry flock; leave it |
+| `omp/`, `ORCHESTRATOR.md` | ignored | Generated at runtime; safe to leave |
 | `AGENTS.md`, `CLAUDE.md` | tracked | Carry the `<!-- mx:begin -->` block `mx install <harness>` rewrites; don't run that from a worktree |
 | `../mx-<name>` | outside the repo | Remove with `git worktree remove` |
 

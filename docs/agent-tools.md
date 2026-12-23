@@ -81,7 +81,7 @@ reached".
 ## mx worker spawn-team
 
 ```
-mx worker spawn-team SPEC.json [--open]
+mx worker spawn-team SPEC.json [--open] [--approve|--no-approve]
                        [--max-in-flight N] [--memory-budget MB]
                        [--stream-timeout SECS]
 mx worker spawn-team --file SPEC.json
@@ -136,9 +136,10 @@ and lists the members that never started under `deferred`.
 
 Exit status is 0 when every member either started or was recorded `pending` for
 approval, and 1 when no member started, when any member failed after preflight,
-or when a stream stopped early. Under `general.default_approve = true` nothing
-is launched: every member is recorded `pending` and listed in `created`, and the
-exit status is 0.
+or when a stream stopped early. With approval on (`--approve`, or
+`general.default_approve = true` with no flag) nothing is launched: every
+member is recorded `pending` and listed in `created`, and the exit status is 0.
+`--no-approve` launches even when `general.default_approve = true`.
 
 ## mx docs
 

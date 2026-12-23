@@ -1,6 +1,5 @@
-//! `mx log` and `mx history`: read a log file, `--lines`/`-n` tail length,
+//! `mx log`: read the per-project diagnostic log, `--lines`/`-n` tail length,
 //! `--json` as `{"path","lines":[...]}`, `--path` prints just the location.
-//! Both commands differ only in which path they resolve; this is the body.
 
 use super::{write_json_array, ArgCursor};
 use crate::log;
@@ -8,7 +7,7 @@ use crate::registry;
 use crate::util::{self, project_state_dir};
 use std::io::Write;
 use std::path::Path;
-/// `mx log` — the per-project diagnostic trail (`.mx/mx.log`).
+/// `mx log` — the per-project diagnostic trail (`mx.log` in the state dir).
 pub(crate) fn cmd_log(root: &Path, args: &[String]) -> Result<i32, String> {
     // Validate the tail before the missing-log answer, so a malformed
     // invocation (`mx log extra`, `--json --path`) is a usage error even
@@ -18,8 +17,7 @@ pub(crate) fn cmd_log(root: &Path, args: &[String]) -> Result<i32, String> {
         // `--path` is the one form that needs no file, so it must answer
         // before the existence check: it used to be the only form that failed,
         // and it failed with a message naming the *directory* as "no log".
-        // `mx history --path` has always printed a path that does not exist
-        // yet, and the two pages state the same contract.
+        // `--path` prints the path even before the file exists.
         if only_path {
             let path = util::project_state_dir(root).join("mx.log");
             println!("{}", util::display_safe(&path.display().to_string(), false));
@@ -33,7 +31,7 @@ pub(crate) fn cmd_log(root: &Path, args: &[String]) -> Result<i32, String> {
     dump_log(&path, args, "mx log")
 }
 
-/// The strict `mx log`/`mx history` tail: `(lines, json, only_path)`.
+/// The strict `mx log` tail: `(lines, json, only_path)`.
 /// Positionals and unknown options are refused, and `--json` with
 /// `--path` is an explicit conflict rather than `--path` winning silently.
 fn parse_dump_args(args: &[String], label: &str) -> Result<(usize, bool, bool), String> {
@@ -74,7 +72,7 @@ fn parse_dump_args(args: &[String], label: &str) -> Result<(usize, bool, bool), 
     Ok((lines, json, only_path))
 }
 
-/// Print a log file (`mx log` or `mx history`): `--lines`/`-n` tail length,
+/// Print a log file (`mx log`): `--lines`/`-n` tail length,
 /// `--json` as `{"path","lines":[...]}`, `--path` prints just the location.
 /// Both commands differ only in which path they resolve; this is the body.
 fn dump_log(path: &Path, args: &[String], label: &str) -> Result<i32, String> {
