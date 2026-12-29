@@ -6,6 +6,7 @@ use super::{
     scroll_log_end, scroll_log_start, snap_selection, Action, App, NewAgentForm, Screen,
 };
 use crate::term::Key;
+use crate::worker::descendants_from;
 
 /// Smallest terminal that can show every row of the new-worker form, as
 /// `draw_new_form` draws it. Key handling and the painter must agree on this:
@@ -84,7 +85,9 @@ pub(crate) fn handle_key(app: &mut App, key: Key) -> Option<Action> {
         Screen::Browse => handle_browse_key(app, &key),
         Screen::ConfirmKill(ref name) => {
             let name = name.clone();
-            handle_confirm_key(app, &name, &key, Action::Kill, true)
+            // Closing a whole team takes a deliberate `y`, not a stray Enter.
+            let alone = descendants_from(&app.workers, &name).is_empty();
+            handle_confirm_key(app, &name, &key, Action::Kill, alone)
         }
         Screen::ConfirmRestart(ref name) => {
             let name = name.clone();
@@ -235,7 +238,7 @@ fn handle_browse_key(app: &mut App, key: &Key) -> Option<Action> {
 
 /// Confirm overlay (kill / restart / delete): y confirms, the dismiss keys back
 /// out. `action` builds the resulting variant; `enter_confirms` is false for
-/// delete, where Enter is a no-op.
+/// delete and for closing a worker with descendants, where Enter is a no-op.
 fn handle_confirm_key(
     app: &mut App,
     name: &str,

@@ -367,3 +367,42 @@ fn the_new_form_only_offers_harnesses_installed_on_this_machine() {
     assert!(names.contains(&"claude"), "{names:?}");
     assert!(!names.contains(&"codex"), "{names:?}");
 }
+
+/// Closing a lead closes its team: the dialogs say so, and only `y` does it.
+#[test]
+fn closing_a_lead_names_its_descendants_and_needs_a_y() {
+    let mut kids: Vec<_> = ["a", "b", "c", "d"]
+        .map(|name| crate::registry::Worker {
+            parent: "lead".into(),
+            ..worker_named(name, "running")
+        })
+        .into();
+    kids[3].parent = "c".into();
+    let mut app = filter_app(vec![worker_named("lead", "running")]);
+    app.workers.append(&mut kids);
+    for (screen, verb) in [
+        (Screen::ConfirmKill("lead".into()), "closes"),
+        (Screen::ConfirmDelete("lead".into()), "deletes"),
+    ] {
+        app.screen = screen;
+        let text = strip_escapes(&frame_text(&app, 100, 30, false));
+        assert!(
+            text.contains(&format!("Also {verb} its 4 descendants: a, b, ")),
+            "{text}"
+        );
+        assert_rows_exact(&app, "descendants", 48, 12);
+        assert_eq!(handle_key(&mut app, Key::Enter), None);
+        assert!(!matches!(app.screen, Screen::Browse), "Enter confirmed");
+    }
+    app.screen = Screen::ConfirmKill("lead".into());
+    assert_eq!(
+        handle_key(&mut app, Key::Char('y')),
+        Some(Action::Kill("lead".into()))
+    );
+    app.screen = Screen::ConfirmKill("d".into());
+    assert_eq!(
+        handle_key(&mut app, Key::Enter),
+        Some(Action::Kill("d".into())),
+        "a worker without descendants still closes on Enter"
+    );
+}

@@ -295,6 +295,30 @@ struct Confirm {
     /// Colour of the `y` key: green while the action is recoverable, red when
     /// it destroys the record.
     key_style: &'static str,
+    /// One more line under the body: who else the action reaches.
+    also: Option<String>,
+}
+
+/// The line that says an action on `name` reaches its whole subtree, `None`
+/// for a worker without descendants. Counted with the walk the kill uses, so
+/// the dialog cannot promise less than it closes.
+fn descendants_note(app: &App, name: &str, verb: &str) -> Option<String> {
+    let below = crate::worker::descendants_from(&app.workers, name);
+    if below.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = below.iter().take(3).map(|w| &*w.name).collect();
+    let more = if below.len() > names.len() {
+        ", ..."
+    } else {
+        ""
+    };
+    let plural = if below.len() == 1 { "" } else { "s" };
+    Some(format!(
+        "Also {verb} its {} descendant{plural}: {}{more}",
+        below.len(),
+        names.join(", ")
+    ))
 }
 
 fn draw_confirm_dialog(
@@ -306,7 +330,7 @@ fn draw_confirm_dialog(
 ) {
     let fw = frame.width();
     let w = confirm.max_width.min(width.saturating_sub(6)).max(30);
-    let h = 9;
+    let h = 9 + usize::from(confirm.also.is_some());
     let x = (width.saturating_sub(w)) / 2 + 1;
     let y = (height.saturating_sub(h)) / 2 + 1;
     draw_box(frame.rows_mut(), fw, x, y, w, h);
@@ -333,6 +357,11 @@ fn draw_confirm_dialog(
         body.push(&[MUTED], confirm.body);
         set_box_row(frame.rows_mut(), y + 3, fw, x, w, body);
     }
+    if let Some(also) = &confirm.also {
+        let mut line = Line::new(iw);
+        line.push_data(&[YELLOW], also);
+        set_box_row(frame.rows_mut(), y + 5, fw, x, w, line);
+    }
     let mut actions = Line::new(iw);
     actions.push(&[confirm.key_style], "y");
     actions.push(&[MUTED], &format!(" {}   ", confirm.action));
@@ -341,7 +370,7 @@ fn draw_confirm_dialog(
     set_box_row(frame.rows_mut(), y + h - 4, fw, x, w, actions);
 }
 
-pub(super) fn draw_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
+pub(super) fn draw_confirm(frame: &mut Frame, app: &App, name: &str, width: usize, height: usize) {
     draw_confirm_dialog(
         frame,
         name,
@@ -355,6 +384,7 @@ pub(super) fn draw_confirm(frame: &mut Frame, name: &str, width: usize, height: 
             body: "The tmux session is closed. History stays listed.",
             wrap_body: false,
             key_style: GREEN,
+            also: descendants_note(app, name, "closes"),
         },
     );
 }
@@ -373,11 +403,18 @@ pub(super) fn draw_restart_confirm(frame: &mut Frame, name: &str, width: usize, 
             body: "The current tmux session is closed and the harness starts again from its task.",
             wrap_body: true,
             key_style: GREEN,
+            also: None,
         },
     );
 }
 
-pub(super) fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, height: usize) {
+pub(super) fn draw_delete_confirm(
+    frame: &mut Frame,
+    app: &App,
+    name: &str,
+    width: usize,
+    height: usize,
+) {
     draw_confirm_dialog(
         frame,
         name,
@@ -391,6 +428,7 @@ pub(super) fn draw_delete_confirm(frame: &mut Frame, name: &str, width: usize, h
             body: "Removes the record permanently. The tmux session is closed first.",
             wrap_body: true,
             key_style: RED,
+            also: descendants_note(app, name, "deletes"),
         },
     );
 }

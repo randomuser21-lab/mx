@@ -126,8 +126,10 @@ pub(crate) fn compose_into(app: &App, width: usize, height: usize, frame: &mut F
         Screen::ConfirmRestart(name) => {
             forms::draw_restart_confirm(frame, name, width, height);
         }
-        Screen::ConfirmKill(name) => forms::draw_confirm(frame, name, width, height),
-        Screen::ConfirmDelete(name) => forms::draw_delete_confirm(frame, name, width, height),
+        Screen::ConfirmKill(name) => forms::draw_confirm(frame, app, name, width, height),
+        Screen::ConfirmDelete(name) => {
+            forms::draw_delete_confirm(frame, app, name, width, height);
+        }
         Screen::Help { scroll } => overlays::draw_help(frame, width, height, *scroll),
         Screen::Log => overlays::draw_log(frame, app, width, height),
     }
