@@ -199,3 +199,41 @@ fn cli_scoped_wait_reports_a_disappeared_worker_not_no_match() {
         "a matched-then-disappeared scope is not an empty scope: {err_out}"
     );
 }
+
+/// Ends that land together are all in the one report, the good and the bad: a
+/// caller that was told of one of them only would wait for the others forever.
+/// The grace a missing worker is given holds the wait open meanwhile.
+#[test]
+fn cli_wait_reports_every_end_that_lands_together() {
+    let p = Project::new("w3-wait-cli-together");
+    write_config(&p.dir);
+    for name in ["one", "two", "gone", "slow"] {
+        spawn_one(&p, name);
+    }
+    let before = p.logged().lines().count();
+    let child = p.start(&[
+        "worker",
+        "wait",
+        "one",
+        "two",
+        "gone",
+        "slow",
+        "--timeout",
+        "30",
+    ]);
+    // Its first look at the panes comes after its first look at the records.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while p.logged().lines().count() == before {
+        assert!(std::time::Instant::now() < deadline, "wait never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    fs::remove_file(record_file(&p, "gone")).unwrap();
+    for name in ["one", "two"] {
+        rewrite_record_field(&p, name, "status", "\"done\"");
+    }
+    let output = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(!output.status.success(), "a worker was lost: {out}");
+    assert!(out.contains("finished: one, two. pending: slow."), "{out}");
+    assert!(out.contains("disappeared: gone"), "{out}");
+}
