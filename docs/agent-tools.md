@@ -570,7 +570,7 @@ that was half done starts over.
 | a custom harness | resumes with its `resume_args`; without them, the task again |
 
 No row was tried with the real tool yet. They follow each tool's documented
-options and is tested with a fake harness.
+options and are tested with a fake harness.
 
 A worker resumed with `resume_args` gets no message and reads `waiting`: send it
 one. `--fresh` always starts a new conversation with the task.
