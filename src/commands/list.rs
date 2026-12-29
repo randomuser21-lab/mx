@@ -183,10 +183,7 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
         None => worker::infer_parent(None),
     };
     if parent.trim().is_empty() {
-        return Err(
-            "mx worker children needs MX_AGENT or MX_WORKER; run it from inside a worker"
-                .to_string(),
-        );
+        return Err("mx worker children needs MX_AGENT or MX_WORKER; outside a worker, name the parent: mx worker children NAME".to_string());
     }
     // A parent nobody can name is a typo, not an empty tree: an empty list
     // would read as "this worker has no children". One listing answers both

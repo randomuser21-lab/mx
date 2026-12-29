@@ -1085,10 +1085,10 @@ without blocking the mx command that observed the transition. A worker that a
 message or a restart set to work again finishes again, and so does one whose
 report arrives after mx took it for exited or failed.
 
-mx has no background service. A worker that reports its result triggers the hook
-itself; a harness that just exits is noticed by the next mx command that reads
-the workers. Keep a watch, a wait or the dashboard running if the hook must not
-be late.
+There is no background service. A worker that reports its result triggers the
+hook itself; a harness that just exits is noticed by the next mx command that
+reads the workers. Keep a watch, a wait or the dashboard running if the hook must
+not be late.
 "#;
 
 pub(crate) const WORKER_RESTART_HELP: &str = r"mx worker restart — restart a worker in the same tmux session
