@@ -190,7 +190,11 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::Browse => {
             // `enter` attaches to the session (and `o` does the same), so the
             // bar must not call it a jump: nothing here scrolls a view.
-            "j/k move  enter attach  / filter  ? help  n new  r restart  d done  P pause  x close  X delete  q quit"
+            "j/k move  enter attach  i type  / filter  ? help  n new  r restart  d done  P pause  x close  X delete  L log  q quit"
+        }
+        // In the task field Enter is a new line, so only ctrl-s creates.
+        Screen::New(form) if form.focus == 3 => {
+            "tab field  enter new line  ctrl-s create  esc cancel"
         }
         Screen::New(_) => "tab field  h/l harness  enter create  esc cancel",
         Screen::ConfirmRestart(_) => "y restart  esc cancel",
@@ -206,9 +210,15 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
         return full;
     }
     match &app.screen {
-        Screen::Browse if width >= 40 => "j/k  enter  n  x  X  q",
-        Screen::Browse if width >= 24 => "j/k  enter  n  q",
-        Screen::Browse => "j/k n q",
+        Screen::Browse if app.filtering => "enter  esc",
+        // `X` destroys a record: no bar shows it without saying so.
+        Screen::Browse if width >= 72 => {
+            "j/k  enter attach  i type  n new  x close  X delete  ? help  q quit"
+        }
+        Screen::Browse if width >= 40 => "j/k  enter  i  n  x  X delete  ?  q",
+        Screen::Browse if width >= 24 => "j/k  enter  n  ?  q",
+        Screen::Browse => "j/k n ? q",
+        Screen::New(form) if width >= 24 && form.focus == 3 => "tab  ctrl-s  esc",
         Screen::New(_) if width >= 24 => "tab  enter  esc",
         Screen::New(_) => "enter esc",
         Screen::ConfirmRestart(_) | Screen::ConfirmKill(_) | Screen::ConfirmDelete(_) => "y  esc",

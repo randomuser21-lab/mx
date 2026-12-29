@@ -155,7 +155,11 @@ pub(super) fn draw_new_form(
     let mut actions = Line::new(inner);
     actions.push(
         &[FAINT],
-        "tab next   shift-tab back   enter create   esc cancel",
+        if form.focus == 3 {
+            "tab next   shift-tab back   enter new line   ctrl-s create   esc cancel"
+        } else {
+            "tab next   shift-tab back   enter create   esc cancel"
+        },
     );
     stamp(frame, y + h - 3, actions);
 }
