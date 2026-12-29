@@ -271,18 +271,20 @@ impl Config {
             layer.notifications.on_worker_finish,
         );
         for h in layer.harnesses {
-            // Match like `harness::from_name`: case-insensitively, and through
-            // the registry's declared aliases, so a layer naming `Claude` or
-            // `free-pi` overlays the built-in it names instead of pushing a
-            // ghost that inherits that built-in's driver in silence. The
-            // parser preserves the written casing (custom names are display
-            // data), so this merge is where a built-in identity is matched
-            // without regard to case or alias.
-            let canonical = crate::harness::from_name(&h.name).spec.name;
-            if let Some(existing) = self.harnesses.iter_mut().find(|x| {
-                x.name.eq_ignore_ascii_case(&h.name)
-                    || (!canonical.is_empty() && x.name == canonical)
-            }) {
+            // Match case-insensitively, and through the registry's declared
+            // aliases, so a layer naming `Claude` or `free-pi` overlays the
+            // built-in it names instead of pushing a ghost. Never through the
+            // naming convention `from_name` also accepts: `claude-yolo` is a
+            // harness of its own, and overlaying it would hand its flags to
+            // every `claude` worker. The parser preserves the written casing
+            // (custom names are display data), so this merge is where a
+            // built-in identity is matched without regard to case or alias.
+            let builtin = crate::harness::exact(&h.name).map(|b| b.spec.name);
+            if let Some(existing) = self
+                .harnesses
+                .iter_mut()
+                .find(|x| x.name.eq_ignore_ascii_case(&h.name) || builtin == Some(x.name.as_str()))
+            {
                 overlay(&mut existing.label, h.label);
                 overlay(&mut existing.command, h.command);
                 overlay(&mut existing.args, h.args);
@@ -297,7 +299,18 @@ impl Config {
                 overlay(&mut existing.models_skip_lines, h.models_skip_lines);
                 overlay(&mut existing.enabled, h.enabled);
             } else {
-                let command = h.command.unwrap_or_else(|| h.name.clone());
+                // The name is the command by default, except for a name built
+                // on a built-in's (`codex-fast`): that one reads as "codex,
+                // plus these keys", so `normalize` asks for the command
+                // instead of launching a binary nobody has.
+                let wraps_builtin = !crate::harness::from_name(&h.name).spec.name.is_empty();
+                let command = h.command.unwrap_or_else(|| {
+                    if wraps_builtin && h.enabled != Some(false) {
+                        String::new()
+                    } else {
+                        h.name.clone()
+                    }
+                });
                 self.harnesses.push(Harness {
                     label: h.label.unwrap_or_else(|| h.name.clone()),
                     name: h.name,
@@ -327,6 +340,15 @@ impl Config {
                 return Err("a harness has an empty name".to_string());
             }
             if h.command.trim().is_empty() {
+                let builtin = crate::harness::from_name(&h.name).spec;
+                if !builtin.name.is_empty() && !h.name.eq_ignore_ascii_case(builtin.name) {
+                    return Err(format!(
+                        "harness `{0}` has no command: it is a harness of its own and does not inherit the settings of `{1}` (add command = \"{2}\" and the args it needs to [harnesses.{0}])",
+                        display_safe(&h.name, false),
+                        builtin.name,
+                        builtin.command
+                    ));
+                }
                 return Err(format!(
                     "harness `{}` has an empty command",
                     display_safe(&h.name, false)
@@ -359,18 +381,11 @@ impl Config {
         // or in another case (`Free-Pi`); `harness()` resolves those, but the
         // check below and every label compare exact names, so rewrite the value
         // to the configured spelling once, here.
-        let default_alias = crate::harness::from_name(&self.general.default_harness)
-            .spec
-            .name;
-        if !default_alias.is_empty() {
-            if let Some(name) = self
-                .harnesses
-                .iter()
-                .find(|h| h.name == default_alias)
-                .map(|h| h.name.clone())
-            {
-                self.general.default_harness = name;
-            }
+        if let Some(name) = self
+            .resolve(&self.general.default_harness)
+            .map(|h| h.name.clone())
+        {
+            self.general.default_harness = name;
         }
         // A disabled harness is absent everywhere (see `harness`), so it cannot
         // be the default either: such a config would load and then fail on
@@ -439,6 +454,11 @@ impl Config {
     /// harness disabled in config is treated as absent everywhere: spawn,
     /// restart, `mx models` and `mx doctor`.
     pub(crate) fn harness(&self, name: &str) -> Option<&Harness> {
+        self.resolve(name).filter(|h| h.enabled)
+    }
+
+    /// [`Config::harness`], disabled entries included.
+    fn resolve(&self, name: &str) -> Option<&Harness> {
         let canonical = crate::harness::from_name(name).spec.name;
         self.harnesses
             .iter()
@@ -450,7 +470,6 @@ impl Config {
                     self.harnesses.iter().find(|h| h.name == canonical)
                 }
             })
-            .filter(|h| h.enabled)
     }
 
     /// Every harness a user can pick, in config order. The new-worker form

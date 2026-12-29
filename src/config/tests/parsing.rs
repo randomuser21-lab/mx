@@ -321,7 +321,9 @@ fn a_declared_alias_names_the_configured_harness() {
     cfg.apply(layer);
     cfg.normalize().unwrap();
     assert_eq!(cfg.harness("codex_fast").unwrap().command, "/opt/x");
-    assert_eq!(cfg.harness("codex-fast").unwrap().name, "codex");
+    let codex = cfg.harness("codex-fast").unwrap();
+    assert_eq!(codex.name, "codex");
+    assert_eq!(codex.command, "codex", "the section leaked into codex");
 
     // An alias-named section overlays the built-in instead of pushing a ghost.
     let layer = parse("[harnesses.free-pi]\nlabel = \"FP\"\n").unwrap();
@@ -338,6 +340,31 @@ fn a_declared_alias_names_the_configured_harness() {
     cfg.general.default_harness = "Free-Pi".to_string();
     cfg.normalize().unwrap();
     assert_eq!(cfg.general.default_harness, "freepi");
+
+/// `[harnesses.claude-yolo]` is a harness of its own. Overlaying it onto
+/// `claude` gave its flags to every claude worker.
+#[test]
+fn a_section_named_after_a_builtin_never_changes_the_builtin() {
+    let layer = parse(
+        "[general]\ndefault_harness = \"claude-yolo\"\n\n[harnesses.claude-yolo]\ncommand = \"claude\"\nargs = [\"--dangerously-skip-permissions\"]\n",
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.apply(layer);
+    cfg.normalize().unwrap();
+    assert!(cfg.harness("claude").unwrap().args.is_empty());
+    let yolo = cfg.harness("claude-yolo").unwrap();
+    assert_eq!(yolo.args, vec!["--dangerously-skip-permissions"]);
+    // Choosing it as the default chooses it, not the built-in.
+    assert_eq!(cfg.general.default_harness, "claude-yolo");
+
+    // It inherits nothing, so a section without a command says so.
+    let mut cfg = Config::default();
+    cfg.apply(parse("[harnesses.codex-fast]\nargs = [\"-x\"]\n").unwrap());
+    let err = cfg.normalize().unwrap_err();
+    assert!(err.contains("`codex-fast` has no command"), "{err}");
+    assert!(err.contains("command = \"codex\""), "{err}");
+}
 }
 
 #[test]
