@@ -247,7 +247,7 @@ fn dispatch_after_config(
                 Some("wait") => cmd_wait(root, sub_args),
                 Some("watch") => cmd_watch(root, cfg, sub_args),
                 Some("kill") => cmd_kill(root, &tmux, sub_args),
-                Some("prune") => cmd_prune(root, &tmux, sub_args),
+                Some("prune") => cmd_prune(root, sub_args),
                 // Legacy top-level spellings were canonicalised above; the
                 // only way here is a spelling this table does not know.
                 _ => {

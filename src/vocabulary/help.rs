@@ -971,11 +971,11 @@ Usage:
 Closes the tmux session; the record stays listed until --forget deletes it.
 Children of the worker are closed with it.
 
-A caller running inside the target's own session — the worker itself, or a
-descendant of it — is refused: the kill would end that session before it can
-report, and the parent would wait out its timeout with no result. Finish with
-`mx worker submit-result` and let the parent close the session. --force closes
-it anyway.
+A worker may only close its own descendants: any other worker is refused, with
+or without --force. Its own session is refused too: the kill would end that
+session before it can report, and the parent would wait out its timeout with no
+result. Finish with `mx worker submit-result` and let the parent close the
+session. --force closes the caller's own session anyway.
 ";
 
 pub(crate) const WORKER_PRUNE_HELP: &str = r"mx worker prune — bulk-remove finished workers

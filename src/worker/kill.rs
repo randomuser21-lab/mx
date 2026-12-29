@@ -1,6 +1,6 @@
 use super::{
-    caller_identity, descendants_from, session_name, session_slug, set_approval_deadline, tmux_for,
-    unknown_worker_error,
+    caller_identity, descendants_from, is_child, is_descendant, session_name, session_slug,
+    set_approval_deadline, tmux_for, unknown_worker_error,
 };
 use crate::config::Config;
 use crate::inbox::Cursor;
@@ -10,30 +10,39 @@ use crate::util::{display_safe, project_state_dir};
 use std::collections::HashSet;
 use std::path::Path;
 
-/// The refusal for a self-kill, `hit` being the worker in the closing set
-/// that is the caller itself (`hit == target`) or a descendant of the target
-/// the caller runs inside.
-fn self_kill_refusal(target: &str, hit: &str) -> String {
-    let hint = "finish with `mx worker submit-result` and let your parent close \
-                the session"
-        .to_string();
-    if hit == target {
-        format!(
-            "refusing to close `{}`: this process runs inside that worker's session, so it \\
-             would die before reporting; {} (`mx worker kill {} --force` overrides)",
-            display_safe(target, false),
-            hint,
-            display_safe(target, false),
-        )
-    } else {
-        format!(
-            "refusing to close `{}`: this worker (`{}`) is inside its subtree, so the kill would \\
-             take this session with it; {} (`mx worker kill {} --force` overrides)",
-            display_safe(target, false),
-            display_safe(hit, false),
-            hint,
-            display_safe(target, false),
-        )
+/// How often one kill looks again for workers spawned under the target while
+/// it was closing sessions. Past that, something keeps spawning them.
+const MAX_CLOSE_ROUNDS: usize = 5;
+
+fn self_kill_refusal(target: &str) -> String {
+    let target = display_safe(target, false);
+    format!(
+        "refusing to close `{target}`: this process runs inside that worker's session, so it \
+         would die before reporting; finish with `mx worker submit-result` and let your parent \
+         close the session (`mx worker kill {target} --force` overrides)"
+    )
+}
+
+/// The refusal for a worker that asks to close a worker outside its subtree.
+fn foreign_kill_refusal(all: &[Worker], caller: &str, target: &str) -> String {
+    let refused = format!("refusing to close `{}`", display_safe(target, false));
+    let shown = display_safe(caller, false);
+    match all.iter().find(|w| &*w.name == caller) {
+        Some(record) => {
+            let parent = if record.parent.is_empty() {
+                "the orchestrator".to_string()
+            } else {
+                format!("your parent `{}`", display_safe(&record.parent, false))
+            };
+            format!(
+                "{refused}: worker `{shown}` may only close its own descendants, with or without \
+                 --force; ask {parent} to close it, or finish with `mx worker submit-result`"
+            )
+        }
+        None => format!(
+            "{refused}: `{shown}` is a worker without a record in this project, so it may not \
+             close any worker here, with or without --force; ask the orchestrator to close it"
+        ),
     }
 }
 
@@ -76,74 +85,62 @@ fn kill_refusal(worker: &Worker) -> String {
     )
 }
 
-/// Refuse a kill that would close the session this process runs in.
+/// Refuse a kill the caller has no right to, on a fresh listing.
 ///
-/// A worker that closes its own session - or an ancestor's, which takes the
-/// whole subtree with it - dies before it can report, so the parent waits out
-/// its timeout and gets no result at all. The caller comes from
-/// [`caller_identity`], so unsetting `MX_WORKER` does not turn the guard off.
-/// `force` is the explicit override, for a caller that really means it.
-pub(crate) fn check_self_kill(
-    root: &Path,
-    subtree: &[Worker],
-    target: &str,
-    force: bool,
-) -> Result<(), String> {
-    if force {
-        return Ok(());
-    }
-    let Some(caller) = caller_identity(root) else {
-        return Ok(());
-    };
-    let Some(hit) = subtree.iter().find(|w| w.name.as_ref() == caller) else {
-        return Ok(());
-    };
-    Err(self_kill_refusal(target, &hit.name))
-}
-
-/// [`check_self_kill`] for the forget path whose target has no record in the
-/// listing (LC-08): the caller may still *be* the target by name, or run
-/// inside a descendant that does have a record. Without this arm a worker
-/// whose record was deleted could close its own derived session and die
-/// before reporting, exactly what the guard exists to prevent.
-fn check_self_kill_without_record(
-    root: &Path,
+/// `caller` is [`caller_identity`], so unsetting `MX_WORKER` does not lift the
+/// rule. `None` is the user, the orchestrator or their dashboard: they may close
+/// anything. A worker may close its own descendants and nobody else, and `force`
+/// does not change that. What `force` does allow is closing the caller's own
+/// session, which is refused by default: the worker would die before it can
+/// report, and its parent would wait out the timeout with no result.
+fn check_kill_rights(
+    caller: Option<&str>,
     all: &[Worker],
     target: &str,
     force: bool,
 ) -> Result<(), String> {
-    if force {
-        return Ok(());
-    }
-    let Some(caller) = caller_identity(root) else {
+    let Some(caller) = caller else {
         return Ok(());
     };
-    if caller == target {
-        return Err(self_kill_refusal(target, target));
+    if caller == target && all.iter().any(|w| &*w.name == caller) {
+        return if force {
+            Ok(())
+        } else {
+            Err(self_kill_refusal(target))
+        };
     }
-    if descendants_from(all, target)
-        .iter()
-        .any(|w| &*w.name == caller.as_str())
-    {
-        return Err(self_kill_refusal(target, &caller));
+    if is_descendant(all, caller, target) {
+        return Ok(());
     }
-    Ok(())
+    Err(foreign_kill_refusal(all, caller, target))
+}
+
+/// Refuse a restart of the session this process runs in: closing it ends this
+/// process too, before it can start the worker again. There is no override.
+pub(crate) fn check_self_restart(root: &Path, name: &str) -> Result<(), String> {
+    if caller_identity(root).as_deref() != Some(name) {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to restart `{}`: this process runs inside that worker's session, so it would \
+         die before starting it again; ask your parent or the orchestrator to restart it",
+        display_safe(name, false)
+    ))
 }
 
 /// Close a worker's session, and its whole subtree with it.
 ///
-/// `force` overrides [`check_self_kill`]: a caller running inside the target's
-/// session (or inside one of its descendants) is refused by default.
+/// Who may close what, and what `force` changes, is [`check_kill_rights`].
 ///
 /// The registry is re-listed under the lock here (LC-06): a snapshot taken
 /// before the lock -- a concurrent spawn, restart or status change -- must
 /// never decide which session is closed or which record is removed. There is
 /// deliberately no list-passing variant any more; prune revalidates through
-/// [`kill_for_prune`] instead. The lock covers the read-check-judge and the
-/// record writes, not the `tmux kill-session` forks: the sessions close in
+/// [`kill_for_prune`] instead. The lock covers the read-check-judge and each
+/// record write, not the `tmux kill-session` forks: the sessions close in
 /// the unlocked window between them, and every write re-validates the
-/// incarnation it was judged on, so a concurrent spawn/restart is seen,
-/// never clobbered.
+/// incarnation it was judged on (see [`settle_closed`]), so a concurrent
+/// spawn/restart is seen, never clobbered.
 ///
 /// A plain kill (no `--forget`) is a status *write*, so SPEC-01 §4 judges
 /// it by [`can_transition`] with [`TransitionVia::Kill`] on that fresh
@@ -174,6 +171,8 @@ fn kill_impl(
     forget: bool,
     force: bool,
 ) -> Result<(), String> {
+    // Asks every tmux server, so before the lock.
+    let caller = caller_identity(root);
     // The read-check-write sequence must be atomic with respect to a spawn of
     // the same name (and with respect to another kill or status change).
     let lock = crate::registry::lock(root)?;
@@ -193,7 +192,7 @@ fn kill_impl(
             if let Some(err) = corrupt_record_error(root, name) {
                 return Err(err);
             }
-            check_self_kill_without_record(root, &all, name, force)?;
+            check_kill_rights(caller.as_deref(), &all, name, force)?;
             let session = {
                 let cfg = Config::load(root).map_err(|e| {
                     format!(
@@ -239,99 +238,146 @@ fn kill_impl(
             crate::harness::builtins::codex::purge_codex_profile(root, name)?;
             crate::harness::builtins::claude::purge_claude_mcp_config(root, name)?;
             set_approval_deadline(root, name, None)?;
+            // Nothing says which harness it ran, so ask each of them.
+            for harness in crate::harness::builtins::BUILTINS {
+                remove_transcript(harness, root, &session)?;
+            }
             crate::registry::remove(root, name)?;
             return Ok(());
         }
         None => return Err(unknown_worker_error(name)),
     };
+    check_kill_rights(caller.as_deref(), &all, name, force)?;
     // Children are separate tmux sessions and separate records. Closing a
     // parent without them would leave orphans that keep running and keep
     // reporting to a worker that no longer exists.
-    let mut subtree = descendants_from(&all, name);
-    subtree.push(target);
-    check_self_kill(root, &subtree, name, force)?;
+    let mut closing = descendants_from(&all, name);
+    closing.push(target.clone());
     // SPEC-01 §4 (Kill): judge every status write of a plain kill up
     // front, on the listing just re-read under the lock. Refusing here -
     // before the first session closes - keeps a refusal atomic: nothing
-    // is closed, written or cleared. `--forget` skips the helper entirely
-    // (deletion, §2). An already-`killed` member is exempted as a
-    // no-op below, never as a `killed -> killed` write.
+    // is closed, written or cleared.
     if !forget {
-        for worker in &subtree {
-            if &*worker.status != "killed"
-                && !can_transition(&worker.status, "killed", TransitionVia::Kill)
-            {
-                return Err(kill_refusal(worker));
-            }
+        if let Some(refused) = closing.iter().find(|w| !may_mark_killed(w)) {
+            return Err(kill_refusal(refused));
         }
     }
-    // The registry lock guards the read-check-write, not the tmux forks:
-    // closing each session forks `tmux kill-session` and can queue every
-    // other registry writer behind the slowest kill. The lock is dropped
-    // for the closes and retaken for the writes; every record write
-    // re-validates the incarnation it was judged on, so a concurrent
-    // spawn/restart in the unlocked window is seen, never clobbered.
+    // Closing a session forks `tmux kill-session`; under the lock that would
+    // queue every other registry writer behind the slowest one.
     drop(lock);
-    for worker in &subtree {
-        close_worker_session(worker)?;
+    // Deepest first, so that a failure leaves the records above it to retry from.
+    let mut closed: Vec<Worker> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+    for round in 1.. {
+        for worker in &closing {
+            close_worker_session(worker)?;
+        }
+        closed.retain(|old| closing.iter().all(|new| new.name != old.name));
+        closing.append(&mut closed);
+        closed = closing;
+        // A worker of the subtree may have spawned or restarted another one
+        // before its own session was closed. Once the target's record is gone
+        // or belongs to a successor, what hangs below that name is not ours.
+        let all = crate::registry::list(root)?;
+        if !all
+            .iter()
+            .any(|w| w.name == target.name && w.same_incarnation(&target))
+        {
+            break;
+        }
+        let (late, refused): (Vec<Worker>, Vec<Worker>) = descendants_from(&all, name)
+            .into_iter()
+            .filter(|w| {
+                !closed
+                    .iter()
+                    .any(|c| c.name == w.name && c.same_incarnation(w))
+            })
+            .partition(|w| forget || may_mark_killed(w));
+        if late.is_empty() || round == MAX_CLOSE_ROUNDS {
+            left.extend(late.iter().chain(&refused).map(|w| w.name.to_string()));
+            break;
+        }
+        closing = late;
     }
-    let _lock = crate::registry::lock(root)?;
-    for worker in subtree {
-        // A status report that raced the kill must not resurrect a live
-        // status on the next refresh. On the forget path a channel that
-        // cannot be removed is an error (it would otherwise merge into a
-        // same-name successor); a plain kill keeps the record, so a stuck
-        // channel is logged and the kill still lands on the record.
-        remove_status_channel(root, &worker.name, forget)?;
-        if forget {
-            // A concurrent forget of the same member may have removed the
-            // record in the unlocked window; a gone record is the other
-            // killer's done work, and `remove` on a missing name would
-            // error, so re-check before the purge.
-            if crate::registry::find(root, &worker.name)?.is_some() {
-                forget_worker(root, &worker)?;
-            }
-        } else {
-            // The session is closed; the record write re-validates the
-            // identity under the lock: a concurrent kill/forget that
-            // already removed the record, or a same-name successor that
-            // respawned in the unlocked window, must not be clobbered
-            // with `killed` from this stale snapshot. A gone record is
-            // the other killer's done work, not this call's failure; a
-            // successor is left exactly as it is.
-            let live = crate::registry::find(root, &worker.name)?;
-            if live.is_none_or(|current| current.same_incarnation(&worker)) {
-                let mut worker = worker;
-                // Pre-validated above the loop under this same lock. A member
-                // already `killed` reaches here as a no-op: no status write
-                // and no save (the session close and channel removal above
-                // still ran); every other member writes `killed` exactly once.
-                if &*worker.status != "killed" {
-                    worker.status = "killed".into();
-                    worker.updated = crate::util::now_secs();
-                    crate::registry::save(root, &worker)?;
-                }
-                // The approval deadline only means anything while pending; a
-                // killed record must not leave one for a later incarnation to
-                // be swept by (LC-08). The kill has landed (session closed,
-                // and the record saved unless it was already `killed`), so a
-                // failed clear is logged — like the
-                // status channel above — instead of aborting the rest of the
-                // subtree, but it must not vanish either (LC-09).
-                if let Err(e) = set_approval_deadline(root, &worker.name, None) {
-                    crate::log::warning(
-                        "kill",
-                        &format!(
-                            "worker `{}` is killed but its approval deadline could not be cleared: {}",
-                            display_safe(&worker.name, false),
-                            display_safe(&e, false)
-                        ),
-                    );
-                }
-            }
+    for worker in &closed {
+        if !settle_closed(root, worker, forget)? {
+            left.push(worker.name.to_string());
         }
     }
-    Ok(())
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "spawned or restarted while `{}` was being closed, and left alone: {}; close them by \
+         name",
+        display_safe(name, false),
+        left.iter()
+            .map(|n| format!("`{}`", display_safe(n, false)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// Whether a plain kill may write `killed` on this record. One that already
+/// says so is a no-op, never a `killed -> killed` write.
+fn may_mark_killed(worker: &Worker) -> bool {
+    &*worker.status == "killed" || can_transition(&worker.status, "killed", TransitionVia::Kill)
+}
+
+/// Write the outcome of a kill for one worker whose session was just closed.
+///
+/// The lock is taken per worker, so that a large subtree does not hold every
+/// other command back until its last record. `Ok(false)` means that the name now
+/// belongs to a successor, which is left exactly as it is. A record that is gone
+/// is another killer's done work: nothing is left to do, and it must not come
+/// back as `killed`.
+fn settle_closed(root: &Path, worker: &Worker, forget: bool) -> Result<bool, String> {
+    let _lock = crate::registry::lock(root)?;
+    let Some(mut live) = crate::registry::find(root, &worker.name)? else {
+        return Ok(true);
+    };
+    if !live.same_incarnation(worker) {
+        return Ok(false);
+    }
+    // Approve and restore start a session under the same incarnation. A record
+    // that moved since the close may have one again.
+    if crate::registry::to_json(&live) != crate::registry::to_json(worker) {
+        close_worker_session(&live)?;
+    }
+    // A status report that raced the kill must not resurrect a live
+    // status on the next refresh. On the forget path a channel that
+    // cannot be removed is an error (it would otherwise merge into a
+    // same-name successor); a plain kill keeps the record, so a stuck
+    // channel is logged and the kill still lands on the record.
+    remove_status_channel(root, &live.name, forget)?;
+    if forget {
+        forget_worker(root, &live)?;
+        return Ok(true);
+    }
+    if !may_mark_killed(&live) {
+        return Err(kill_refusal(&live));
+    }
+    if &*live.status != "killed" {
+        live.status = "killed".into();
+        live.updated = crate::util::now_secs();
+        crate::registry::save(root, &live)?;
+    }
+    // The approval deadline only means anything while pending; a killed
+    // record must not leave one for a later incarnation to be swept by
+    // (LC-08). The kill has landed, so a failed clear is logged — like the
+    // status channel above — instead of aborting the rest of the subtree,
+    // but it must not vanish either (LC-09).
+    if let Err(e) = set_approval_deadline(root, &live.name, None) {
+        crate::log::warning(
+            "kill",
+            &format!(
+                "worker `{}` is killed but its approval deadline could not be cleared: {}",
+                display_safe(&live.name, false),
+                display_safe(&e, false)
+            ),
+        );
+    }
+    Ok(true)
 }
 
 /// Close one worker's tmux session through its own socket handle.
@@ -397,28 +443,34 @@ fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
     // again, so nothing could retry the purge. This is the order the
     // record-absent purge below already uses.
     crate::messages::forget(root, &worker.name)?;
-    crate::registry::remove(root, &worker.name)?;
-    // Keep the transcript on a plain kill so restart can resume it, but a
+    // A plain kill keeps the transcript so restart can resume it, but a
     // forgotten worker must not leak a conversation into a future worker that
-    // reuses the worker (and session) name. The driver owns the directory, so
-    // every harness that isolates one is covered by the same rule instead of a
-    // special case per name. A failure here is reported, not swallowed: the
-    // record is already gone, so a silent survivor would never be mentioned
-    // again.
-    if let Some(dir) =
-        crate::harness::from_name(&worker.harness).session_state_dir(root, &worker.session)
-    {
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!(
-                    "worker forgotten, but cannot remove the transcript {}: {}",
-                    display_safe(&dir.display().to_string(), false),
-                    display_safe(&e.to_string(), false)
-                ));
-            }
-        }
+    // reuses the worker (and session) name. Before the record goes, like the
+    // rest: the record is what a retry finds the directory by.
+    let harness = crate::harness::from_name(&worker.harness);
+    remove_transcript(harness, root, &worker.session)?;
+    crate::registry::remove(root, &worker.name)
+}
+
+/// Remove the conversation directory `harness` keeps for one session, if it
+/// isolates one. The driver owns the directory, so every harness that has one is
+/// covered by the same rule instead of a special case per name.
+fn remove_transcript(
+    harness: &crate::harness::builtins::Builtin,
+    root: &Path,
+    session: &str,
+) -> Result<(), String> {
+    let Some(dir) = harness.session_state_dir(root, session) else {
+        return Ok(());
+    };
+    match std::fs::remove_dir_all(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!(
+            "cannot remove the transcript {}: {}; fix that and forget the worker again",
+            display_safe(&dir.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Purge exactly the per-worker files mx created for this one worker
@@ -491,7 +543,8 @@ pub(crate) struct PruneOutcome {
 
 /// Prune one worker: forget it only if, re-listed fresh under the lock, it
 /// still matches the prune scope (`want_done`/`want_failed` statuses and the
-/// optional direct-parent scope). Descendants are *not* cascaded: one that
+/// optional direct-parent scope) and `caller`, when it is a worker, is one of
+/// its ancestors. Descendants are *not* cascaded: one that
 /// is itself selected is pruned by its own step, and any other descendant
 /// is reported in [`PruneOutcome::excluded_descendants`] and left alive.
 ///
@@ -501,10 +554,7 @@ pub(crate) struct PruneOutcome {
 /// `kill --forget` of one of those records needs none.
 pub(crate) fn kill_for_prune(
     root: &Path,
-    // Kept for symmetry with `kill`: the session handle is resolved from
-    // the record's own socket (`tmux_for`), never the caller's, exactly as
-    // the cascade path has always done.
-    _tmux: &Tmux,
+    caller: Option<&str>,
     name: &str,
     want_done: bool,
     want_failed: bool,
@@ -522,7 +572,7 @@ pub(crate) fn kill_for_prune(
     };
     let status_ok =
         (want_done && &*target.status == "done") || (want_failed && &*target.status == "error");
-    let scope_ok = parent.is_none_or(|p| &*target.parent == p);
+    let scope_ok = parent.is_none_or(|p| is_child(&all, &target, p));
     if !status_ok || !scope_ok {
         return Ok(PruneOutcome {
             removed: false,
@@ -538,14 +588,18 @@ pub(crate) fn kill_for_prune(
             excluded_descendants: Vec::new(),
         });
     }
+    if caller.is_some_and(|c| !is_descendant(&all, c, name)) {
+        return Ok(PruneOutcome {
+            removed: false,
+            skip_reason: Some("not a descendant of the calling worker".to_string()),
+            excluded_descendants: Vec::new(),
+        });
+    }
     let excluded_descendants = descendants_from(&all, name)
         .iter()
         .filter(|d| !selected.contains(&*d.name))
         .map(|d| (d.name.to_string(), d.status.to_string()))
         .collect();
-    // Only the target's own session closes in a prune step, so only the
-    // target itself is self-kill material here.
-    check_self_kill(root, std::slice::from_ref(&target), name, false)?;
     close_worker_session(&target)?;
     remove_status_channel(root, name, true)?;
     forget_worker(root, &target)?;
@@ -554,4 +608,37 @@ pub(crate) fn kill_for_prune(
         skip_reason: None,
         excluded_descendants,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::{find, remove, sample, save};
+
+    /// What a concurrent forget or respawn left under the name while the
+    /// sessions were closing is not this kill's to write.
+    #[test]
+    fn a_kill_neither_revives_a_forgotten_worker_nor_touches_a_successor() {
+        let root = crate::util::TempRoot::new("kill-settle");
+        let mut judged = sample("w", 1);
+        judged.incarnation = "first".into();
+        for forget in [false, true] {
+            save(&root, &judged).unwrap();
+            remove(&root, "w").unwrap();
+            assert!(settle_closed(&root, &judged, forget).unwrap());
+            assert!(find(&root, "w").unwrap().is_none());
+
+            let mut successor = judged.clone();
+            successor.incarnation = "second".into();
+            save(&root, &successor).unwrap();
+            let channel = crate::registry::status_channel(&root, "w");
+            std::fs::create_dir_all(channel.parent().unwrap()).unwrap();
+            std::fs::write(&channel, "done").unwrap();
+            assert!(!settle_closed(&root, &judged, forget).unwrap());
+            let live = find(&root, "w").unwrap().expect("the successor's record");
+            assert_eq!(live.status, successor.status);
+            assert!(channel.exists());
+            std::fs::remove_file(&channel).unwrap();
+        }
+    }
 }

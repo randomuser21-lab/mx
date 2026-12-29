@@ -1262,7 +1262,8 @@ fn forget_on_a_corrupt_record_errors_before_removing_anything() {
 
 /// LC-08: the self-kill guard also covers the missing-record forget path
 /// (derived session, no record in the listing). A caller inside the
-/// missing target's subtree is refused there too, and `--force` overrides.
+/// missing target's subtree is refused there too, also with `--force`: an
+/// ancestor is never the caller's to close.
 /// This exercises the guard through a recorded descendant. The caller==target
 /// shape has its own test below: it reaches that arm directly, with no record
 /// and `MX_WORKER` naming the worker to forget.
@@ -1313,22 +1314,13 @@ fn forget_without_a_record_still_refuses_the_callers_own_session() {
         p.fake_sessions()
     );
 
-    let (ok, out, err) = p.run_env(
+    let (ok, _, err) = p.run_env(
         &["worker", "kill", "lead", "--forget", "--force"],
         &[("MX_WORKER", "kid")],
     );
-    assert!(ok, "{err}");
-    assert!(out.contains("lead removed"), "{out}");
-    assert!(
-        !p.fake_sessions().contains("mx-lead"),
-        "{}",
-        p.fake_sessions()
-    );
-    assert!(
-        p.fake_sessions().contains("mx-kid"),
-        "{}",
-        p.fake_sessions()
-    );
+    assert!(!ok, "--force must not reach an ancestor");
+    assert!(err.contains("refusing to close `lead`"), "{err}");
+    assert_eq!(p.logged(), before, "{}", p.logged());
 }
 
 /// LC-08: the caller==target arm of the no-record forget path. `MX_WORKER`
@@ -3285,19 +3277,109 @@ fn kill_refuses_an_ancestor_of_the_caller() {
     assert_eq!(p.logged(), before, "{}", p.logged());
 }
 
-/// The guard is about the caller's own session only: a worker may still close
-/// a sibling, which is what a supervised fan-out does when it cleans up.
-#[test]
-fn kill_still_closes_another_worker() {
-    let p = Project::new("kill-sibling");
+/// `lead` with a `mid` below it, a `leaf` below that, and `other` beside it.
+fn family(p: &Project, status: &str) {
     write_config(&p.dir);
-    for name in ["lead", "other"] {
-        let (ok, _, err) = p.run(&["worker", "spawn", "--name", name, "--task", "x"]);
-        assert!(ok, "{err}");
+    for (name, parent) in [
+        ("lead", ""),
+        ("mid", "lead"),
+        ("leaf", "mid"),
+        ("other", ""),
+    ] {
+        let (file, session) = (format!("{name}.json"), format!("mx-{name}"));
+        write_record(&p.dir, &file, name, &session, "omp", status, "x", parent);
     }
-    let (ok, out, err) = p.run_env(&["worker", "kill", "other"], &[("MX_WORKER", "lead")]);
+}
+
+fn has_record(p: &Project, name: &str) -> bool {
+    state_dir(&p.dir)
+        .join(format!("workers/{name}.json"))
+        .exists()
+}
+
+/// A worker closes its own descendants freely and nobody else, whatever it
+/// passes; the user closes anyone.
+#[test]
+fn a_worker_kills_its_descendants_and_nobody_else() {
+    let p = Project::new("kill-rights");
+    family(&p, "running");
+    for (caller, target) in [
+        ("lead", "other"),
+        ("mid", "lead"),
+        ("leaf", "mid"),
+        ("ghost", "other"),
+        ("ghost", "ghost"),
+    ] {
+        for flags in [&[][..], &["--force"], &["--forget", "--force"]] {
+            if caller == target && !flags.contains(&"--forget") {
+                continue; // no such worker: another error
+            }
+            let args = [&["worker", "kill", target], flags].concat();
+            let (ok, _, err) = p.run_env(&args, &[("MX_WORKER", caller)]);
+            assert!(!ok, "{caller} closed {target} with {flags:?}");
+            assert!(
+                err.contains(&format!("refusing to close `{target}`")),
+                "{err}"
+            );
+            assert!(!err.contains('\\'), "{err}");
+        }
+    }
+    for name in ["lead", "mid", "leaf", "other"] {
+        assert!(has_record(&p, name), "{name}");
+    }
+    let lead = [("MX_WORKER", "lead")];
+    let (ok, _, err) = p.run_env(&["worker", "kill", "leaf", "--forget"], &lead);
+    assert!(ok, "grandchild: {err}");
+    let (ok, _, err) = p.run_env(&["worker", "kill", "mid", "--forget"], &lead);
+    assert!(ok, "child: {err}");
+    let (ok, _, err) = p.run(&["worker", "kill", "other", "--forget"]);
+    assert!(ok, "user: {err}");
+    assert!(!has_record(&p, "leaf") && !has_record(&p, "mid") && !has_record(&p, "other"));
+}
+
+/// Prune run by a worker narrows to its descendants, all of them, and says so.
+#[test]
+fn prune_by_a_worker_is_narrowed_to_its_descendants() {
+    let p = Project::new("prune-rights");
+    family(&p, "done");
+    let (ok, out, err) = p.run_env(&["worker", "prune", "--yes"], &[("MX_WORKER", "lead")]);
     assert!(ok, "{err}");
-    assert!(out.contains("other closed"), "{out}");
+    assert!(out.contains("pruned 2 worker(s)"), "{out}");
+    assert!(err.contains("only its own descendants"), "{err}");
+    assert!(has_record(&p, "lead") && has_record(&p, "other"));
+    let (ok, out, err) = p.run_env(&["worker", "prune", "--yes"], &[("MX_WORKER", "ghost")]);
+    assert!(ok, "{err}");
+    assert!(out.contains("no matching workers"), "{out}");
+}
+
+/// One worker that cannot be removed does not keep the others, and the command
+/// still fails.
+#[test]
+fn prune_goes_on_after_a_failure() {
+    let p = Project::new("prune-failure");
+    family(&p, "done");
+    // A file where the transcript directory goes cannot be removed as one.
+    let transcripts = state_dir(&p.dir).join("omp/sessions");
+    fs::create_dir_all(&transcripts).unwrap();
+    fs::write(transcripts.join("mx-leaf"), "").unwrap();
+    let (ok, out, err) = p.run(&["worker", "prune", "--yes"]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("failed leaf"), "{out}");
+    assert!(out.contains("pruned 3 worker(s)"), "{out}");
+    assert!(err.contains("1 worker(s) could not be pruned"), "{err}");
+    assert!(has_record(&p, "leaf") && !has_record(&p, "other"));
+}
+
+/// Restarting the session one runs in ends the restart before it starts again.
+#[test]
+fn restart_refuses_the_callers_own_session() {
+    let p = Project::new("restart-self");
+    family(&p, "running");
+    let before = p.logged();
+    let (ok, _, err) = p.run_env(&["worker", "restart", "lead"], &[("MX_WORKER", "lead")]);
+    assert!(!ok);
+    assert!(err.contains("refusing to restart `lead`"), "{err}");
+    assert_eq!(p.logged(), before, "{}", p.logged());
 }
 
 /// `maybe_retry_turn_failure` is the state machine that ends a provider-down
