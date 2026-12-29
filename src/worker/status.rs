@@ -1,4 +1,4 @@
-use super::{confirm_submitted_pane, tmux_for, unknown_worker_error};
+use super::{confirm_submitted_pane, tmux_for, unknown_worker_error, Screen};
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::util::display_safe;
 use std::fmt::Write as _;
@@ -272,6 +272,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     let located = target
         .locate_pane(&session)
         .map_err(|e| format!("worker `{}` is not running: {e}", display_safe(name, false)))?;
+    let before = Screen::of_pane(&target, &located.pane_id);
     // Re-verify the incarnation immediately before typing: a
     // restart/respawn since the locate changed the pane id, and the
     // text must not be typed into the successor.
@@ -290,7 +291,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     // reaches the caller (CLI exit, broadcast failure list) before the
     // status save or message-log append below can claim the send landed.
     // The text may remain in the composer.
-    confirm_submitted_pane(&target, &located.pane_id, &session, &text)?;
+    confirm_submitted_pane(&target, &located.pane_id, &session, &before, &text)?;
     // Post-send verify: the incarnation that received the text is
     // still the pane on the server. A respawn during the typing
     // window breaks the equality, and the send fails honestly

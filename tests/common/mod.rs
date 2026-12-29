@@ -83,6 +83,9 @@ pub(crate) fn scrub_worker_env(command: &mut Command) {
 /// dropped on
 /// kill-session, and `-t %N` targets resolve back to their session. The
 /// assign/respawn churn is how a restart between locate and send is faked.
+/// `MX_FAKE_PANE_MOVES=1` ends the plain capture with a line that changes on
+/// every call; `MX_FAKE_COMPOSER=<prompt>` fakes a harness that swallows Enter:
+/// typed text stays on a `<prompt>` line, above the `MX_FAKE_PANE` text.
 /// Unknown verbs exit 1 like real tmux.
 const FAKE_TMUX_SCRIPT: &str = r#"#!/bin/sh
 # Byte-wise operations everywhere: pattern removals and printf precision
@@ -465,7 +468,11 @@ case $verb in
     if token_present -a "$@"; then
       printf '%s\n' "${MX_FAKE_ALT-${MX_FAKE_PANE-hello from fake pane}}"
     else
+      if [ -n "${MX_FAKE_COMPOSER:-}" ]; then
+        printf '%s%s\n' "$MX_FAKE_COMPOSER" "$(cat "$fake_dir/composer" 2>/dev/null)"
+      fi
       printf '%s\n' "${MX_FAKE_PANE-hello from fake pane}"
+      if [ -n "${MX_FAKE_PANE_MOVES:-}" ]; then date +%s%N; fi
     fi
     exit 0
     ;;
@@ -491,6 +498,10 @@ case $verb in
       exit 1
     fi
     printf '%s %s\n' "$(date +%s%N)" "$argv_quoted" >> "$stamps_file"
+    if [ -n "${MX_FAKE_COMPOSER:-}" ] && token_present -l "$@"; then
+      for typed in "$@"; do :; done
+      printf '%s' "$typed" >> "$fake_dir/composer"
+    fi
     exit 0
     ;;
   paste-buffer)
@@ -517,6 +528,7 @@ case $verb in
         ;;
     esac
     printf '%s\n' "$payload" >> "$buffers_file"
+    if [ -n "${MX_FAKE_COMPOSER:-}" ]; then printf '%s' "$payload" >> "$fake_dir/composer"; fi
     exit 0
     ;;
   delete-buffer)

@@ -115,14 +115,14 @@ fn a_parked_message_gets_one_more_enter() {
     };
 
     // The pane still shows the payload: the harness swallowed the Enter.
-    // The fake capture is static, so the payload is still there after
+    // The fake never submits, so the payload is still there after
     // the recovery Enter too. That is T4's honest ack (comm04/comm10):
     // `confirm_submitted`'s result propagates through `send_as`, the
     // CLI exits non-zero instead of affirming a parked message.
     let before = keystrokes(&p.dir);
     let (ok, _, err) = p.run_env(
         &["worker", "send", "lead", "ping"],
-        &[("MX_FAKE_PANE", "ping")],
+        &[("MX_FAKE_COMPOSER", "> ")],
     );
     assert!(
         !ok,
@@ -4428,7 +4428,7 @@ fn parked_task_recovery_probes_both_capture_shapes() {
     // parked, the retry path runs, both capture shapes must appear.
     let (ok, _, err) = p.run_env(
         &["worker", "send", "lead", "ping"],
-        &[("MX_FAKE_PANE", "ping")],
+        &[("MX_FAKE_COMPOSER", "> ")],
     );
     assert!(!ok, "a parked message must fail the send: {err}");
     let log = p.logged();

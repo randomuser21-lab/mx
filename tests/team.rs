@@ -353,7 +353,7 @@ fn spawn_team_json_carries_a_parked_task_warning() {
     .unwrap();
     let (ok, out, err) = p.run_env(
         &["worker", "spawn-team", "--file", spec.to_str().unwrap()],
-        &[("MX_FAKE_PANE", "park-me")],
+        &[("MX_FAKE_COMPOSER", "> ")],
     );
     assert!(ok, "{err}");
     assert!(out.contains("\"warnings\":["), "{out}");
