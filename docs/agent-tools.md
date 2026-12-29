@@ -608,11 +608,12 @@ asked first — and a pane whose session has a record is that worker. The result
 falls into four cases:
 
 - **A worker**, by its pane: the normal case inside a worker session.
-- **The orchestrator**: a plain terminal or the dashboard. The environment is
-  ignored here even when it names a worker.
-- **A pane with no record** (the record was deleted or is unreadable): this is
-  proof of belonging to a worker pane with no invocable name. It is never
-  treated as the orchestrator.
+- **The orchestrator**: a plain terminal, your own tmux session or the
+  dashboard. The environment is ignored here even when it names a worker.
+- **A worker pane with no record** here (the record was deleted or is
+  unreadable, or `--root` names another project): a pane on an mx project server,
+  with the session prefix, or with `MX_WORKER` set. It has no invocable name and
+  is never treated as the orchestrator.
 - **No controlling tty** (a pipe, a script, CI): `MX_AGENT` / `MX_WORKER` is
   only a *claim*. It becomes a worker only when a record backs it.
 

@@ -125,12 +125,28 @@ pub(crate) fn runtime_dir() -> String {
 
 /// Directory holding the per-user tmux sockets.
 pub(crate) fn socket_dir() -> PathBuf {
-    // tmux places its per-user sockets under TMPDIR (usually /tmp) in a
-    // directory named after the uid.
-    let base = std::env::var_os("TMPDIR")
+    // The same lookup as tmux: `TMUX_TMPDIR` when it names something that
+    // exists, else /tmp. tmux never reads `TMPDIR`.
+    let base = std::env::var_os("TMUX_TMPDIR")
         .filter(|v| !v.is_empty())
-        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+        .map(PathBuf::from)
+        .filter(|base| base.exists())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
     base.join(format!("tmux-{}", uid()))
+}
+
+/// Whether the `MX_*` variables of this process describe `root`.
+///
+/// mx exports `MX_PROJECT` next to a worker's name and socket. When it names
+/// another project (`mx --root OTHER` run from a worker), that name and that
+/// socket say nothing about `root`. Without `MX_PROJECT` there is nothing to
+/// contradict, so the variables count.
+pub(crate) fn env_describes_project(root: &Path) -> bool {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    env::var("MX_PROJECT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .is_none_or(|project| canonical(Path::new(project.trim())) == canonical(root))
 }
 
 /// Effective uid, read from /proc so mx needs no libc dependency.
