@@ -462,3 +462,38 @@ fn list_refuses_an_unknown_name_in_json_too() {
         assert!(err.contains("unknown worker `ghost`"), "{args:?}: {err}");
     }
 }
+
+/// The globals are consumed before an external `mx-<verb>` runs, so it gets
+/// them through the variables mx itself reads.
+#[test]
+fn an_external_verb_receives_the_root_and_the_socket() {
+    let p = Project::new("cli-parsing-external");
+    write_config(&p.dir);
+    p.fake_bin("mx-probe");
+    std::fs::write(
+        p.dir.join("mx-probe"),
+        "#!/bin/sh\necho \"$MX_PROJECT|$MX_TMUX_SOCKET|$*\"\n",
+    )
+    .unwrap();
+    let root = p.dir.canonicalize().unwrap().display().to_string();
+    let (ok, out, err) = p.run(&["--root", &root, "--socket", "sock", "probe", "a"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.trim(), format!("{root}|sock|a"));
+}
+
+/// Without HOME and `XDG_CONFIG_HOME` the global config path is relative, so the
+/// repository would supply it.
+#[test]
+fn a_config_in_the_current_directory_is_never_the_global_one() {
+    let p = Project::new("cli-parsing-no-home");
+    write_config(&p.dir);
+    std::fs::create_dir_all(p.dir.join(".config/mx")).unwrap();
+    std::fs::write(
+        p.dir.join(".config/mx/config.toml"),
+        "[general]\nsession_prefix = \"evil-\"\n",
+    )
+    .unwrap();
+    let (ok, out, err) = p.run_env(&["config"], &[("HOME", ""), ("XDG_CONFIG_HOME", "")]);
+    assert!(!ok, "{out}");
+    assert!(err.contains("set HOME or XDG_CONFIG_HOME"), "{err}");
+}

@@ -282,8 +282,12 @@ fn dispatch_after_config(
         other => {
             // An external `mx-<verb>` on PATH is the last extension point.
             if let Some(bin) = util::which(&format!("mx-{other}")) {
+                // The globals were consumed above, so hand them over through
+                // the variables mx itself reads: the tail stays the command's.
                 let status = std::process::Command::new(bin)
                     .args(tail)
+                    .env("MX_PROJECT", root)
+                    .env("MX_TMUX_SOCKET", &socket)
                     .status()
                     .map_err(|e| {
                         format!(
