@@ -68,8 +68,9 @@ fn main() {
     // just HEAD and the branch ref made it stale for the ordinary
     // edit-build-review cycle: editing a source file changes neither. Watch
     // every source file (plus the directory, to catch new and deleted ones)
-    // so the marker follows the worktree.
-    for dir in ["src", "tests", "tools"] {
+    // so the marker follows the worktree. Only existing paths: cargo reruns the
+    // script, and rebuilds the crate, on every command for a missing one.
+    for dir in ["src", "tests"] {
         println!("cargo:rerun-if-changed={dir}");
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
