@@ -232,11 +232,11 @@ fn a_broadcast_overlaps_its_sends_instead_of_serialising_the_gaps() {
     }
 }
 
-/// A settled worker is not revived by delivery. Broadcasting to a finished team
-/// used to flip every member back to `running`, so the next wait hung on
-/// workers that had already reported.
+/// A message to one settled worker asks it for another turn, so it runs again
+/// and can report that turn. A broadcast does not: see
+/// `broadcast_to_a_worker_settled_before_the_snapshot_still_delivers_without_reviving`.
 #[test]
-fn a_send_does_not_revive_a_settled_worker() {
+fn a_send_reopens_a_settled_worker() {
     let p = Project::new("send-settled");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
@@ -252,8 +252,8 @@ fn a_send_does_not_revive_a_settled_worker() {
         out.split("\"name\":\"kid\"")
             .nth(1)
             .unwrap()
-            .contains("\"status\":\"done\""),
-        "a delivered message changed the status: {out}"
+            .contains("\"status\":\"running\""),
+        "a message must reopen the worker: {out}"
     );
 }
 
@@ -719,7 +719,7 @@ fn broadcast_reports_a_worker_disappeared_since_the_prescan() {
 }
 
 /// S2 boundary (comm04): a worker already settled *in* the snapshot
-/// keeps the documented settled-delivery semantics — `send_as`
+/// keeps the documented settled-delivery semantics — a broadcast
 /// delivers without reviving it. Only a worker that settles *since*
 /// the snapshot is skipped by the re-check above; the re-check
 /// validates the snapshot, it does not re-decide eligibility.
