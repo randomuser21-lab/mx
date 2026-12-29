@@ -6,7 +6,7 @@
 //! login check, and the `mx install` hook.
 use std::path::PathBuf;
 
-use crate::harness::ctx::{HarnessDriver, LoginCheck};
+use crate::harness::ctx::{has_flag, HarnessCtx, HarnessDriver, LoginCheck, Saved, SpawnPlan};
 
 use super::{Builtin, HarnessSpec};
 
@@ -16,25 +16,18 @@ const SPEC: HarnessSpec = HarnessSpec {
     command: "opencode",
     // OpenCode 2.4.2's TUI takes the first free argument as the directory
     // to start in, so the task rides in `--prompt` instead of being typed
-    // into the composer. `--session ses_<name>` creates the session on the
-    // first launch and continues it on a restart: the id is stable per
-    // worker, so a restart resumes the same conversation and re-sends the
-    // task from these args (resume_args stays empty).
+    // into the composer. The driver adds `--session`: it creates the session
+    // on the first launch and continues it on a restart (resume_args stays
+    // empty).
     //
     // The TUI has no system-prompt flag, so the brief rides in the same
     // `--prompt` value, ahead of the task -- the free-pi precedent
     // (brief + task as user text, `worker/session.rs`) without typing
     // anything. It stays strictly per-worker (this session's argv, no
-    // shared instructions file) and, with `resume_args` empty, a restart
-    // re-sends brief + task together. When the brief is disabled it
+    // shared instructions file). When the brief is disabled it
     // expands empty and only the `Your first task:` label remains ahead
     // of the task (pinned in `harness::tests`).
-    args: &[
-        "--prompt",
-        "{brief}\n\nYour first task:\n{task}",
-        "--session",
-        "ses_{session}",
-    ],
+    args: &["--prompt", "{brief}\n\nYour first task:\n{task}"],
     prompt: "",
     // No system-prompt flag to fill: the brief is delivered through the
     // `{brief}` placeholder in `args` above, never through a file the
@@ -63,7 +56,34 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 
 struct Driver;
 
+/// Flags of a user's own `args` that already choose the session.
+const SESSION_FLAGS: &[&str] = &["--session", "-s", "--continue", "-c"];
+
 impl HarnessDriver for Driver {
+    fn spawn_plan(&self, ctx: &HarnessCtx<'_>) -> Result<SpawnPlan, String> {
+        if ctx.conversation.is_empty() || has_flag(ctx.args, SESSION_FLAGS) {
+            return Ok(SpawnPlan::default());
+        }
+        // OpenCode keeps the sessions of every project in one store and wants
+        // an id that starts with `ses`. The conversation id is what a fresh
+        // start or a successor of the same name does not share.
+        let key = crate::util::slugify(&crate::util::session_key(ctx.worker, ctx.root));
+        Ok(SpawnPlan {
+            args: vec![
+                "--session".to_string(),
+                format!("ses_{key}-{}", ctx.conversation),
+            ],
+        })
+    }
+
+    fn saved_conversation(&self, ctx: &HarnessCtx<'_>) -> Saved {
+        if ctx.conversation.is_empty() && !has_flag(ctx.args, SESSION_FLAGS) {
+            Saved::No("it was started by an mx that did not record its conversation")
+        } else {
+            Saved::Unknown
+        }
+    }
+
     fn submit_presses(&self) -> u8 {
         // Unused: the task is delivered in argv, so no Enter is pressed.
         0

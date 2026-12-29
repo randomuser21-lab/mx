@@ -45,7 +45,7 @@
 //! once). A multi-line bracketed paste was pasted into the pane by hand and
 //! kept both lines without submitting, so the default single paste
 //! (`multiline_keys`) stands.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::harness::ctx::{HarnessDriver, LoginCheck, TaskDelivery};
 
@@ -84,6 +84,11 @@ impl HarnessDriver for Driver {
     fn task_delivery(&self) -> TaskDelivery {
         // Proven above: a positional task is rejected by freebuff's own parser.
         TaskDelivery::Keys
+    }
+
+    fn shares_conversations(&self, dir: &Path, other: &Path) -> bool {
+        // It files conversations under the name of the folder, not its path.
+        dir.file_name() == other.file_name()
     }
 
     fn login_check(&self) -> Option<LoginCheck> {

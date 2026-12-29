@@ -1,7 +1,8 @@
 use super::{
-    build_brief, build_envs, build_record, check_name, launch_vars, post_session_warnings,
+    build_brief, build_envs, build_record, check_name, launch_vars, opening, post_session_warnings,
     resolve_harness, resolve_lineage, resolve_objective, resolve_working_dir, session_name,
-    session_slug, set_approval_deadline, start_session, MachineVars, SpawnRequest, Spawned,
+    session_slug, set_approval_deadline, start_session, undo_launch, MachineVars, SpawnRequest,
+    Spawned,
 };
 use crate::config::Config;
 use crate::registry::Worker;
@@ -12,16 +13,21 @@ use std::path::Path;
 /// The two name collisions a spawn refuses, over one registry snapshot.
 ///
 /// The spawn body runs this inside the registry lock, before the record is
-/// written, so the check-then-create sequence stays one transaction.
-pub(crate) fn check_spawn_collisions(
+/// written, so the check-then-create sequence stays one transaction. The
+/// record a relaunch replaces does not collide with itself.
+fn check_spawn_collisions(
     existing: &[Worker],
+    previous: Option<&Worker>,
     name: &str,
     session: &str,
 ) -> Result<(), String> {
-    if existing.iter().any(|a| &*a.name == name) {
+    let mut others = existing
+        .iter()
+        .filter(|a| !previous.is_some_and(|p| a.name == p.name && a.same_incarnation(p)));
+    if others.clone().any(|a| &*a.name == name) {
         return Err(format!("worker `{name}` already exists"));
     }
-    if let Some(occupant) = existing.iter().find(|a| &*a.session == session) {
+    if let Some(occupant) = others.find(|a| &*a.session == session) {
         return Err(format!(
             "session `{}` is already used by `{}`; choose a more distinctive name",
             display_safe(session, false),
@@ -48,6 +54,19 @@ pub(crate) fn spawn(
     spawn_with_existing(root, cfg, tmux, request, &existing, lock)
 }
 
+/// A launch that takes over a record instead of creating one.
+///
+/// The caller read `previous` under the registry lock it hands to [`launch`],
+/// so that record is still the one on disk when it is replaced. It is never
+/// removed on the way: a crash at any point leaves a record that `restart` and
+/// `restore` can work from.
+pub(crate) struct Relaunch<'a> {
+    pub previous: &'a Worker,
+    /// The session of `previous` is still open: close it, but only once
+    /// everything that can fail before that has succeeded.
+    pub close: bool,
+}
+
 /// The body of `spawn`, over a registry snapshot the caller already holds.
 ///
 /// The caller passes the lock it took before the listing; the body holds it
@@ -63,6 +82,22 @@ pub(crate) fn spawn_with_existing(
     existing: &[Worker],
     lock: crate::registry::RegistryLock,
 ) -> Result<Spawned, String> {
+    launch(root, cfg, tmux, request, existing, lock, None)
+}
+
+/// Spawn or relaunch a worker (see [`spawn_with_existing`] for the lock).
+pub(crate) fn launch(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    request: &SpawnRequest,
+    existing: &[Worker],
+    lock: crate::registry::RegistryLock,
+    relaunch: Option<&Relaunch<'_>>,
+) -> Result<Spawned, String> {
+    let previous = relaunch.map(|r| r.previous);
+    // The open session this launch closes itself, further down.
+    let closing = relaunch.filter(|r| r.close).map(|r| &*r.previous.session);
     let name = request.name.trim();
     check_name(name)?;
     let slug = session_slug(name, 36);
@@ -75,9 +110,9 @@ pub(crate) fn spawn_with_existing(
             "invalid session name `{session}`: use only letters, digits, - and _"
         ));
     }
-    check_spawn_collisions(existing, name, &session)?;
-    // The name is free, so any status channel still on disk is a report from an
-    // earlier incarnation (a restart removes the record, not the channel). Its
+    check_spawn_collisions(existing, previous, name, &session)?;
+    // The name is free or taken over, so any status channel still on disk is a
+    // report from an earlier incarnation. Its
     // timestamp can tie with the record written below, and the merge applies a
     // channel that is not older — which would make the new worker read `done`
     // before it ran. Consume it here, whatever path is claiming the name.
@@ -94,7 +129,7 @@ pub(crate) fn spawn_with_existing(
             );
         }
     }
-    if tmux.has_session(&session) {
+    if closing != Some(&*session) && tmux.has_session(&session) {
         return Err(format!(
             "tmux session `{}` already exists but is not tracked; close it or choose another name",
             display_safe(&session, false)
@@ -108,6 +143,9 @@ pub(crate) fn spawn_with_existing(
     // classifier as the built-in name; an exact match skipped identity
     // tracking and resume for every alias.
     let kind = crate::harness::from_name(&harness.name);
+    let opening = opening(
+        root, kind, harness, &dir, &session, request, previous, existing,
+    );
     let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, request, name, existing)?;
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
     // A missing objective document is not a spawn failure (the brief says
@@ -134,7 +172,7 @@ pub(crate) fn spawn_with_existing(
     let brief_text = build_brief(
         cfg,
         name,
-        &task,
+        &opening.prompt,
         &dir,
         &session,
         &orchestrator,
@@ -193,6 +231,9 @@ pub(crate) fn spawn_with_existing(
         root,
         dir: &dir,
         session: &session,
+        args: &harness.args,
+        conversation: opening.driver_id(),
+        resume: opening.resume,
     })?;
     // Nothing is prepended any more: the command line is exactly the plan.
     let command_args = plan.args;
@@ -202,7 +243,7 @@ pub(crate) fn spawn_with_existing(
     // as here.
     let vars = launch_vars(
         name,
-        &task,
+        &opening.prompt,
         dir.to_str().unwrap_or(""),
         &session,
         &orchestrator,
@@ -217,9 +258,7 @@ pub(crate) fn spawn_with_existing(
         &objective_slug,
         &objective_doc,
     );
-    // `resume_args` is the configured resume mode.
-    let resume_command = request.resume && !request.fresh && !harness.resume_args.is_empty();
-    let command = if resume_command {
+    let command = if opening.by_resume_args {
         harness.build_resume_command(&vars)
     } else {
         harness.build_command(&vars)
@@ -235,8 +274,9 @@ pub(crate) fn spawn_with_existing(
         &brief_text,
         &tmux.socket,
     );
+    crate::tmux::check_launch_size(&command, &envs)?;
     let now = crate::util::now_secs();
-    let agent = build_record(
+    let mut agent = build_record(
         request,
         name,
         &harness.name,
@@ -250,22 +290,57 @@ pub(crate) fn spawn_with_existing(
         &objective_slug,
         now,
     );
+    if opening.prompt.is_empty() {
+        // Nothing was asked of it yet, whatever task it once had.
+        agent.status = "waiting".into();
+    }
+    agent.launch.starting = Some(now);
+    agent.launch.conversation.clone_from(&opening.conversation);
     // Write the record while the lock is still held: the name is reserved
     // before the lock goes, so a concurrent spawn of the same name still fails
     // its duplicate check.
-    if let Err(e) = crate::registry::save(root, &agent) {
-        return Err(format!(
-            "cannot save agent state: {}",
-            display_safe(&e, false)
-        ));
+    let saved = match previous {
+        None => crate::registry::save(root, &agent).map(|()| true),
+        Some(previous) => crate::registry::save_if_identity(root, previous, &agent),
+    };
+    match saved {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "worker `{}` changed while it was being relaunched; left it alone",
+                display_safe(name, false)
+            ))
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot save agent state: {}",
+                display_safe(&e, false)
+            ))
+        }
+    }
+    if let Some(open) = closing {
+        if let Err(e) = tmux.kill_session(open) {
+            return Err(undo_launch(root, &agent, previous, &e));
+        }
+    }
+    if let Some(warning) = &opening.started_over {
+        crate::log::warning("restart", warning);
     }
     // The flock must not cover the launch: `tmux new-session` starts the
     // harness process and can block for seconds, which used to queue every
     // other registry writer behind the slowest spawn.
     drop(lock);
-    start_session(
-        root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent,
-    )?;
+    let agent = start_session(
+        root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent, previous,
+    )
+    .map_err(|e| match closing {
+        // The old harness cannot be brought back, so no failure from here on
+        // may read as "the old worker is still running" (LC-03).
+        Some(_) => format!(
+            "{e}; the previous tmux session had already been stopped before the relaunch failed, so the old harness is not running"
+        ),
+        None => e,
+    })?;
     warnings.extend(post_session_warnings(
         root,
         cfg,
@@ -273,8 +348,8 @@ pub(crate) fn spawn_with_existing(
         &session,
         &orchestrator,
         kind,
-        &task,
-        request.resume,
+        &opening.prompt,
+        opening.resume,
         request.fresh,
         &brief_text,
         &harness.name,

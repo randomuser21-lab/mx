@@ -26,12 +26,13 @@ pub(crate) fn combined_error(scope: &str, action: &str, primary: &str, rollback:
     format!("{primary} ({note})")
 }
 
-/// Create the session for a record that is already saved.
+/// Create the session for a record that is already saved, and return that
+/// record without its `starting` mark.
 ///
 /// The caller must have written the record and released the registry lock: the
 /// launch below starts the harness process and can block for seconds, and the
-/// flock must not cover it. A launch that fails leaves no record, no session
-/// and nothing left behind.
+/// flock must not cover it. A launch that fails leaves no session and puts the
+/// `previous` record back, or none for a first launch.
 #[expect(
     clippy::too_many_arguments,
     reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away"
@@ -46,7 +47,8 @@ pub(crate) fn start_session(
     command: &str,
     envs: &[(String, String)],
     agent: &Worker,
-) -> Result<(), String> {
+    previous: Option<&Worker>,
+) -> Result<Worker, String> {
     // Private to mx: an oversized launch waits here for the pane to read it.
     let script_dir = crate::util::project_state_dir(root).join("launch");
     let dir = dir.to_str().unwrap_or("");
@@ -57,25 +59,14 @@ pub(crate) fn start_session(
         let available: Vec<String> = cfg.enabled_harnesses().map(|h| h.name.clone()).collect();
         let detail = missing_harness_hint(&e, harness, root, &available)
             .unwrap_or_else(|| format!("cannot create tmux session: {}", display_safe(&e, false)));
-        // Remove only the record this launch wrote (LC-04): a concurrent
-        // forget + respawn under the same name in the gap must survive
-        // this launch's failure. A rollback that cannot run is reported
-        // alongside the launch error, never instead of it (LC-09).
-        return Err(match crate::registry::remove_if_identity(root, agent) {
-            Ok(true) => detail,
-            Ok(false) => combined_error(
-                "launch rollback",
-                "remove the failed launch record",
-                &detail,
-                "skipped: the record on disk is no longer the one this launch wrote",
-            ),
-            Err(rb) => combined_error(
-                "launch rollback",
-                "remove the failed launch record",
-                &detail,
-                &format!("failed: {}", display_safe(&rb, false)),
-            ),
-        });
+        if left_running(root, tmux, session, agent, &e) {
+            // Without its record nothing would ever show or stop that harness.
+            let name = display_safe(&agent.name, false);
+            return Err(format!(
+                "{detail}; its session may still be running, so worker `{name}` was kept: close it with `mx worker kill {name} --forget`"
+            ));
+        }
+        return Err(undo_launch(root, agent, previous, &detail));
     }
     // The record was written before the lock was released, so a concurrent
     // `kill` may have removed it while the session was starting. A session no
@@ -83,48 +74,131 @@ pub(crate) fn start_session(
     // record that is still ours but already terminal (a kill that only marked
     // it, a denied approval) is the same leak in a quieter form: the harness
     // is live behind a record that says the worker is finished.
-    match crate::registry::find(root, &agent.name) {
-        // A registry read error says nothing about the record: keep the session.
-        Err(_) => {}
-        // Same incarnation and not terminal: the ordinary spawn, keep going.
-        Ok(Some(current))
-            if current.same_incarnation(agent) && !is_terminal_status(&current.status) => {}
-        Ok(Some(current)) if current.same_incarnation(agent) => {
-            let primary = format!(
-                "worker `{}` was settled ({}) while it was starting",
-                display_safe(&agent.name, false),
-                display_safe(&current.status, false)
-            );
-            return Err(match tmux.kill_session(session) {
-                Ok(()) => primary,
-                Err(rb) => combined_error(
-                    "launch rollback",
-                    "close the settled session",
-                    &primary,
-                    &format!("failed: {}", display_safe(&rb, false)),
-                ),
-            });
+    let mut settled = None;
+    let started = crate::registry::update(root, agent, |live| {
+        if is_terminal_status(&live.status) {
+            settled = Some(live.status.clone());
+            return false;
         }
-        Ok(_) => {
-            let primary = format!(
-                "worker `{}` was removed while it was starting",
-                display_safe(&agent.name, false)
-            );
-            // Closing the untracked session is part of the failure
-            // report: if tmux refuses, say so next to the primary error
-            // instead of dropping it (LC-09).
-            return Err(match tmux.kill_session(session) {
-                Ok(()) => primary,
-                Err(rb) => combined_error(
-                    "launch rollback",
-                    "close the untracked session",
-                    &primary,
-                    &format!("failed: {}", display_safe(&rb, false)),
-                ),
-            });
+        live.launch.starting = None;
+        true
+    });
+    let (primary, what) = match started {
+        Ok(Some(started)) => {
+            // A refresh may have logged the end of the session this launch
+            // replaces. The same incarnation is running again, and without this
+            // event its real end would look like a repeat.
+            if previous.is_some() {
+                crate::registry::events::record_transition(root, &started, "exited", None);
+            }
+            return Ok(started);
         }
+        // A registry error says nothing about the record: keep the session.
+        // The mark expires by itself.
+        Err(e) => {
+            crate::log::warning("spawn", &display_safe(&e, false));
+            return Ok(agent.clone());
+        }
+        Ok(None) => match settled {
+            Some(status) => (
+                format!(
+                    "worker `{}` was settled ({}) while it was starting",
+                    display_safe(&agent.name, false),
+                    display_safe(&status, false)
+                ),
+                "close the settled session",
+            ),
+            None => (
+                format!(
+                    "worker `{}` was removed while it was starting",
+                    display_safe(&agent.name, false)
+                ),
+                "close the untracked session",
+            ),
+        },
+    };
+    // Closing the session is part of the failure report: if tmux refuses, say
+    // so next to the primary error instead of dropping it (LC-09).
+    Err(match tmux.kill_session(session) {
+        Ok(()) => primary,
+        Err(rb) => combined_error(
+            "launch rollback",
+            what,
+            &primary,
+            &format!("failed: {}", display_safe(&rb, false)),
+        ),
+    })
+}
+
+/// Whether the session of a failed launch may still run, after one more try to
+/// close it: a tmux that timed out may have done its part all the same.
+fn left_running(root: &Path, tmux: &Tmux, session: &str, agent: &Worker, error: &str) -> bool {
+    // That session, or by now that name, belongs to somebody else.
+    let ours = matches!(
+        crate::registry::find(root, &agent.name),
+        Ok(Some(live)) if live.same_incarnation(agent)
+    );
+    if !ours || error.contains("duplicate session") {
+        return false;
     }
-    Ok(())
+    match tmux.session_state(session) {
+        Ok(false) => false,
+        Ok(true) => tmux.kill_session(session).is_err(),
+        // A server that does not answer proves nothing. Any other failure is a
+        // server that is not there, and never was for this launch.
+        Err(e) => e.contains("timed out"),
+    }
+}
+
+/// Take back the record of a launch that failed: put `previous` in its place,
+/// or remove it when there was none. Returns `detail`, the launch error, with
+/// what the rollback could not do.
+///
+/// Only the record this launch wrote is touched (LC-04). One that a concurrent
+/// `kill` removed or settled in the meantime stays as that kill left it.
+pub(crate) fn undo_launch(
+    root: &Path,
+    agent: &Worker,
+    previous: Option<&Worker>,
+    detail: &str,
+) -> String {
+    let action = if previous.is_some() {
+        "restore the previous record"
+    } else {
+        "remove the failed launch record"
+    };
+    let undo = || -> Result<Option<&str>, String> {
+        let _lock = crate::registry::lock(root)?;
+        let Some(live) = crate::registry::find(root, &agent.name)? else {
+            return Ok(Some("the worker was removed while launching"));
+        };
+        if !live.same_incarnation(agent) {
+            return Ok(Some("a new record now owns the name"));
+        }
+        if is_terminal_status(&live.status) {
+            return Ok(Some("the worker was closed while launching"));
+        }
+        match previous {
+            Some(previous) => crate::registry::save_if_identity(root, agent, previous)?,
+            None => crate::registry::remove_if_identity(root, agent)?,
+        };
+        Ok(None)
+    };
+    match undo() {
+        Ok(None) => detail.to_string(),
+        Ok(Some(why)) => combined_error(
+            "launch rollback",
+            action,
+            detail,
+            &format!("skipped: {why}"),
+        ),
+        Err(e) => combined_error(
+            "launch rollback",
+            action,
+            detail,
+            &format!("failed: {}", display_safe(&e, false)),
+        ),
+    }
 }
 
 /// Apply the post-session touches and collect their warnings.

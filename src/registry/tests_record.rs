@@ -24,6 +24,7 @@ fn nested_locks_are_reentrant_on_one_thread() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
+        launch: Default::default(),
         objective: "".into(),
         health: crate::registry::Health::Unknown,
         last_output_secs: None,
@@ -98,6 +99,7 @@ fn a_status_channel_merge_leaves_the_rest_of_the_record_alone() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
+        launch: Default::default(),
         objective: "".into(),
         health: crate::registry::Health::Unknown,
         last_output_secs: None,
@@ -136,6 +138,7 @@ fn merge_status_channels_into_applies_a_channel_once() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
+        launch: Default::default(),
         objective: "".into(),
         health: crate::registry::Health::Unknown,
         last_output_secs: None,
@@ -179,6 +182,7 @@ fn saves_from_two_threads_do_not_lose_records() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
+        launch: Default::default(),
         objective: "".into(),
         health: crate::registry::Health::Unknown,
         last_output_secs: None,
@@ -218,6 +222,7 @@ fn update_rereads_under_lock_and_never_resurrects() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
+        launch: Default::default(),
         objective: "".into(),
         health: crate::registry::Health::Unknown,
         last_output_secs: None,
@@ -280,7 +285,7 @@ fn update_rereads_under_lock_and_never_resurrects() {
 /// concurrent respawn created in the lock-drop gap. A rollback holding
 /// the *old* snapshot (`created` 1, session `mx-cond`) after the name
 /// was respawned (`created` 2, session `mx-cond-v2`) may neither
-/// overwrite the new record (`save_if_absent` / `save_if_identity`)
+/// overwrite the new record (`save_if_identity`)
 /// nor delete it (`remove_if_identity`); the same calls against the
 /// live incarnation still work.
 #[test]
@@ -288,9 +293,7 @@ fn conditional_writes_never_clobber_a_respawned_record() {
     let root = TempRoot::new("regcond");
     ensure_state(&root).unwrap();
     let old = sample("cond", 1);
-    assert!(save_if_absent(&root, &old).unwrap());
-    // A second writer into the occupied slot is declined, not forced.
-    assert!(!save_if_absent(&root, &old).unwrap());
+    save(&root, &old).unwrap();
 
     // The concurrent respawn: same name, new incarnation, written by a
     // blind save the way `spawn` writes its fresh record.
@@ -304,7 +307,6 @@ fn conditional_writes_never_clobber_a_respawned_record() {
     let mut stale = old.clone();
     stale.status = "error".into();
     assert!(!save_if_identity(&root, &old, &stale).unwrap());
-    assert!(!save_if_absent(&root, &old).unwrap());
     assert!(!remove_if_identity(&root, &old).unwrap());
     let live = find(&root, "cond").unwrap().unwrap();
     assert_eq!(&*live.task, "respawned task");
@@ -449,6 +451,7 @@ fn tree_order_puts_children_under_their_parent() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
+        launch: Default::default(),
         objective: "".into(),
         health: crate::registry::Health::Unknown,
         last_output_secs: None,

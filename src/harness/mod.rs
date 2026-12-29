@@ -17,7 +17,7 @@ mod ctx;
 mod tests;
 
 pub(crate) use builtins::{builtin_names, exact, from_name, Builtin, BUILTINS};
-pub(crate) use ctx::{HarnessCtx, TaskDelivery};
+pub(crate) use ctx::{HarnessCtx, Saved, TaskDelivery};
 
 /// The instructions file `mx install <harness>` writes for one harness name.
 ///

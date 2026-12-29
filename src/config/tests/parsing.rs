@@ -209,9 +209,9 @@ fn generated_config_round_trips_through_the_parser() {
         unharnessed.models,
         vec!["Qwen3.8-Flash-Next", "Qwen4-35B-A3B", "ovh:Qwen3.8-27B"]
     );
-    // OpenCode takes its task through `--prompt` and pins a stable
-    // `--session` (the first free argument is the directory to start in, so
-    // there is no positional prompt and no resume flag). The brief rides
+    // OpenCode takes its task through `--prompt` (the first free argument is
+    // the directory to start in, so there is no positional prompt); its driver
+    // pins the `--session`. The brief rides
     // in that same `--prompt` value ahead of the task: there is no
     // system-prompt flag, so `brief_args` stays empty. It has no --model
     // flag: the bare TUI rejects it (only `opencode run` has it), so a model
@@ -220,12 +220,7 @@ fn generated_config_round_trips_through_the_parser() {
     assert_eq!(opencode.prompt, "");
     assert_eq!(
         opencode.args,
-        vec![
-            "--prompt",
-            "{brief}\n\nYour first task:\n{task}",
-            "--session",
-            "ses_{session}"
-        ]
+        vec!["--prompt", "{brief}\n\nYour first task:\n{task}"]
     );
     assert!(opencode.resume_args.is_empty());
     assert!(opencode.brief_args.is_empty());
