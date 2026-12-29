@@ -4,7 +4,7 @@ use super::record_io::read_worker;
 use super::write::to_json;
 use crate::util::{
     atomic_write_durable, display_safe, ensure_dir, now_secs, project_state_dir, random_id,
-    O_NOFOLLOW,
+    O_NOFOLLOW, O_NONBLOCK,
 };
 use crate::util::{file_stem, file_stem_into};
 use std::collections::HashMap;
@@ -113,6 +113,11 @@ fn is_claim_staging(file_name: &str) -> bool {
     file_name.starts_with('.') && file_name.contains(".status.claiming-")
 }
 
+/// Whether a claim taken at `claimed_at` is too old for a live merge to own.
+pub(super) fn claim_is_abandoned(claimed_at: i64, now: u64) -> bool {
+    u64::try_from(claimed_at).is_ok_and(|at| now.saturating_sub(at) > 60)
+}
+
 /// Claim one channel file by renaming it to a staging name unique to this
 /// pass: the rename is the atomic take, so a report written afterwards —
 /// through any protocol — lands on a fresh channel file and survives for
@@ -215,7 +220,7 @@ pub(crate) fn merge_status_channels_into(
     complete: bool,
 ) -> usize {
     let dir = project_state_dir(root).join("status");
-    // Crashed writers' `atomic_write` temps (`<stem>.tmp.<pid>.<rand>`) are
+    // Crashed writers' `atomic_write` temps (`<file>.tmp.<pid>.<rand>`) are
     // swept by the one rule `ensure_state` uses for the record directories,
     // not by a second copy of it: two copies of "old enough" drift apart and
     // one of them stops removing anything.
@@ -228,7 +233,7 @@ pub(crate) fn merge_status_channels_into(
     // file is collected only when it is too old for a live merge to own:
     // a concurrent merger may still be mid-pass on a fresh one, and
     // stealing it would make that pass read a vanished path. Crashed
-    // writers' `atomic_write` temps (`<stem>.tmp.<pid>.<rand>`) are swept
+    // writers' `atomic_write` temps (`<file>.tmp.<pid>.<rand>`) are swept
     // past the same one-hour bar the record temps use.
     let mut sources: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
@@ -239,11 +244,11 @@ pub(crate) fn merge_status_channels_into(
         if path.extension().and_then(|x| x.to_str()) == Some("status") {
             sources.push(path);
         } else if is_claim_staging(file_name) {
+            // `ctime`, not `mtime`: the claiming rename sets it, while the
+            // mtime is when the report was written, which can be long before a
+            // live merge claimed it.
             let stale = fs::symlink_metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age.as_secs() > 60);
+                .is_ok_and(|m| claim_is_abandoned(m.ctime(), now_secs()));
             if stale {
                 sources.push(path);
             }
@@ -290,7 +295,7 @@ pub(crate) fn merge_status_channels_into(
         // the channel path itself was treated before the claim rename.
         let file = match fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
             .open(&claimed.staging)
         {
             Ok(file) => file,

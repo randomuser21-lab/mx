@@ -44,7 +44,8 @@ pub(crate) use record_io::read_record;
 pub(crate) use snapshot::{list, list_snapshot, Listing};
 pub(crate) use status::{merge_status_channels_into, status_channel, write_status_channel};
 pub(crate) use store::{
-    find, find_with_listing, remove, remove_if_identity, save, save_if_absent, update,
+    find, find_with_listing, may_have_record, remove, remove_if_identity, save, save_if_absent,
+    update,
 };
 // `save_if_identity` has no caller outside the registry yet: `update`
 // is the conditional writer worker code uses, and it is built on this

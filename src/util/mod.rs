@@ -23,9 +23,11 @@ mod width;
 pub(crate) use file_stem::{file_stem, file_stem_into};
 #[cfg(test)]
 pub(crate) use file_stem::{file_stem_derivations, reset_file_stem_derivations};
-pub(crate) use fs::{atomic_write, atomic_write_durable, ensure_dir, O_NOFOLLOW, O_NONBLOCK};
+pub(crate) use fs::{
+    atomic_write, atomic_write_durable, ensure_dir, open_regular, O_NOFOLLOW, O_NONBLOCK,
+};
 pub(crate) use id::random_id;
-pub(crate) use lock_file::lock_file;
+pub(crate) use lock_file::{lock_file, lock_path, remove_idle_lock};
 pub(crate) use memory::{limit_malloc_arenas, release_free_memory};
 pub(crate) use paths::{
     global_config_path, has_outbox_at, home_dir, mx_binary, outbox_path_into, outbox_path_into_buf,

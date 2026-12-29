@@ -34,7 +34,7 @@ pub(crate) fn workers_dir(root: &Path) -> PathBuf {
     project_state_dir(root).join("workers")
 }
 
-/// A temp file left by `atomic_write` is `<stem>.tmp.<pid>.<rand>`: a crash
+/// A temp file left by `atomic_write` is `<file>.tmp.<pid>.<rand>`: a crash
 /// between `File::create` and `rename` orphans it. Older than this, it is safe
 /// to sweep; a live write finishes in milliseconds, so an hour never races one.
 const TMP_STALE_SECS: u64 = 3600;
@@ -69,7 +69,7 @@ pub(crate) fn ensure_state(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove `<stem>.tmp.<pid>.<rand>` files older than [`TMP_STALE_SECS`]. The
+/// Remove `<file>.tmp.<pid>.<rand>` files older than [`TMP_STALE_SECS`]. The
 /// `.tmp.` infix plus a numeric pid and a non-`json` extension distinguishes
 /// a temp file from a record whose name merely contains `.tmp.`.
 pub(super) fn sweep_temp_files(dir: &Path) {

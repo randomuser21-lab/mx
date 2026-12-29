@@ -37,30 +37,30 @@
 //!   caller killed between delivery and commit replays the lines for its
 //!   reader instead of losing them.
 //! - Rotation: a persisted cursor also records the channel file's
-//!   generation fingerprint (device+inode hash, `cursor.rs`). If the file
+//!   generation (device+inode hash and creation time, `cursor.rs`). If the file
 //!   was rotated to `<path>.1` and replaced since the reader last read --
 //!   even if the fresh file has already grown past the stored offset --
-//!   the fingerprint mismatch is detected, the unread tail of `.1` is
+//!   the mismatch is detected, the unread tail of `.1` is
 //!   drained from the stored offset (its lines keep that generation's
 //!   numbers), and the fresh file is then read from its start (numbers
 //!   restart, as after a truncation). A second rotation between two reads
-//!   overwrites `.1` and loses the middle generation: with a single `.1`
-//!   slot that loss is unrecoverable and is not disguised. Legacy cursor
+//!   overwrites the stored generation: with a single `.1` slot its unread
+//!   tail is lost, and a warning says so, but `.1` is then a newer
+//!   generation this reader never saw and is read whole. Legacy cursor
 //!   files without a fingerprint keep the old detection (stored offset
 //!   past EOF) and drain `.1` only in that already-detected reset case.
 //!   Explicit `--since` cursors carry no generation and stay
 //!   generation-blind, exactly as before.
 
 use crate::registry::{self, Json, Worker};
-use crate::util::display_safe;
+use crate::util::{display_safe, open_regular};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use super::cursor::{
-    generation_fingerprint, load_cursor_with_generation, lock_cursor, save_cursor,
-    save_cursor_after_generation_reset, save_cursor_after_generation_reset_with_generation,
-    save_cursor_with_generation, CursorLockGuard,
+    load_cursor_with_generation, lock_cursor, save_cursor_after_generation_reset_with_generation,
+    save_cursor_with_generation, CursorLockGuard, Generation,
 };
 use super::{
     cursor_path_for_reader, gc_cursors, outbox_path, Cursor, InboxLine, Options, Outcome, ReaderKey,
@@ -87,7 +87,7 @@ struct PendingCommit {
     root: PathBuf,
     cursor_file: PathBuf,
     end: Cursor,
-    generation: Option<u64>,
+    generation: Generation,
     generation_reset: bool,
     _lock: Option<CursorLockGuard>,
 }
@@ -124,22 +124,14 @@ fn save_pending(commit: PendingCommit) -> Result<(), String> {
     // being consumed here; lock order is pair lock, then registry lock.
     let _registry_lock = registry::lock(&root)?;
     if generation_reset {
-        match generation {
-            Some(generation) => save_cursor_after_generation_reset_with_generation(
-                &root,
-                &cursor_file,
-                end,
-                Some(generation),
-            ),
-            None => save_cursor_after_generation_reset(&root, &cursor_file, end),
-        }
+        save_cursor_after_generation_reset_with_generation(
+            &root,
+            &cursor_file,
+            end,
+            Some(generation),
+        )
     } else {
-        match generation {
-            Some(generation) => {
-                save_cursor_with_generation(&root, &cursor_file, end, Some(generation))
-            }
-            None => save_cursor(&root, &cursor_file, end),
-        }
+        save_cursor_with_generation(&root, &cursor_file, end, Some(generation))
     }
 }
 
@@ -222,6 +214,7 @@ pub(crate) fn read_channel_pending(
         }
     };
     warnings.extend(load_warning);
+    let stored = start;
     // A worker writes its own channel, so a symlink there could point the
     // report reader at any host file it can read and surface it to the parent.
     // Only the regular file mx appends to is read.
@@ -233,37 +226,19 @@ pub(crate) fn read_channel_pending(
             ));
         }
     }
-    let mut file = fs::File::open(read_path).map_err(|e| {
+    // That check names the refusal; this open is what closes the window for a
+    // swap after it.
+    let (mut file, meta) = open_regular(read_path).map_err(|e| {
         format!(
             "cannot open {}: {}",
             display_safe(&read_path.display().to_string(), false),
             display_safe(&e.to_string(), false)
         )
     })?;
-    let meta = file.metadata().map_err(|e| {
-        format!(
-            "cannot stat {}: {}",
-            display_safe(&read_path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
-    // The path was checked before the open; check the opened inode too, so a
-    // swap to a device between the two calls cannot stream it.
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "refusing to read {}: not a regular file",
-            display_safe(&read_path.display().to_string(), false)
-        ));
-    }
     let size = meta.len();
-    #[cfg(unix)]
-    let fresh_generation = Some(generation_fingerprint(&meta));
-    #[cfg(not(unix))]
-    let fresh_generation = generation_fingerprint(&meta);
-    let generation_mismatch = from_stored
-        && stored_generation.is_some()
-        && fresh_generation.is_some()
-        && stored_generation != fresh_generation;
+    let fresh_generation = Generation::of(&meta);
+    let generation_mismatch =
+        from_stored && stored_generation.is_some_and(|stored| !stored.is_same(fresh_generation));
     let truncated = start.byte_offset > size;
     let mut lines: Vec<InboxLine> = Vec::new();
     if generation_mismatch || truncated {
@@ -298,10 +273,7 @@ pub(crate) fn read_channel_pending(
         // land mid-line. Starting there fabricates a record out of the tail of
         // the previous line, so only a newline boundary is a usable position.
         // A stored position at EOF is exempt (`< size`, not `<=`): there is
-        // nothing after it to read, and a channel whose last line has no
-        // newline yet -- exactly the outbox `kill --forget` seeds its cursor
-        // at (`path::outbox_eof`) -- would otherwise be "not at a line
-        // boundary", reset to zero and replay the whole predecessor inbox.
+        // nothing after it to read.
         if probe_is_newline(&mut file, start.byte_offset) == Some(false) {
             warnings.push(format!(
                 "{}: cursor is not at a line boundary, reset",
@@ -318,6 +290,16 @@ pub(crate) fn read_channel_pending(
     }
     let scanned = scan_complete_lines(&mut file, read_path, start)?;
     warnings.extend(scanned.warnings);
+    // The cursor stops at the last complete line and the rest arrives on the
+    // next read. Say so, or a caller cannot tell a full read from a capped one
+    // -- the JSON has no field for it, so the warning is the only honest signal.
+    if scanned.capped {
+        warnings.push(format!(
+            "{}: read capped at {} bytes; the remaining lines wait for the next read",
+            display_safe(&read_path.display().to_string(), false),
+            CHANNEL_READ_CAP
+        ));
+    }
     lines.extend(scanned.lines);
     let end = scanned.end;
     let skipped = lines.iter().filter(|line| line.parsed.is_none()).count();
@@ -329,7 +311,13 @@ pub(crate) fn read_channel_pending(
         skipped,
         warnings,
     };
-    let commit = if persist {
+    // Nothing new and nothing to repair: the cursor on disk already says this,
+    // so a poll over many quiet workers writes no file.
+    let already_saved = from_stored
+        && !generation_reset
+        && end == stored
+        && stored_generation == Some(fresh_generation);
+    let commit = if persist && !already_saved {
         Some(PendingCommit {
             root: root.to_path_buf(),
             cursor_file: cursor_file.to_path_buf(),
@@ -365,49 +353,41 @@ fn rotated_path(read_path: &Path) -> PathBuf {
     PathBuf::from(rotated)
 }
 
-/// Drain the unread tail of the rotated `.1` generation from `stored`, or
-/// nothing. Draining is allowed only when the `.1` file is provably the
-/// generation the stored cursor belongs to (its fingerprint equals the
-/// stored generation -- a single rotation), or, for a legacy cursor with
-/// no fingerprint, in the already-detected reset case (stored offset past
-/// the fresh file's EOF). A stale `.1` from an older rotation, or a middle
-/// generation overwritten by a second rotation, fails the fingerprint
-/// equality and is left alone rather than replayed as duplicates; see the
-/// module comment.
+/// Drain the unread part of the rotated `.1` generation, or nothing. It is
+/// read from `stored` when it is provably the generation the stored cursor
+/// belongs to (a single rotation), or, for a legacy cursor with no generation,
+/// in the already-detected reset case (stored offset past the fresh file's
+/// EOF). It is read whole when it is provably newer than the stored generation
+/// (several rotations). Anything else is a stale `.1` from an older rotation,
+/// or one that cannot be ordered, and is left alone rather than replayed as
+/// duplicates; see the module comment.
 fn drain_rotated_tail(
     read_path: &Path,
     stored: Cursor,
-    stored_generation: Option<u64>,
+    stored_generation: Option<Generation>,
     generation_mismatch: bool,
     warnings: &mut Vec<String>,
 ) -> Vec<InboxLine> {
     let rotated = rotated_path(read_path);
-    let Ok(meta) = fs::symlink_metadata(&rotated) else {
+    let Ok((mut file, rotated_meta)) = open_regular(&rotated) else {
         return Vec::new();
     };
-    if !meta.file_type().is_file() {
-        return Vec::new();
-    }
-    #[cfg(unix)]
-    let rotated_generation = Some(generation_fingerprint(&meta));
-    #[cfg(not(unix))]
-    let rotated_generation = generation_fingerprint(&meta);
-    let eligible = if generation_mismatch {
-        stored_generation.is_some() && rotated_generation == stored_generation
-    } else {
-        stored_generation.is_none()
-    };
-    if !eligible {
-        return Vec::new();
-    }
-    let Ok(mut file) = fs::File::open(&rotated) else {
-        return Vec::new();
-    };
-    let Ok(rotated_meta) = file.metadata() else {
-        return Vec::new();
-    };
-    if !rotated_meta.file_type().is_file() {
-        return Vec::new();
+    let rotated_generation = Generation::of(&rotated_meta);
+    let mut stored = stored;
+    match stored_generation {
+        Some(generation) if generation_mismatch => {
+            if rotated_generation.is_newer_than(generation) {
+                warnings.push(format!(
+                    "{}: rotated more than once since the last read, older unread lines may be lost",
+                    display_safe(&read_path.display().to_string(), false)
+                ));
+                stored = Cursor::default();
+            } else if !rotated_generation.is_same(generation) {
+                return Vec::new();
+            }
+        }
+        Some(_) => return Vec::new(),
+        None => {}
     }
     if stored.byte_offset > rotated_meta.len() {
         // The stored position cannot belong to this `.1` layout; skip the
@@ -456,6 +436,8 @@ fn drain_rotated_tail(
 struct Scanned {
     lines: Vec<InboxLine>,
     end: Cursor,
+    /// The read stopped at `CHANNEL_READ_CAP` with bytes left behind it.
+    capped: bool,
     warnings: Vec<String>,
 }
 
@@ -546,20 +528,14 @@ fn scan_complete_lines(file: &mut fs::File, path: &Path, start: Cursor) -> Resul
             CHANNEL_READ_CAP
         ));
     }
-    // A pass that filled the buffer is capped, not complete: the cursor stops at
-    // the last complete line and the rest arrives on the next read. Say so, or a
-    // caller cannot tell a full read from a capped one -- the JSON has no field
-    // for it, so the warning is the only honest signal.
-    if complete as u64 == CHANNEL_READ_CAP {
-        let len = file.metadata().map_or(start.byte_offset, |m| m.len());
-        if len > start.byte_offset.saturating_add(complete as u64) {
-            warnings.push(format!(
-                "{}: read capped at {} bytes; the remaining lines wait for the next read",
-                display_safe(&path.display().to_string(), false),
-                CHANNEL_READ_CAP
-            ));
-        }
-    }
+    // The buffer, not the complete lines in it: the cap almost never falls
+    // exactly on a newline.
+    let read = buffer.len() as u64;
+    let capped = complete > 0
+        && read == CHANNEL_READ_CAP
+        && file
+            .metadata()
+            .is_ok_and(|m| m.len() > start.byte_offset + read);
     let mut lines = Vec::new();
     let mut number = start.last_line + 1;
     // Each line is parsed straight out of the read buffer and its text is built
@@ -592,6 +568,7 @@ fn scan_complete_lines(file: &mut fs::File, path: &Path, start: Cursor) -> Resul
     Ok(Scanned {
         lines,
         end,
+        capped,
         warnings,
     })
 }

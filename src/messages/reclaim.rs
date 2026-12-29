@@ -1,10 +1,12 @@
-//! Reclaiming `.draining-<pid>-<idx>` claims a crashed drain left behind.
+//! Reclaiming the files a crashed drain left behind.
 //!
 //! A drain claims a queue with a rename before reading it, so a crash mid-drain
 //! leaves the claimed file with no live owner and its lines undelivered. Under
 //! the project lock no other drainer is live, so a claim whose owner is gone (or
-//! too old to trust a recycled pid) is folded back into the queue path.
+//! too old to trust a recycled pid) is folded back into the queue path. The temp
+//! files a drain writes beside it only ever hold copies, so they are deleted.
 
+use crate::messages::paths::MAILDROP_FILE;
 use crate::util::{display_safe, O_NOFOLLOW, O_NONBLOCK};
 #[cfg(test)]
 use std::cell::Cell;
@@ -96,38 +98,66 @@ fn claim_age_secs(claimed: &Path) -> u64 {
     (now - meta.ctime()).max(0) as u64
 }
 
-/// Reclaim `.{queue}.draining-{pid}-{idx}` files whose owning process is dead
-/// back to their queue path, so a crash mid-drain does not strand messages.
-/// The drain holds the project lock, so any claim still owned by a live pid is
-/// not ours to touch and is left alone.
-pub(crate) fn reclaim_stale_draining(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+/// A file a drain leaves in the sandbox directory when it is killed.
+enum Leftover {
+    /// `.{queue}.draining-{pid}-{idx}`: the claimed queue, the only copy of its
+    /// undelivered lines.
+    Claim,
+    /// `.{queue}.requeue-{pid}-{id}` or `.{queue}.publishing-{pid}-{seq}`:
+    /// copies of lines whose claim or queue is only removed once they are
+    /// published, so nothing is lost with it.
+    Temp,
+}
+
+/// What `name` is to a drain, and the pid that created it.
+fn parse_leftover(name: &str) -> Option<(Leftover, u32)> {
+    let rest = name.strip_prefix('.')?;
+    // An older mx named the requeue file after its claim:
+    // `..{queue}.draining-{pid}-{idx}.requeue`.
+    let (rest, nested) = match rest.strip_prefix('.') {
+        Some(rest) => (rest, true),
+        None => (rest, false),
     };
+    let rest = rest.strip_prefix(MAILDROP_FILE)?.strip_prefix('.')?;
+    let (verb, tail) = rest.split_once('-')?;
+    let pid = tail.split_once('-')?.0.parse().ok()?;
+    match (verb, nested) {
+        ("draining", false) => Some((Leftover::Claim, pid)),
+        ("draining", true) if tail.ends_with(".requeue") => Some((Leftover::Temp, pid)),
+        ("requeue" | "publishing", false) => Some((Leftover::Temp, pid)),
+        _ => None,
+    }
+}
+
+/// Fold the claims in `dir` whose owning process is dead back into their queue,
+/// so a crash mid-drain does not strand messages, and delete its temp files.
+/// The drain holds the project lock, so a file still owned by a live pid is
+/// not ours to touch and is left alone.
+///
+/// `false` when such a file was left: it goes stale by age alone, so the
+/// directory must be walked again even if nothing in it changes.
+pub(crate) fn reclaim_stale_draining(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    let mut settled = true;
     for entry in entries.flatten() {
         let claimed = entry.path();
         let Some(name) = claimed.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Some(rest) = name.strip_prefix('.') else {
-            continue;
-        };
-        let Some((base, tail)) = rest.split_once(".draining-") else {
-            continue;
-        };
-        if base.is_empty() {
-            continue;
-        }
-        let Some((pid, _idx)) = tail.split_once('-') else {
-            continue;
-        };
-        let Ok(pid) = pid.parse::<u32>() else {
+        let Some((leftover, pid)) = parse_leftover(name) else {
             continue;
         };
         if !claim_is_stale(pid, claim_age_secs(&claimed)) {
+            settled = false;
             continue;
         }
-        let target = dir.join(base);
+        if matches!(leftover, Leftover::Temp) {
+            let _ = fs::remove_file(&claimed);
+            continue;
+        }
+        let target = dir.join(MAILDROP_FILE);
         // Publish the stale claim at the queue path. With no live queue
         // this reserves the path atomically; with one (messages queued
         // after the crash) the claim folds in *before* those lines -
@@ -158,6 +188,7 @@ pub(crate) fn reclaim_stale_draining(dir: &Path) {
             }
         }
     }
+    settled
 }
 
 /// Outcome of one merge attempt against an existing live queue.
@@ -532,5 +563,44 @@ mod tests {
         // Once writable again the same claim reclaims normally.
         reclaim_stale_draining(dir);
         assert!(path.exists(), "the stranded claim folds back when it can");
+    }
+
+    /// The temp files of a killed drain hold copies: they are deleted, whatever
+    /// mx version named them, and never published. The claim they came from is.
+    #[test]
+    fn temp_files_of_a_dead_drain_are_deleted_not_published() {
+        let root = temp_root("maildrop-temp-leftovers");
+        let path = maildrop_path(&worker_in(&root, "child"));
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir).unwrap();
+        let dead = 999_999_999u32;
+        for name in [
+            format!(".MESSAGES.jsonl.requeue-{dead}-0123abcd"),
+            format!(".MESSAGES.jsonl.publishing-{dead}-0"),
+            format!("..MESSAGES.jsonl.draining-{dead}-0.requeue"),
+        ] {
+            fs::write(dir.join(name), "copy\n").unwrap();
+        }
+        fs::write(
+            dir.join(format!(".MESSAGES.jsonl.draining-{dead}-0")),
+            "only copy\n",
+        )
+        .unwrap();
+        // A live owner's file is left alone, and asks for another walk.
+        let live = dir.join(format!(".MESSAGES.jsonl.requeue-{}-0", std::process::id()));
+        fs::write(&live, "in use\n").unwrap();
+
+        assert!(!reclaim_stale_draining(dir));
+
+        assert!(live.exists());
+        fs::remove_file(&live).unwrap();
+        let left: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(left, ["MESSAGES.jsonl"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "only copy\n");
+        assert!(reclaim_stale_draining(dir));
     }
 }

@@ -8,24 +8,95 @@ use std::path::Path;
 /// `O_NOFOLLOW`: refuse to follow a symlink planted at a path mx owns.
 ///
 /// The crate stays zero-dependency (no `libc`), so the flag is spelled here —
-/// and it is **not** one number: x86 and `x86_64` use `00400000`, while the
-/// asm-generic architectures (aarch64, arm, powerpc, riscv, s390x,
-/// loongarch64) use `00100000`, where `00400000` means `O_DIRECTORY` instead.
-/// This used to be copied per module, and the copies that kept the x86 literal
-/// made the symlink guard a silent no-op on every aarch64 machine (a planted
-/// link was followed instead of refused). One definition, one place to get it
-/// wrong. Exotic layouts (mips, sparc, alpha) differ again and are not covered.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) const O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+/// and it is **not** one number: the kernel's asm-generic value is `00400000`
+/// (x86, riscv, s390x, loongarch64), while arm, aarch64, powerpc and m68k
+/// override it with `00100000`. The wrong value is a different, harmless flag
+/// (`O_LARGEFILE`), so the symlink guard becomes a silent no-op: a planted link
+/// is followed instead of refused. One definition, one place to get it wrong.
+/// Exotic layouts (mips, sparc, alpha) differ in one of the two flags here and
+/// are not covered.
+#[cfg(any(
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+    target_arch = "m68k"
+))]
 pub(crate) const O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(not(any(
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+    target_arch = "m68k"
+)))]
+pub(crate) const O_NOFOLLOW: i32 = 0o400_000;
 
 /// `O_NONBLOCK` (`00004000` on every architecture mx supports): keeps an open
 /// of something substituted for a regular file — a FIFO — from blocking before
 /// the caller's `fstat` can refuse it. No effect on reads from a regular file.
 pub(crate) const O_NONBLOCK: i32 = 0o4_000;
 
+/// Open a file a worker could have replaced, for reading: never through a
+/// symlink, never blocking on a FIFO, and only when the opened inode itself is
+/// a regular file. The metadata is the opened inode's.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// Create the state home as 0700 when `path` lies under it and it is missing.
+///
+/// Records, messages and objectives below it are created with the default
+/// modes, so the one directory above them all is what keeps other accounts
+/// out. Best effort: the `create_dir_all` that follows reports a real failure.
+fn create_private_state_home(path: &Path) {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let home = super::paths::state_home();
+    if !path.starts_with(&home) || fs::symlink_metadata(&home).is_ok() {
+        return;
+    }
+    if let Some(parent) = home.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::DirBuilder::new().mode(0o700).create(&home);
+}
+
+/// Close an existing state home to other accounts, once per process.
+///
+/// Only the default `~/.mx`, when it is a real directory this user owns: a
+/// `MX_STATE_HOME` can name a directory that is shared on purpose, whose mode
+/// is not mx's to change.
+fn tighten_default_state_home() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        if std::env::var_os("MX_STATE_HOME").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let home = super::paths::state_home();
+        if let Ok(meta) = fs::symlink_metadata(&home) {
+            let mode = meta.permissions().mode() & 0o7777;
+            if meta.is_dir() && meta.uid() == super::paths::uid() && mode & 0o077 != 0 {
+                let _ = fs::set_permissions(&home, fs::Permissions::from_mode(mode & !0o077));
+            }
+        }
+    });
+}
+
 pub(crate) fn ensure_dir(path: &Path) -> std::io::Result<()> {
+    tighten_default_state_home();
     match fs::metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(()),
         // `create_dir_all` would fail here too, but the callers treat any
@@ -38,8 +109,20 @@ pub(crate) fn ensure_dir(path: &Path) -> std::io::Result<()> {
                 display_safe(&path.display().to_string(), false)
             ),
         )),
-        Err(_) => fs::create_dir_all(path),
+        Err(_) => {
+            create_private_state_home(path);
+            fs::create_dir_all(path)
+        }
     }
+}
+
+/// The start of every temp name `atomic_write` creates beside `path`:
+/// `<file name>.tmp.`, followed by `<pid>.<random>`. The writer and the sweep
+/// share it, so the sweep finds exactly what the writer leaves.
+fn temp_prefix(path: &Path) -> Option<std::ffi::OsString> {
+    let mut name = path.file_name()?.to_owned();
+    name.push(".tmp.");
+    Some(name)
 }
 
 pub(crate) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
@@ -57,7 +140,10 @@ fn sweep_stale_temps(path: &Path) {
     use std::time::{Duration, SystemTime};
     static LAST_DIR_SWEEP: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, u64>>> =
         OnceLock::new();
-    let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+    let (Some(dir), Some(prefix)) = (path.parent(), temp_prefix(path)) else {
+        return;
+    };
+    let Some(prefix) = prefix.to_str() else {
         return;
     };
     // Every record/status/cursor write used to scan the whole directory for
@@ -74,7 +160,6 @@ fn sweep_stale_temps(path: &Path) {
         }
         guard.insert(dir.to_path_buf(), now_secs);
     }
-    let prefix = format!("{base}.tmp.");
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -84,7 +169,7 @@ fn sweep_stale_temps(path: &Path) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with(&prefix) {
+        if !name.starts_with(prefix) {
             continue;
         }
         let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
@@ -119,10 +204,15 @@ pub(crate) fn atomic_write_durable(
     // merely unlucky, now that `random_id` carries 64 random bits plus a
     // per-process counter) retries with a fresh name; any other open error
     // is returned as before.
+    let prefix = temp_prefix(path).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+    })?;
     let mode = fs::metadata(path).ok().map(|m| m.permissions());
     let mut last_exists: Option<std::io::Error> = None;
     for _attempt in 0..MAX_ATTEMPTS {
-        let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), random_id()));
+        let mut tmp_name = prefix.clone();
+        tmp_name.push(format!("{}.{}", std::process::id(), random_id()));
+        let tmp = path.with_file_name(tmp_name);
         // Create the temp with the target's mode up front, so the common case
         // needs no follow-up `set_permissions` (the umask can still clear bits,
         // handled below only when the result actually differs).

@@ -12,7 +12,7 @@
 //! whose worker record is gone.
 
 use crate::registry::{self, Json, Worker};
-use crate::util::{atomic_write_durable, display_safe};
+use crate::util::{atomic_write_durable, display_safe, lock_path, remove_idle_lock};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -222,7 +222,7 @@ impl Cursor {
         root: &Path,
         name: &str,
         cursor: Cursor,
-        generation: Option<u64>,
+        generation: Option<Generation>,
     ) -> Result<(), String> {
         save_cursor_after_generation_reset_with_generation(
             root,
@@ -300,19 +300,7 @@ pub(super) struct CursorLockGuard {
 pub(super) fn lock_cursor(root: &Path, cursor_file: &Path) -> Result<CursorLockGuard, String> {
     registry::ensure_state(root)?;
     let path = cursor_lock_path(cursor_file);
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| {
-            format!(
-                "cannot open {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    crate::util::lock_file(&file).map_err(|e| {
+    let file = lock_path(&path).map_err(|e| {
         format!(
             "cannot lock {}: {}",
             display_safe(&path.display().to_string(), false),
@@ -322,46 +310,60 @@ pub(super) fn lock_cursor(root: &Path, cursor_file: &Path) -> Result<CursorLockG
     Ok(CursorLockGuard { _file: file })
 }
 
-/// Fingerprint of one channel-file generation: a hash of its (device,
-/// inode) pair. Appends and in-place truncation keep it; a rotation rename
-/// moves it to `<path>.1` while the fresh file gets a new one, and a
-/// replacement-by-rename likewise lands on a new inode (created while the
-/// old file still existed, so the number cannot be a reuse of the old one).
-/// The generation fingerprint of a kept outbox, from a name and directory.
-/// Mirrors what the recording path derives from a `Worker`, for the forget that
-/// has no record left to ask.
-fn outbox_generation_at(name: &str, dir: &Path) -> Option<u64> {
-    match fs::metadata(super::path::outbox_path_into_for(name, dir)) {
-        Ok(meta) => {
-            #[cfg(unix)]
-            let generation = Some(generation_fingerprint(&meta));
-            #[cfg(not(unix))]
-            let generation = generation_fingerprint(&meta);
-            generation
+/// Which generation of a channel file a cursor belongs to.
+///
+/// `file` is a hash of the (device, inode) pair: appends and in-place
+/// truncation keep it, a rotation rename moves it to `<path>.1`. It is not
+/// enough alone, because the inode a rotation frees is often the next one the
+/// filesystem hands out: after two rotations the live file can carry the inode
+/// of the generation the cursor was in. `born`, the inode's creation time in
+/// nanoseconds, tells those apart and also orders generations. It is `None` on
+/// a filesystem that does not record it and in a cursor file written before it
+/// was saved; then only `file` is compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Generation {
+    file: u64,
+    born: Option<u64>,
+}
+
+impl Generation {
+    pub(super) fn of(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for value in [meta.dev(), meta.ino()] {
+            hash ^= value;
+            hash = hash.wrapping_mul(0x100_0000_01b3);
         }
-        Err(_) => None,
+        let born = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_nanos()).ok());
+        Self { file: hash, born }
+    }
+
+    pub(super) fn is_same(self, other: Self) -> bool {
+        self.file == other.file
+            && match (self.born, other.born) {
+                (Some(mine), Some(theirs)) => mine == theirs,
+                _ => true,
+            }
+    }
+
+    /// Known to have been created after `other`; `false` when either creation
+    /// time is unknown.
+    pub(super) fn is_newer_than(self, other: Self) -> bool {
+        matches!((self.born, other.born), (Some(mine), Some(theirs)) if mine > theirs)
     }
 }
 
-/// On unix the hash itself; on platforms without inode numbers there is
-/// no fingerprint (`None`), where generation detection falls back to the
-/// legacy offset-past-EOF check. Callers holding an `Option<u64>`
-/// generation wrap the unix hash in `Some` under `#[cfg(unix)]`, so the
-/// `Option` handling at those call sites is unchanged.
-#[cfg(unix)]
-pub(super) fn generation_fingerprint(meta: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt as _;
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for value in [meta.dev(), meta.ino()] {
-        hash ^= value;
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    hash
-}
-
-#[cfg(not(unix))]
-pub(super) fn generation_fingerprint(_meta: &fs::Metadata) -> Option<u64> {
-    None
+/// The generation of a kept outbox, from a name and directory. Mirrors what
+/// the recording path derives from a `Worker`, for the forget that has no
+/// record left to ask.
+fn outbox_generation_at(name: &str, dir: &Path) -> Option<Generation> {
+    fs::metadata(super::path::outbox_path_into_for(name, dir))
+        .ok()
+        .map(|meta| Generation::of(&meta))
 }
 
 fn remove_cursor_file(path: &Path) -> Result<(), String> {
@@ -422,20 +424,19 @@ fn cursor_is_stale(path: &Path) -> bool {
 }
 /// The emitting worker's file stem a channel file name belongs to, for the
 /// orphan sweep: `<stem>.inbox.cursor` and `<stem>.inbox.<reader>.cursor`
-/// (plus `.lock` companions) all belong to `<stem>`, likewise for
+/// all belong to `<stem>`, likewise for
 /// `.messages.`, and so do the message log and its rotated tail
 /// (`<stem>.messages.jsonl` / `<stem>.messages.jsonl.1`). File stems contain
 /// no `.` (slug, dash, hex hash), so the first `.inbox.` / `.messages.`
 /// separator is unambiguous.
 fn channel_file_stem(file_name: &str) -> Option<&str> {
-    let base = file_name.strip_suffix(".lock").unwrap_or(file_name);
     // The log and its rotated tail first: they share the `.messages.`
     // separator with the cursors below, so the whole suffix is stripped
     // instead of searching for the separator. `.1` is tried first, else the
     // live log's shorter suffix would match it and leave a trailing ".1".
-    if let Some(stem) = base
+    if let Some(stem) = file_name
         .strip_suffix(".messages.jsonl.1")
-        .or_else(|| base.strip_suffix(".messages.jsonl"))
+        .or_else(|| file_name.strip_suffix(".messages.jsonl"))
     {
         return Some(stem);
     }
@@ -449,20 +450,21 @@ fn channel_file_stem(file_name: &str) -> Option<&str> {
     // seed files are a few dozen bytes each and a reused name overwrites them;
     // `kill --forget` and `Cursor::forget_incarnation` remove them when the
     // outbox goes away.
-    if let Some(stem) = base.strip_suffix(".messages.cursor") {
+    if let Some(stem) = file_name.strip_suffix(".messages.cursor") {
         return Some(stem);
     }
-    if let Some(pos) = base.find(".messages.") {
-        if base.ends_with(".cursor") {
-            return Some(&base[..pos]);
+    if let Some(pos) = file_name.find(".messages.") {
+        if file_name.ends_with(".cursor") {
+            return Some(&file_name[..pos]);
         }
     }
     None
 }
 
 /// Drop the message-channel files whose stem has no matching record: the
-/// `.messages.cursor` (legacy and per-reader variants, `.lock` companions) and
-/// the message log with its rotated tail. A crash between `kill --forget` and
+/// `.messages.cursor` (legacy and per-reader variants) and the message log with
+/// its rotated tail, plus idle lock files (cursor `.lock` companions and pane
+/// send locks). A crash between `kill --forget` and
 /// the file removal (or a record removed by an older version) otherwise leaves
 /// host state no reader will ever consult -- a forgotten worker's log costs up
 /// to 8 MiB live plus 8 MiB in `.1`. The live stems come from one listing;
@@ -481,35 +483,58 @@ pub(crate) fn gc_cursors(root: &Path) {
     if CURSORS_GC.swap(true, Ordering::Relaxed) {
         return;
     }
+    // A transient failure must not disable the sweep for the rest of the
+    // process: clear the once-flag so the next pass tries again.
+    if !sweep_orphans(root) {
+        CURSORS_GC.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The sweep behind [`gc_cursors`]; `false` when a directory did not list.
+fn sweep_orphans(root: &Path) -> bool {
     let Ok(live) = registry::list(root).map(|workers| {
         workers
             .iter()
             .map(|w| registry::file_stem(&w.name))
             .collect::<std::collections::HashSet<String>>()
     }) else {
-        // A registry that will not list must not have its cursors reaped: clear
-        // the once-flag so the next pass tries again instead of never sweeping.
-        CURSORS_GC.store(false, Ordering::Relaxed);
-        return;
+        // A registry that will not list must not have its cursors reaped.
+        return false;
     };
     let dir = registry::workers_dir(root);
     let Ok(entries) = fs::read_dir(&dir) else {
-        // Same reasoning: a transient read_dir failure must not disable the
-        // sweep for the rest of the process.
-        CURSORS_GC.store(false, Ordering::Relaxed);
-        return;
+        return false;
     };
     let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     for path in &paths {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if let Some(stem) = channel_file_stem(name) {
-            if !live.contains(stem) && cursor_is_stale(path) {
-                let _ = fs::remove_file(path);
+        // A record that is on disk but will not parse is not in the listing;
+        // its worker's log must outlive the repair.
+        let is_orphan = |stem: &str| {
+            !live.contains(stem) && !registry::may_have_record(&dir, stem) && cursor_is_stale(path)
+        };
+        if name.ends_with(".cursor.lock") {
+            // Unlike an inbox cursor, its lock file bounds nothing.
+            if name.split('.').next().is_some_and(is_orphan) {
+                remove_idle_lock(path);
             }
+        } else if channel_file_stem(name).is_some_and(is_orphan) {
+            let _ = fs::remove_file(path);
         }
     }
+    // One pane send lock file per session that was ever typed into. The next
+    // send creates it again, so an old idle one is only residue.
+    let Ok(entries) = fs::read_dir(crate::util::project_state_dir(root).join("send-locks")) else {
+        return true;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        if cursor_is_stale(&path) {
+            remove_idle_lock(&path);
+        }
+    }
+    true
 }
 
 /// Most bytes a persisted cursor file may occupy. `save_cursor` writes a
@@ -527,11 +552,11 @@ pub(super) fn load_cursor(cursor_file: &Path, label: &str) -> (Cursor, Option<St
 /// (`None` for a cursor file written before generations were recorded, or
 /// an unreadable/missing file). The generation is what lets `read.rs`
 /// tell an append from a rotation even when the fresh file has already
-/// grown past the stored offset; see `generation_fingerprint`.
+/// grown past the stored offset; see [`Generation`].
 pub(super) fn load_cursor_with_generation(
     cursor_file: &Path,
     label: &str,
-) -> (Cursor, Option<u64>, Option<String>) {
+) -> (Cursor, Option<Generation>, Option<String>) {
     let unreadable = |detail: String| {
         format!(
             "{}: unreadable {} cursor ({}), reading from the start",
@@ -658,7 +683,10 @@ pub(super) fn load_cursor_with_generation(
                     .map(|(_, v)| v)
                     .and_then(Json::as_u64)
             };
-            let generation = field("generation");
+            let generation = field("generation").map(|file| Generation {
+                file,
+                born: field("born"),
+            });
             Some((
                 Cursor {
                     byte_offset: field("byte_offset")?,
@@ -684,12 +712,13 @@ pub(super) fn load_cursor_with_generation(
 
 /// The pretty shape `save_cursor` writes, read without a JSON tree:
 /// `{\n  "byte_offset": N,\n  "last_line": M\n}\n`, with an optional
-/// `"generation": G` line after them. `byte_offset` is mandatory and
+/// `"generation": G` line (and `"born": B`) after them. `byte_offset` is mandatory and
 /// `last_line` defaults to 0, exactly as in the slow path.
-fn parse_cursor_file(text: &str) -> Option<(Cursor, Option<u64>)> {
+fn parse_cursor_file(text: &str) -> Option<(Cursor, Option<Generation>)> {
     let mut offset = None;
     let mut line = None;
-    let mut generation = None;
+    let mut file = None;
+    let mut born = None;
     for row in text.lines() {
         let row = row.trim();
         if let Some(rest) = row.strip_prefix("\"byte_offset\":") {
@@ -697,7 +726,9 @@ fn parse_cursor_file(text: &str) -> Option<(Cursor, Option<u64>)> {
         } else if let Some(rest) = row.strip_prefix("\"last_line\":") {
             line = Some(rest.trim().trim_end_matches(',').parse().ok()?);
         } else if let Some(rest) = row.strip_prefix("\"generation\":") {
-            generation = Some(rest.trim().trim_end_matches(',').parse().ok()?);
+            file = Some(rest.trim().trim_end_matches(',').parse().ok()?);
+        } else if let Some(rest) = row.strip_prefix("\"born\":") {
+            born = Some(rest.trim().trim_end_matches(',').parse().ok()?);
         }
     }
     Some((
@@ -705,10 +736,11 @@ fn parse_cursor_file(text: &str) -> Option<(Cursor, Option<u64>)> {
             byte_offset: offset?,
             last_line: line.unwrap_or(0),
         },
-        generation,
+        file.map(|file| Generation { file, born }),
     ))
 }
 
+#[cfg(test)]
 pub(super) fn save_cursor(root: &Path, cursor_file: &Path, cursor: Cursor) -> Result<(), String> {
     save_cursor_inner(root, cursor_file, cursor, false, None)
 }
@@ -718,7 +750,7 @@ pub(super) fn save_cursor_with_generation(
     root: &Path,
     cursor_file: &Path,
     cursor: Cursor,
-    generation: Option<u64>,
+    generation: Option<Generation>,
 ) -> Result<(), String> {
     save_cursor_inner(root, cursor_file, cursor, false, generation)
 }
@@ -732,6 +764,7 @@ pub(super) fn save_cursor_with_generation(
 /// `existing.max(cursor)` there would leave it past EOF forever,
 /// replaying the new file's lines on every read until it grew past the
 /// phantom offset again.
+#[cfg(test)]
 pub(super) fn save_cursor_after_generation_reset(
     root: &Path,
     cursor_file: &Path,
@@ -742,14 +775,14 @@ pub(super) fn save_cursor_after_generation_reset(
 
 /// Generation-reset save that also records the new channel generation, so
 /// the next read of this reader can tell an append from a rotation. The
-/// fingerprint is (device, inode): it proves a rename happened, and it does
-/// NOT move when the file is truncated in place, so a channel truncated and
-/// regrown past the stored offset is indistinguishable from an append here.
+/// generation proves a rename happened, and it does NOT move when the file is
+/// truncated in place, so a channel truncated and regrown past the stored
+/// offset is indistinguishable from an append here.
 pub(super) fn save_cursor_after_generation_reset_with_generation(
     root: &Path,
     cursor_file: &Path,
     cursor: Cursor,
-    generation: Option<u64>,
+    generation: Option<Generation>,
 ) -> Result<(), String> {
     save_cursor_inner(root, cursor_file, cursor, true, generation)
 }
@@ -759,8 +792,9 @@ fn save_cursor_inner(
     cursor_file: &Path,
     cursor: Cursor,
     generation_reset: bool,
-    generation: Option<u64>,
+    generation: Option<Generation>,
 ) -> Result<(), String> {
+    use std::fmt::Write as _;
     registry::ensure_state(root)?;
     // Monotone, unless `generation_reset`: the persisted cursor never
     // moves backward within a generation. The scan in `read_channel_pending`
@@ -782,18 +816,20 @@ fn save_cursor_inner(
         let (existing, _warning) = load_cursor(cursor_file, "");
         existing.max(cursor)
     };
-    // The generation line is additive: a reader that does not know it
-    // (an older mx, the fast path above) simply ignores the extra field.
-    let text = match generation {
-        Some(generation) => format!(
-            "{{\n  \"byte_offset\": {},\n  \"last_line\": {},\n  \"generation\": {}\n}}\n",
-            cursor.byte_offset, cursor.last_line, generation
-        ),
-        None => format!(
-            "{{\n  \"byte_offset\": {},\n  \"last_line\": {}\n}}\n",
-            cursor.byte_offset, cursor.last_line
-        ),
-    };
+    // The generation lines are additive: a reader that does not know them
+    // (an older mx) simply ignores the extra fields.
+    let mut text = format!(
+        "{{\n  \"byte_offset\": {},\n  \"last_line\": {}",
+        cursor.byte_offset, cursor.last_line
+    );
+    // `write!` into a `String` is infallible.
+    if let Some(Generation { file, born }) = generation {
+        let _ = write!(text, ",\n  \"generation\": {file}");
+        if let Some(born) = born {
+            let _ = write!(text, ",\n  \"born\": {born}");
+        }
+    }
+    text.push_str("\n}\n");
     atomic_write_durable(cursor_file, &text, false).map_err(|e| {
         format!(
             "cannot write {}: {}",
@@ -859,10 +895,6 @@ mod tests {
     fn the_sweep_reaps_a_dead_stems_message_logs_and_keeps_a_live_one() {
         let root = TempRoot::new("inbox-gc-log");
         fs::create_dir_all(registry::workers_dir(&root)).unwrap();
-        // `gc_cursors` runs at most once per process; other inbox tests may
-        // already have spent that turn in this binary.
-        CURSORS_GC.store(false, Ordering::Relaxed);
-
         // A live worker: its record exists, so its channel files are not
         // orphans however old they are.
         save(&root, &worker(&root, "live")).unwrap();
@@ -899,8 +931,27 @@ mod tests {
         fs::write(&seed, "{\n  \"byte_offset\": 12,\n  \"last_line\": 1\n}\n").unwrap();
         backdate(&seed);
 
-        gc_cursors(&root);
+        // A record that does not parse is not listed, but its worker is not gone.
+        let broken_log = log_path(&root, "broken");
+        fs::write(&broken_log, "{\"text\":\"kept\"}\n").unwrap();
+        backdate(&broken_log);
+        let broken = format!("{}.json", registry::file_stem("broken"));
+        fs::write(registry::workers_dir(&root).join(broken), "{").unwrap();
+        // Lock files: idle and old, for a forgotten reader and an old pane.
+        let cursor_lock = cursor_lock_path(&seed);
+        let pane_lock =
+            crate::util::project_state_dir(&root).join("send-locks/default%09mx-gone.lock");
+        fs::create_dir_all(pane_lock.parent().unwrap()).unwrap();
+        for lock in [&cursor_lock, &pane_lock] {
+            fs::write(lock, "").unwrap();
+            backdate(lock);
+        }
 
+        // Not `gc_cursors`: that one runs at most once per process.
+        assert!(sweep_orphans(&root));
+
+        assert!(broken_log.is_file(), "an unreadable record keeps its log");
+        assert!(!cursor_lock.exists() && !pane_lock.exists());
         assert!(live_log.is_file(), "a live worker keeps its log");
         assert!(
             rotated(&live_log).is_file(),

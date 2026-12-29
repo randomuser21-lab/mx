@@ -36,6 +36,18 @@ pub(crate) fn find_with_listing(
     Ok((found, Some(known)))
 }
 
+/// Whether the record file of `stem` is on disk in `dir` (`workers_dir`).
+///
+/// A listing leaves out a record that did not parse, and one written after it
+/// was built, so "not listed" does not prove "forgotten". Code that is about to
+/// delete a worker's data asks this first. Any error but "not found" is a yes.
+pub(crate) fn may_have_record(dir: &Path, stem: &str) -> bool {
+    !matches!(
+        fs::symlink_metadata(dir.join(format!("{stem}.json"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 /// RG-04: where a record for `name` must be written so a rewrite can
 /// never fork it. The canonical path wins when it already holds this
 /// worker — it is also the copy the listing ranks first. When it does

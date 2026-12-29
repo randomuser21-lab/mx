@@ -1137,3 +1137,82 @@ fn remove_cursor_removes_every_reader_cursor_and_lock() {
         );
     }
 }
+
+/// Forgetting a worker whose outbox ends mid-line must still bound its inbox:
+/// a cursor seeded inside that line is reset by the successor's first read,
+/// which then replays everything the predecessor wrote.
+#[test]
+fn a_successor_never_sees_an_outbox_that_ended_mid_line() {
+    let root = project("forget-midline");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":1}\n{\"torn\":");
+    Cursor::forget_incarnation(&root, &w).unwrap();
+    append_line(&w, "{\"successor\":true}").unwrap();
+    let outcome = read_now(&root, &w);
+    assert_eq!(texts(&outcome), vec!["{\"successor\":true}"]);
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+}
+
+/// `mx worker inbox --all` polls every worker: a read that moved nothing must
+/// not rewrite the cursor file.
+#[test]
+fn a_read_with_nothing_new_leaves_the_cursor_file_alone() {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = project("idle-cursor");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":1}\n");
+    assert_eq!(read_now(&root, &w).lines.len(), 1);
+    let saved = || {
+        let meta = fs::metadata(cursor_path(&root, "w")).unwrap();
+        (meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    let before = saved();
+    assert!(read_now(&root, &w).lines.is_empty());
+    assert_eq!(saved(), before);
+    append(&w, "{\"n\":2}\n");
+    assert_eq!(read_now(&root, &w).lines.len(), 1);
+    assert_ne!(saved(), before);
+}
+
+/// Two rotations between two reads: `.1` is then a generation this reader never
+/// saw, not the one its cursor is in. Filesystems reuse the inode a rotation
+/// frees, so the inode alone cannot tell.
+#[test]
+fn a_generation_rotated_in_and_out_between_reads_is_read_whole() {
+    let root = project("rotate-twice");
+    let w = worker(&root, "w");
+    let path = outbox_path(&w);
+    append(&w, "{\"a\":1}\n");
+    if fs::metadata(&path).unwrap().created().is_err() {
+        return; // This filesystem cannot order generations.
+    }
+    assert_eq!(read_now(&root, &w).lines.len(), 1);
+    // Creation times have the resolution of the kernel tick.
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(20));
+    tick();
+    rotate_past(&path, 1);
+    append(&w, "{\"b\":1}\n{\"b\":2}\n");
+    tick();
+    rotate_past(&path, 1);
+    append(&w, "{\"c\":1}\n{\"c\":2}\n");
+    let outcome = read_now(&root, &w);
+    assert_eq!(
+        texts(&outcome),
+        vec!["{\"b\":1}", "{\"b\":2}", "{\"c\":1}", "{\"c\":2}"],
+        "{:?}",
+        outcome.warnings
+    );
+    assert!(read_now(&root, &w).lines.is_empty());
+}
+
+#[test]
+fn a_capped_read_says_that_lines_are_left() {
+    let root = project("capped");
+    let w = worker(&root, "w");
+    let line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1000));
+    append(&w, &line.repeat(CHANNEL_READ_CAP as usize / line.len() + 2));
+    let capped = |outcome: &Outcome| outcome.warnings.iter().any(|w| w.contains("read capped"));
+    assert!(capped(&read_now(&root, &w)));
+    let rest = read_now(&root, &w);
+    assert!(!rest.lines.is_empty() && !capped(&rest));
+}

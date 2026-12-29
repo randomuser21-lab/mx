@@ -15,6 +15,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use crate::util::open_regular;
+
 use super::counter::Counted;
 use super::Cost;
 
@@ -41,7 +43,9 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     };
     // A worker controls its own outbox. A symlink there (to /dev/zero, or to
     // another file) must not turn the dashboard's 2 s pass into an unbounded
-    // read; only the regular file mx's own writer appends to is counted.
+    // read; only the regular file mx's own writer appends to is counted. The
+    // opens below use `open_regular`, so a FIFO swapped in after this `stat`
+    // cannot block the pass either.
     let Ok(meta) = fs::symlink_metadata(path) else {
         return (Counted::default(), cost);
     };
@@ -91,7 +95,7 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     if len < previous.bytes {
         return recount(path, previous, len, id, mtime, cost);
     }
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok((mut file, _)) = open_regular(path) else {
         return (previous, cost);
     };
     cost.opened += 1;
@@ -164,7 +168,7 @@ fn recount(
 ) -> (Counted, Cost) {
     // A failed open or read must not be memoised: caching `len` with zero
     // lines would hide the worker's unread badge until the file grew again.
-    let Ok(file) = fs::File::open(path) else {
+    let Ok((file, _)) = open_regular(path) else {
         return (previous, cost);
     };
     cost.opened += 1;

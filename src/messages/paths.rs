@@ -94,6 +94,10 @@ pub(crate) fn cursor_path_for_reader(
     }
 }
 
+/// File name of the outbound queue, which every drain leftover's name contains
+/// (`crate::messages::reclaim`).
+pub(crate) const MAILDROP_FILE: &str = "MESSAGES.jsonl";
+
 /// `<worker dir>/sandbox/<component>/MESSAGES.jsonl`: the outbound queue a
 /// worker can write. The host moves each line into the recipient's
 /// log (`drain_maildrops`) and removes the queue.
@@ -113,5 +117,5 @@ pub(crate) fn maildrop_path_into(worker: &Worker, out: &mut PathBuf) {
     // Reuse the outbox path's buffer, then swap the file name in place, so no
     // second `PathBuf` is allocated per worker per drain pass.
     crate::inbox::outbox_path_into_buf(&worker.name, &worker.dir, out);
-    out.set_file_name("MESSAGES.jsonl");
+    out.set_file_name(MAILDROP_FILE);
 }
