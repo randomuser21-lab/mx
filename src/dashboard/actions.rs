@@ -71,6 +71,9 @@ const BUSY_POLL: Duration = Duration::from_millis(25);
 /// How long an interrupt waits for its turn in the input queue. Past that the
 /// input ahead of it is stuck behind the pane lock, and it goes out directly.
 const INTERRUPT_GRACE: Duration = Duration::from_millis(200);
+/// Shown on the first quit while jobs are outstanding. The quit goes through
+/// while this very toast is up, so it is also the armed state.
+const QUIT_WARNING: &str = "an action is still running - again to abandon it";
 
 /// Turn one buffered read into actions. Returns whether the action replaced
 /// `app.workers` *on this call*: with lifecycle jobs off-thread that is
@@ -293,6 +296,18 @@ impl ActionJobs {
             busy_toast: None,
             pending_input: None,
         }
+    }
+
+    /// Whether leaving now must wait for a second request. The threads are
+    /// detached, so quitting ends a spawn, a kill or a restart half way: the
+    /// first request says so, and the next one leaves without waiting.
+    fn holds_quit(&self, app: &mut App) -> bool {
+        let armed = matches!(&app.toast, Some((text, _)) if text == QUIT_WARNING);
+        if armed || self.poll_wait().is_none() {
+            return false;
+        }
+        app.toast = Some((QUIT_WARNING.to_string(), now_secs()));
+        true
     }
 
     /// How long the loop should cap its wait, if at all, while work is
@@ -796,6 +811,9 @@ fn handle_action(
         }
         Action::Quit => {
             jobs.flush_pending_input(app, root);
+            if jobs.holds_quit(app) {
+                return ActionFlow::Continue;
+            }
             ActionFlow::Quit
         }
         Action::Open(session) => {
@@ -821,6 +839,10 @@ fn handle_action(
                 return ActionFlow::Continue;
             }
             if tmux::inside_tmux() {
+                // Switching leaves the dashboard, so it is a quit too.
+                if jobs.holds_quit(app) {
+                    return ActionFlow::Continue;
+                }
                 match target.switch_client(&session) {
                     Ok(()) => return ActionFlow::Quit,
                     Err(e) => {
@@ -1451,6 +1473,19 @@ mod tests {
         apply_lifecycle(&mut app, spawned(id));
         assert_eq!(&*app.workers[app.selected].name, "w1");
         assert_eq!(app.typing_target().map(|w| &*w.name), Some("w1"));
+    }
+
+    #[test]
+    fn quitting_with_a_job_running_takes_a_second_request() {
+        let (mut jobs, _lifecycle_rx, _input_rx, _completion_tx) = test_jobs(4, 64);
+        let mut app = test_app(Vec::new());
+        assert!(!jobs.holds_quit(&mut app), "nothing to abandon");
+        jobs.lifecycle_outstanding = 1;
+        assert!(jobs.holds_quit(&mut app));
+        assert!(!jobs.holds_quit(&mut app), "the second request leaves");
+        // Once the warning is gone, so is the consent.
+        app.toast = None;
+        assert!(jobs.holds_quit(&mut app));
     }
 
     #[test]

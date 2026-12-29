@@ -159,8 +159,9 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
     // exits before the terminal is restored. `ActionJobs` is dropped the
     // same way but deliberately NOT joined: its threads are detached, so
     // quitting during a slow spawn leaves at once instead of parking on
-    // the launch sleeps DB-06 moved off the UI thread (the process exit
-    // that follows ends the detached threads).
+    // the launch sleeps DB-06 moved off the UI thread. The process exit
+    // that follows ends the detached threads wherever they are, which is
+    // why `q` asks twice while one of them is busy.
     drop(jobs);
     drop(refresh);
     terminal.leave_raw();
