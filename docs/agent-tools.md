@@ -569,7 +569,7 @@ that was half done starts over.
 | `codex`, `pi` | cannot resume: the task again |
 | a custom harness | resumes with its `resume_args`; without them, the task again |
 
-Only Claude Code was tried for real. The rest follows each tool's documented
+No row was tried with the real tool yet. They follow each tool's documented
 options and is tested with a fake harness.
 
 A worker resumed with `resume_args` gets no message and reads `waiting`: send it

@@ -23,7 +23,8 @@ No version has been tagged yet.
 ### Workers
 
 - `mx worker restart` and `mx restore` resume the conversation when the harness
-  can. `--fresh` starts over. Only Claude Code was tried for real.
+  can. `--fresh` starts over. This was tested with fake harnesses, not yet with
+  the real ones.
 - `mx worker send` reopens a worker that is done, error or paused.
   `mx worker broadcast` never does.
 - A worker may close its own descendants and nobody else, `--force` or not.

@@ -289,7 +289,8 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 
 ## Resuming
 
-- Only Claude Code was tried for real; `docs/agent-tools.md` has the table.
+- Resuming was tested with fake harnesses only; `docs/agent-tools.md` has the
+  table.
 - Claude Code resumes when mx finds the conversation file under
   `$CLAUDE_CONFIG_DIR` (else `~/.claude`). mx reads that variable in its own
   environment and the harness gets the tmux server's: when the two differ, the
