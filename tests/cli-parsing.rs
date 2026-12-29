@@ -447,3 +447,18 @@ fn a_closed_stdout_ends_quietly() {
         assert!(err.is_empty(), "{args:?}: {err}");
     }
 }
+
+/// An unknown `--name` is a typo in both output modes.
+#[test]
+fn list_refuses_an_unknown_name_in_json_too() {
+    let p = Project::new("cli-parsing-list-name");
+    write_config(&p.dir);
+    for args in [
+        &["worker", "list", "--name", "ghost"][..],
+        &["worker", "ls", "--name", "ghost", "--json"],
+    ] {
+        let (ok, out, err) = p.run(args);
+        assert!(!ok, "{args:?}: {out}");
+        assert!(err.contains("unknown worker `ghost`"), "{args:?}: {err}");
+    }
+}
