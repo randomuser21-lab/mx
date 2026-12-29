@@ -417,7 +417,11 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
         blocked: &fold_lines(&blocked),
         artifact: &artifact,
     });
-    let path = inbox::append_line(&worker, &line)?;
+    let path = if already_reported(&worker, &line) {
+        inbox::outbox_path(&worker)
+    } else {
+        inbox::append_line(&worker, &line)?
+    };
     let agent = worker::set_status(root, &name, target)?;
     // Affirm the status only once the persisted record carries it. In
     // the channel fallback the line is already durable and the report
@@ -454,6 +458,36 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
     // the caller can branch on `$?` without parsing the line just printed.
     Ok(i32::from(!ok))
 }
+/// Whether the last line of the outbox is this very report, written after the
+/// last change of the record: its status is still queued or could not be
+/// written, and the worker is retrying the whole command.
+fn already_reported(worker: &Worker, line: &str) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let last = || -> std::io::Result<String> {
+        let (mut file, meta) = util::open_regular(&inbox::outbox_path(worker))?;
+        // One byte more than the line can take: the newline before it.
+        let window = line.len() as u64 + 32;
+        file.seek(SeekFrom::Start(meta.len().saturating_sub(window)))?;
+        let mut tail = Vec::new();
+        file.take(window).read_to_end(&mut tail)?;
+        let tail = String::from_utf8_lossy(&tail).into_owned();
+        Ok(tail.lines().next_back().unwrap_or_default().to_string())
+    };
+    let (Ok(last), Some((start, _, end))) = (last(), split_at_stamp(line)) else {
+        return false;
+    };
+    split_at_stamp(&last).is_some_and(|(s, at, e)| (s, e) == (start, end) && at > worker.updated)
+}
+
+/// Split a result line around its `at` stamp, the part a retry changes. The
+/// last match is the real one: before it only quoted text could look like it,
+/// and there the quotes are escaped.
+fn split_at_stamp(line: &str) -> Option<(&str, u64, &str)> {
+    let (start, rest) = line.rsplit_once(",\"at\":")?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+    Some((start, rest[..digits].parse().ok()?, &rest[digits..]))
+}
+
 /// Anything that has to fit on one JSONL line cannot carry a line break.
 fn fold_lines(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")

@@ -61,9 +61,22 @@ impl HarnessDriver for Driver {
         // effective config layer, so the launch owns writing it - and passes
         // the `--profile` that loads it.
         write_codex_profile(ctx.root, ctx.worker, ctx.dir)?;
-        Ok(SpawnPlan {
-            args: codex_profile_args(ctx.worker, ctx.root),
-        })
+        let mut args = codex_profile_args(ctx.worker, ctx.root);
+        // The sandbox keeps the registry read-only and blocks the tmux socket.
+        // The status channel is how a worker in it reports its result, so its
+        // directory is writable. Never the whole state directory: that holds
+        // the project config.
+        let status = crate::util::project_state_dir(ctx.root).join("status");
+        crate::util::ensure_dir(&status).map_err(|e| {
+            format!(
+                "cannot create {}: {}",
+                display_safe(&status.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+        args.push("--add-dir".to_string());
+        args.push(status.display().to_string());
+        Ok(SpawnPlan { args })
     }
 }
 
