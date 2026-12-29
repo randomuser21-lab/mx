@@ -36,7 +36,10 @@ pub(super) const MAX_RECOUNT: u64 = 64 << 20;
 ///
 /// Returns the new count and what the call cost, so a caller can prove that an
 /// unchanged file is a stat and nothing else.
-pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
+///
+/// A line `skip` takes is not counted: the outbox may hold lines that are not
+/// about the worker it is counted for.
+pub(super) fn count(path: &Path, previous: Counted, skip: Option<Skip<'_>>) -> (Counted, Cost) {
     let mut cost = Cost {
         stats: 1,
         ..Cost::default()
@@ -59,7 +62,7 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     // not resume from the previous file's byte offset: that would skip the
     // first `previous.bytes` of the new file and undercount its lines.
     if id != previous.id {
-        return recount(path, previous, len, id, mtime, cost);
+        return recount(path, previous, len, id, mtime, cost, skip);
     }
     // A file this large is not a feed mx wrote; refuse to walk it on a 2 s
     // pass rather than stall the dashboard on a 10 GiB log. The refused file
@@ -75,7 +78,7 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     // the cap; it is not a delta base, because the bytes behind it were never
     // counted. Now that the file is under the cap it is recounted in full.
     if previous.partial {
-        return recount(path, previous, len, id, mtime, cost);
+        return recount(path, previous, len, id, mtime, cost, skip);
     }
     // The stat-only path: the same file, the same length and the same
     // modification time is the same count, so nothing is opened. `mtime` is
@@ -90,17 +93,17 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     // the channel happened to grow. A recount is the only correct answer, and
     // it is bounded by `MAX_RECOUNT` like every other one.
     if len == previous.bytes {
-        return recount(path, previous, len, id, mtime, cost);
+        return recount(path, previous, len, id, mtime, cost, skip);
     }
     if len < previous.bytes {
-        return recount(path, previous, len, id, mtime, cost);
+        return recount(path, previous, len, id, mtime, cost, skip);
     }
     let Ok((mut file, _)) = open_regular(path) else {
         return (previous, cost);
     };
     cost.opened += 1;
     if file.seek(SeekFrom::Start(previous.bytes)).is_err() {
-        return recount(path, previous, len, id, mtime, cost);
+        return recount(path, previous, len, id, mtime, cost, skip);
     }
     // The delta is only a continuation if the byte before the resume point is
     // still a newline. A rewrite in place that came out *longer* keeps the same
@@ -109,7 +112,7 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     // badge was wrong, and stayed wrong until the channel happened to grow past
     // the phantom offset. A recount is the only correct answer.
     if previous.bytes > 0 && !byte_before_is_newline(&mut file, previous.bytes) {
-        return recount(path, previous, len, id, mtime, cost);
+        return recount(path, previous, len, id, mtime, cost, skip);
     }
     // Stream the delta through a stack buffer: counting newlines needs no
     // heap allocation of `delta` bytes (up to `MAX_DELTA`), and no BufReader
@@ -120,13 +123,13 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     let mut file = file.take(delta);
     let mut buf = [0u8; 64 * 1024];
     let mut read = 0u64;
-    let mut added = 0u64;
+    let mut added = Lines::new(skip);
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 read += n as u64;
-                added += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
+                added.take(&buf[..n]);
             }
             // A signal is not a failure: fall through to the next read. Any
             // other error does drop this pass's delta -- the next pass rebuilds
@@ -139,13 +142,59 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
     (
         Counted {
             bytes: previous.bytes + read,
-            lines: previous.lines + added,
+            lines: previous.lines + added.count,
             id,
             mtime,
             partial: false,
         },
         cost,
     )
+}
+
+/// Says whether a line is left out of the count.
+type Skip<'a> = &'a dyn Fn(&[u8]) -> bool;
+
+/// Longest line kept to ask whether it is skipped. A longer one counts.
+const MAX_JUDGED: usize = 1 << 20;
+
+/// Counts lines out of buffers that may end anywhere in one.
+struct Lines<'a> {
+    count: u64,
+    skip: Option<Skip<'a>>,
+    /// The start of the current line, when it began in an earlier buffer.
+    partial: Vec<u8>,
+}
+
+impl<'a> Lines<'a> {
+    fn new(skip: Option<Skip<'a>>) -> Self {
+        Lines {
+            count: 0,
+            skip,
+            partial: Vec::new(),
+        }
+    }
+
+    fn take(&mut self, buf: &[u8]) {
+        let Some(skip) = self.skip else {
+            self.count += buf.iter().filter(|b| **b == b'\n').count() as u64;
+            return;
+        };
+        for piece in buf.split_inclusive(|b| *b == b'\n') {
+            let ends = piece.ends_with(b"\n");
+            if ends && self.partial.is_empty() {
+                self.count += u64::from(!skip(piece));
+                continue;
+            }
+            if self.partial.len() <= MAX_JUDGED {
+                self.partial.extend_from_slice(piece);
+            }
+            if ends {
+                let skipped = self.partial.len() <= MAX_JUDGED && skip(&self.partial);
+                self.count += u64::from(!skipped);
+                self.partial.clear();
+            }
+        }
+    }
 }
 
 /// Whether the byte at `offset - 1` is a newline, i.e. whether `offset` is a
@@ -165,6 +214,7 @@ fn recount(
     id: Option<(u64, u64)>,
     mtime: (i64, i64),
     mut cost: Cost,
+    skip: Option<Skip<'_>>,
 ) -> (Counted, Cost) {
     // A failed open or read must not be memoised: caching `len` with zero
     // lines would hide the worker's unread badge until the file grew again.
@@ -194,13 +244,13 @@ fn recount(
     let mut file = file.take(cap);
     let mut buf = [0u8; 64 * 1024];
     let mut bytes = 0u64;
-    let mut lines = 0u64;
+    let mut lines = Lines::new(skip);
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 bytes += n as u64;
-                lines += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
+                lines.take(&buf[..n]);
             }
             // A signal is not a failure: fall through to the next read.
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -213,7 +263,7 @@ fn recount(
     (
         Counted {
             bytes,
-            lines,
+            lines: lines.count,
             id,
             mtime,
             partial,

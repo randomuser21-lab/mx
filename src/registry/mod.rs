@@ -8,6 +8,7 @@
 //! - [`record_io`] — reading a record off disk (`Scan`, `read_worker`).
 //! - [`json`] — the materialising [`Json`] value and `json_string` helpers.
 //! - [`write`] — the record's JSON serialisation (`to_json`).
+//! - [`result`] — which outbox result line speaks for a worker.
 //! - [`tree`] — depth-first [`tree_order`].
 //! - [`snapshot`] — the listing pass and its per-record memo.
 //! - [`store`] — `find`/`save`/`update`/`remove`.
@@ -19,6 +20,7 @@ mod json;
 mod lock;
 mod record;
 mod record_io;
+pub(crate) mod result;
 mod scan;
 mod snapshot;
 mod status;
