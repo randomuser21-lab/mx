@@ -114,7 +114,8 @@ fn warn(scope: &str, message: &str) {
 pub(crate) fn warning(scope: &str, message: &str) {
     let text = crate::util::display_safe(message, false);
     warn(scope, &text);
-    eprintln!("warning: {text}");
+    // Not `eprintln!`: a closed stderr would panic in the middle of the command.
+    let _ = writeln!(std::io::stderr(), "warning: {text}");
 }
 
 fn command_line() -> String {
@@ -380,7 +381,8 @@ fn append(path: &Path, line: &str) {
     // lock failure must be visible to the caller that lost the line without
     // this failure path re-entering the log (which would fail the same way).
     if let Err(e) = append_limited(path, line, MAX_BYTES) {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "warning: cannot append to {}: {}",
             crate::util::display_safe(&path.display().to_string(), false),
             crate::util::display_safe(&e.to_string(), false)

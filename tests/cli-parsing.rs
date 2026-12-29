@@ -418,3 +418,32 @@ fn the_retired_send_spellings_are_gone() {
     assert!(!ok);
     assert!(err.contains("mx send needs a worker name"), "{err}");
 }
+
+/// A reader that stops early (`| head`) is not an mx failure, on the `println!`
+/// path and on the streamed JSON path alike. The socket's other end is closed
+/// before mx starts, so every write really is refused.
+#[test]
+fn a_closed_stdout_ends_quietly() {
+    let p = Project::new("cli-parsing-epipe");
+    write_config(&p.dir);
+    for args in [&["help"][..], &["worker", "list", "--json"]] {
+        let (stdout, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(reader);
+        let mut command = std::process::Command::new(mx());
+        scrub_worker_env(&mut command);
+        let out = command
+            .args(args)
+            .current_dir(&p.dir)
+            .env("MX_STATE_HOME", p.dir.join("state-home"))
+            .env("HOME", p.dir.join("test-home"))
+            .stdout(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                stdout,
+            )))
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {err}");
+        assert!(err.is_empty(), "{args:?}: {err}");
+    }
+}
