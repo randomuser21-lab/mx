@@ -4,7 +4,7 @@ use super::record_io::read_worker;
 use super::write::to_json;
 use crate::util::{
     atomic_write_durable, display_safe, ensure_dir, now_secs, project_state_dir, random_id,
-    O_NOFOLLOW,
+    O_NOFOLLOW, O_NONBLOCK,
 };
 use crate::util::{file_stem, file_stem_into};
 use std::collections::HashMap;
@@ -290,7 +290,7 @@ pub(crate) fn merge_status_channels_into(
         // the channel path itself was treated before the claim rename.
         let file = match fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
             .open(&claimed.staging)
         {
             Ok(file) => file,

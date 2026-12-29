@@ -8,22 +8,53 @@ use std::path::Path;
 /// `O_NOFOLLOW`: refuse to follow a symlink planted at a path mx owns.
 ///
 /// The crate stays zero-dependency (no `libc`), so the flag is spelled here —
-/// and it is **not** one number: x86 and `x86_64` use `00400000`, while the
-/// asm-generic architectures (aarch64, arm, powerpc, riscv, s390x,
-/// loongarch64) use `00100000`, where `00400000` means `O_DIRECTORY` instead.
-/// This used to be copied per module, and the copies that kept the x86 literal
-/// made the symlink guard a silent no-op on every aarch64 machine (a planted
-/// link was followed instead of refused). One definition, one place to get it
-/// wrong. Exotic layouts (mips, sparc, alpha) differ again and are not covered.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) const O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+/// and it is **not** one number: the kernel's asm-generic value is `00400000`
+/// (x86, riscv, s390x, loongarch64), while arm, aarch64, powerpc and m68k
+/// override it with `00100000`. The wrong value is a different, harmless flag
+/// (`O_LARGEFILE`), so the symlink guard becomes a silent no-op: a planted link
+/// is followed instead of refused. One definition, one place to get it wrong.
+/// Exotic layouts (mips, sparc, alpha) differ in one of the two flags here and
+/// are not covered.
+#[cfg(any(
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+    target_arch = "m68k"
+))]
 pub(crate) const O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(not(any(
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+    target_arch = "m68k"
+)))]
+pub(crate) const O_NOFOLLOW: i32 = 0o400_000;
 
 /// `O_NONBLOCK` (`00004000` on every architecture mx supports): keeps an open
 /// of something substituted for a regular file — a FIFO — from blocking before
 /// the caller's `fstat` can refuse it. No effect on reads from a regular file.
 pub(crate) const O_NONBLOCK: i32 = 0o4_000;
+
+/// Open a file a worker could have replaced, for reading: never through a
+/// symlink, never blocking on a FIFO, and only when the opened inode itself is
+/// a regular file. The metadata is the opened inode's.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, meta))
+}
 
 pub(crate) fn ensure_dir(path: &Path) -> std::io::Result<()> {
     match fs::metadata(path) {
