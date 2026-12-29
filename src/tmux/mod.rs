@@ -1,10 +1,14 @@
 use std::env;
+use std::path::PathBuf;
 use std::process::{Command as Process, Output, Stdio};
 
 mod capture;
+mod launch;
 mod run;
 mod send;
 mod session;
+
+pub(crate) use launch::check_launch_size;
 
 /// One pane as the backend last saw it.
 #[derive(Clone, Debug, Default)]
@@ -71,10 +75,37 @@ impl Tmux {
         }
     }
 
+    /// The server this process is a client of (`$TMUX`), addressed by path.
+    pub(crate) fn of_client() -> Option<Self> {
+        Some(Tmux::new(client_socket()?.to_str()?))
+    }
+
+    /// Whether `$TMUX` is this server. Only then can `switch-client` move the
+    /// user's terminal; on any other server tmux has no client to move, or
+    /// moves someone else's.
+    pub(crate) fn holds_client(&self) -> bool {
+        let Some(client) = client_socket() else {
+            return false;
+        };
+        if self.socket.is_empty() {
+            return true;
+        }
+        // An absolute `self.socket` replaces the directory in `join`.
+        let own = crate::util::socket_dir().join(&self.socket);
+        let canonical = |p: PathBuf| p.canonicalize().unwrap_or(p);
+        canonical(own) == canonical(client)
+    }
+
     fn base(&self) -> Process {
         let mut cmd = Process::new("tmux");
         if !self.socket.is_empty() {
-            cmd.arg("-L").arg(&self.socket);
+            // `-L` takes a name, `-S` a path (see `of_client`).
+            let flag = if self.socket.starts_with('/') {
+                "-S"
+            } else {
+                "-L"
+            };
+            cmd.arg(flag).arg(&self.socket);
         }
         cmd
     }
@@ -86,6 +117,10 @@ impl Tmux {
     {
         let child = self
             .base()
+            // Without a UTF-8 locale (cron, a container, `LC_ALL=C`) tmux
+            // prints every tab and non-ASCII byte of its answers as `_`: the
+            // columns of a listing merged, and every worker read as exited.
+            .arg("-u")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -115,6 +150,13 @@ fn spawn_error(e: &std::io::Error) -> String {
 /// running a command on the next status redraw.
 pub(crate) fn escape_status_text(text: &str) -> String {
     crate::util::display_safe(text, false).replace('#', "##")
+}
+
+/// The socket path in `$TMUX` (`<path>,<server pid>,<session>`).
+fn client_socket() -> Option<PathBuf> {
+    let value = env::var("TMUX").ok()?;
+    let path = value.rsplitn(3, ',').last()?;
+    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
 pub(crate) fn inside_tmux() -> bool {

@@ -368,13 +368,29 @@ impl Tmux {
     /// decides on the difference (T1): identity uses this `Result` form
     /// directly and fails closed on `Err`. A recognized absent server is a
     /// real empty listing, as in `panes_state`.
+    ///
+    /// A dead pane kept by `remain-on-exit` still reports the tty it had, and
+    /// the kernel has given that number to the next terminal by then: it is
+    /// listed as `-`, which no caller's tty can match.
     pub(crate) fn pane_ttys_state(&self) -> Result<Vec<(String, String)>, String> {
-        let out = self.run(["list-panes", "-a", "-F", "#{pane_tty} #{session_name}"])?;
+        let format = "#{?pane_dead,-,#{pane_tty}} #{session_name}";
+        let out = self.run(["list-panes", "-a", "-F", format])?;
         Self::classify_pane_ttys_probe(
             out.status.success(),
             &String::from_utf8_lossy(&out.stdout),
             &stderr_of(&out),
         )
+    }
+
+    /// Whether a session's own environment holds `key`. Any failure reads as
+    /// "no": the one caller asks for positive evidence.
+    pub(crate) fn session_env_has(&self, session: &str, key: &str) -> bool {
+        Self::session_target(session)
+            .and_then(|target| self.run(["show-environment", "-t", &target, key]))
+            .is_ok_and(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).starts_with(&format!("{key}="))
+            })
     }
 
     /// Classify one `list-panes -a` tty listing: success parses the

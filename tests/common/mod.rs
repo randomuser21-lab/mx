@@ -34,6 +34,7 @@ pub(crate) fn scrub_worker_env(command: &mut Command) {
         "MX_WORKER",
         "TMUX",
         "TMUX_PANE",
+        "TMUX_TMPDIR",
     ] {
         command.env_remove(key);
     }
@@ -104,6 +105,7 @@ while [ $# -ge 2 ]; do
   case $1 in
     -L|-S) socket=$2; shift 2 ;;
     -f) shift 2 ;;
+    -u) shift ;;
     *) break ;;
   esac
 done
@@ -1057,6 +1059,17 @@ pub(crate) fn outbox_append(project: &Project, name: &str, text: &str) {
         .open(dir.join("OUTBOX.jsonl"))
         .unwrap();
     file.write_all(text.as_bytes()).unwrap();
+}
+
+/// The `$TMUX` of a client attached to the server `name` lives on, for a run
+/// with `TMUX_TMPDIR` empty.
+pub(crate) fn client_of(p: &Project, name: &str) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    let (ok, out, err) = p.run(&["worker", "open", name, "--print"]);
+    assert!(ok, "{err}");
+    let socket = out.lines().nth(1).expect("the second line is the socket");
+    let uid = fs::metadata("/proc/self").unwrap().uid();
+    format!("/tmp/tmux-{uid}/{socket},1,0")
 }
 
 pub(crate) fn spawn_one(p: &Project, name: &str) {

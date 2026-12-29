@@ -51,10 +51,12 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
 const COLLECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Collect a reader thread's bytes, waiting at most `timeout`. On timeout the
-/// thread is left to finish on its own (the child is already gone, so its pipe
-/// is closed and the read returns); we just stop waiting for it.
-fn collect(rx: &std::sync::mpsc::Receiver<Vec<u8>>, timeout: Duration) -> Vec<u8> {
-    rx.recv_timeout(timeout).unwrap_or_default()
+/// thread is left to finish on its own and the call is an error: an answer mx
+/// could not read is not an empty answer, which would list every worker as
+/// stopped.
+fn collect(rx: &std::sync::mpsc::Receiver<Vec<u8>>, timeout: Duration) -> Result<Vec<u8>, String> {
+    rx.recv_timeout(timeout)
+        .map_err(|_| "tmux exited but its output could not be read".to_string())
 }
 
 /// Drive an already-spawned child to completion under [`TMUX_TIMEOUT`],
@@ -124,8 +126,8 @@ fn drive_until(
     };
     Ok(Output {
         status,
-        stdout: collect(&stdout_rx, COLLECT_TIMEOUT),
-        stderr: collect(&stderr_rx, COLLECT_TIMEOUT),
+        stdout: collect(&stdout_rx, COLLECT_TIMEOUT)?,
+        stderr: collect(&stderr_rx, COLLECT_TIMEOUT)?,
     })
 }
 
@@ -183,7 +185,14 @@ mod tests {
             let _ = tx.send(b"late output".to_vec());
         });
         let got = super::collect(&rx, super::COLLECT_TIMEOUT);
-        assert_eq!(got, b"late output");
+        assert_eq!(got.as_deref(), Ok(&b"late output"[..]));
+    }
+
+    /// P2-15: an output that never arrives is an error, not an empty answer.
+    #[test]
+    fn an_unreadable_output_is_an_error() {
+        let (_tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        assert!(super::collect(&rx, std::time::Duration::from_millis(1)).is_err());
     }
 
     #[test]

@@ -30,9 +30,9 @@ pub(crate) use id::random_id;
 pub(crate) use lock_file::{lock_file, lock_path, remove_idle_lock};
 pub(crate) use memory::{limit_malloc_arenas, release_free_memory};
 pub(crate) use paths::{
-    global_config_path, has_outbox_at, home_dir, mx_binary, outbox_path_into, outbox_path_into_buf,
-    project_config_path, project_state_dir, runtime_dir, session_key, shorten_path, socket_dir,
-    state_home, uid, which,
+    env_describes_project, global_config_path, has_outbox_at, home_dir, mx_binary,
+    outbox_path_into, outbox_path_into_buf, project_config_path, project_state_dir, runtime_dir,
+    session_key, shorten_path, socket_dir, state_home, uid, which,
 };
 pub(crate) use sanitize::{display_safe, sanitize_terminal_text};
 pub(crate) use shell::shell_quote;

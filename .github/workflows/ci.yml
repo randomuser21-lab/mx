@@ -1,9 +1,10 @@
 name: CI
 
 # The checks the repo defines, split into independent jobs so a failure names
-# itself at a glance: fmt, zero-deps, check + clippy, test, and cargo-deny.
-# Each runs on every push and pull request. The suite is hermetic (a fake tmux
-# on PATH, a logged argv), so it needs no real tmux or harness.
+# itself at a glance: fmt, zero-deps, check + clippy, test, real-tmux, and
+# cargo-deny. Each runs on every push and pull request. The suite is hermetic (a
+# fake tmux on PATH, a logged argv), so it needs no real tmux or harness;
+# real-tmux runs the few ignored tests that do.
 #
 # Compilation is the bottleneck on the dev box, so the local loop iterates
 # with `forge check`; CI is where the expensive `clippy --all-targets` and
@@ -113,6 +114,22 @@ jobs:
       # running one after the other.
       - name: Test
         run: cargo nextest run --workspace --locked --offline
+
+  real-tmux:
+    name: real tmux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux && tmux -V
+      - name: Test
+        run: cargo test --test real-tmux --locked --offline -- --ignored
 
   deny:
     name: deny

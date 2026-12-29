@@ -38,7 +38,7 @@ use crate::config::Config;
 use crate::log;
 use crate::registry::{self, Worker};
 use crate::term::{Key, Terminal};
-use crate::tmux::{self, Tmux};
+use crate::tmux::Tmux;
 use crate::tui::{self, Action, App, Screen};
 use crate::util::{now_secs, sanitize_terminal_text};
 use crate::worker::{self, SpawnRequest};
@@ -725,7 +725,7 @@ fn handle_action(
                 ));
                 return ActionFlow::Continue;
             }
-            if tmux::inside_tmux() {
+            if target.holds_client() {
                 match target.switch_client(&session) {
                     Ok(()) => return ActionFlow::Quit,
                     Err(e) => {

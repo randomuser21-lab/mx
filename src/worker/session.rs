@@ -47,8 +47,11 @@ pub(crate) fn start_session(
     envs: &[(String, String)],
     agent: &Worker,
 ) -> Result<(), String> {
-    if let Err(e) = tmux.new_session(session, dir.to_str().unwrap_or(""), command, envs) {
-        // A pane shell reports a missing binary as "command not found: claude",
+    // Private to mx: an oversized launch waits here for the pane to read it.
+    let script_dir = crate::util::project_state_dir(root).join("launch");
+    let dir = dir.to_str().unwrap_or("");
+    if let Err(e) = tmux.new_session(session, dir, command, envs, &script_dir) {
+        // A pane shell reports a missing binary as "sh: 1: claude: not found",
         // which names neither the harness nor what is installed. Turn that one
         // case into the mx-level error `mx doctor` already knows how to state.
         let available: Vec<String> = cfg.enabled_harnesses().map(|h| h.name.clone()).collect();

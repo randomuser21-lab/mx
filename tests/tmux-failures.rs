@@ -263,8 +263,8 @@ fn a_refused_buffer_cleanup_does_not_undo_the_send() {
     );
 }
 
-/// Inside tmux, `open` switches the current client instead of attaching. A
-/// refused switch leaves the human where they were, so it must be an error.
+/// Inside the worker's own tmux server, `open` switches the current client
+/// instead of attaching. A refused switch leaves the human where they were, so it must be an error.
 #[test]
 fn a_refused_switch_is_an_error_not_a_silent_stay() {
     let p = Project::new("tmuxfail-switch");
@@ -274,7 +274,8 @@ fn a_refused_switch_is_an_error_not_a_silent_stay() {
         &["worker", "open", "target"],
         &[
             ("MX_FAKE_SWITCH_CLIENT_FAIL", "1"),
-            ("TMUX", "/tmp/fake,1,0"),
+            ("TMUX_TMPDIR", ""),
+            ("TMUX", &client_of(&p, "target")),
         ],
     );
     assert!(!ok, "a refused switch must not read as entered: {out}{err}");

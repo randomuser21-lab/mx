@@ -285,12 +285,12 @@ fn preflight_restart_launch(
     // Modeled for the same reason the plan is: building the command
     // must happen here, while a failure still leaves the harness up.
     let resume_command = !fresh && !harness.resume_args.is_empty();
-    let _command = if resume_command {
+    let command = if resume_command {
         harness.build_resume_command(&vars)
     } else {
         harness.build_command(&vars)
     };
-    let _envs = build_envs(
+    let envs = build_envs(
         name,
         &session,
         &orchestrator,
@@ -300,7 +300,7 @@ fn preflight_restart_launch(
         &brief_text,
         &tmux.socket,
     );
-    Ok(())
+    crate::tmux::check_launch_size(&command, &envs)
 }
 
 /// Recreate a worker from its saved record, without touching a live session.

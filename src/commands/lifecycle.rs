@@ -6,7 +6,7 @@ use super::caller::caller_name;
 use super::named_in;
 use crate::config::Config;
 use crate::registry::{self, Worker};
-use crate::tmux::{self, Tmux};
+use crate::tmux::Tmux;
 use crate::util;
 use crate::worker;
 use std::collections::HashSet;
@@ -135,13 +135,20 @@ pub(crate) fn cmd_back(cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32
             "no orchestrator session known; pass one explicitly: mx back SESSION".to_string(),
         );
     }
-    if !tmux.has_session(&target) {
-        return Err(format!(
-            "orchestrator session `{}` is not running",
-            util::display_safe(&target, false)
-        ));
-    }
-    enter_session(&target, tmux)?;
+    // The orchestrator is the user's own session, usually on the user's own
+    // server: the project's first, then the one this terminal is on, then the
+    // default one (a worker's pane is on neither).
+    let server = std::iter::once(tmux.clone())
+        .chain(Tmux::of_client())
+        .chain([Tmux::new("default")])
+        .find(|server| server.has_session(&target))
+        .ok_or_else(|| {
+            format!(
+                "orchestrator session `{}` is not running",
+                util::display_safe(&target, false)
+            )
+        })?;
+    enter_session(&target, &server)?;
     Ok(0)
 }
 
@@ -586,7 +593,7 @@ pub(crate) fn enter_agent(agent: &Worker, _cfg: &Config, _tmux: &Tmux) -> Result
 }
 
 fn enter_session(session: &str, tmux: &Tmux) -> Result<(), String> {
-    if tmux::inside_tmux() {
+    if tmux.holds_client() {
         tmux.switch_client(session)?;
     } else {
         tmux.attach(session)?;

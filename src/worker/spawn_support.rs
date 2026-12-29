@@ -112,14 +112,15 @@ pub(crate) fn missing_harness_hint(
     root: &Path,
     available: &[String],
 ) -> Option<String> {
-    if !error.contains("command not found") {
-        return None;
-    }
     // The shell names the expanded command spawn actually ran, as one word:
     // match that whole string, so a spaced path or embedded args converge
     // with `doctor` instead of matching on a first token spawn never runs.
     let binary = harness_binary(harness, root)?;
-    if !error.contains(&binary) {
+    // dash writes `sh: 1: claude: not found`, the other shells
+    // `command not found` before or after the name.
+    let missing = error.contains(&format!(" {binary}: not found"))
+        || (error.contains("command not found") && error.contains(&binary));
+    if !missing {
         return None;
     }
     let available = if available.is_empty() {
@@ -469,6 +470,9 @@ mod tests {
         // A different failure keeps its raw text: only the missing-binary case
         // is rewritten.
         assert!(missing_harness_hint("pane died", harness, root, &available).is_none());
+        // dash, which `/bin/sh` is on Debian.
+        let dash = "harness exited immediately in `mx-agent-1`: /bin/sh: 1: claude: not found";
+        assert!(missing_harness_hint(dash, harness, root, &available).is_some());
         // A shell that names another command is not this harness.
         let other = "zsh:1: command not found: codex";
         assert!(missing_harness_hint(other, harness, root, &available).is_none());

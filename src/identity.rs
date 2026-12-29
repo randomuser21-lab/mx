@@ -154,19 +154,25 @@ pub(crate) enum Caller {
     /// Worker resolved by its pane, or (via `EnvFallback`) by a no-tty env
     /// name that a record backs.
     Worker { name: String, via: CallerVia },
-    /// Controlling tty present, no pane matches: a plain human terminal,
-    /// the dashboard. The environment is ignored even if it names a worker.
+    /// Controlling tty present, and it is no worker's pane: a plain human
+    /// terminal, the user's own tmux session, the dashboard. The environment
+    /// is ignored even if it names a worker.
     Orchestrator,
-    /// The controlling tty matches a tmux pane, but no record carries that
-    /// session (record deleted, registry unreadable). Positive proof of
-    /// belonging to a worker pane, with no invocable name: restricted to
-    /// nothing, never the orchestrator (ID-03).
+    /// A worker, but none of this project's: the controlling tty is a pane
+    /// that shows it belongs to mx (see `is_worker_pane`) and no record here
+    /// carries its session (record deleted, registry unreadable, `--root` on
+    /// another project). It has no name here, so it is restricted to nothing
+    /// and never the orchestrator (ID-03).
+    ///
+    /// `tty` is empty when there is no controlling tty and the environment
+    /// names a worker of another project; `session` is then that name.
     ///
     /// Also the fail-closed form when tmux enumeration itself fails (socket
-    /// dir absent or unreadable under a trapped `TMPDIR`, `tmux` missing or
-    /// failing): no pane could be identified at all, so `session` is empty.
-    /// A failed enumeration is never `Orchestrator` - that would turn
-    /// "could not look" into `all()` for a worker pane that hid its server.
+    /// dir unreadable, `tmux` missing or failing): no pane could be identified
+    /// at all, so `session` is empty. A failed enumeration is never
+    /// `Orchestrator` - that would turn "could not look" into `all()` for a
+    /// worker pane that hid its server. A socket dir that does not exist is
+    /// not a failure: no tmux server has run since the last reboot.
     PaneWithoutRecord { tty: String, session: String },
     /// No controlling tty. `env_name` is a *claimed* name
     /// (`MX_AGENT`, else `MX_WORKER`), not yet a resolved worker: it only
@@ -236,6 +242,10 @@ impl Caller {
                 "cannot spawn: this process's tmux pane could not be identified (tmux enumeration failed, tty `{}`); it cannot spawn a worker",
                 display_safe(tty, false)
             )),
+            Caller::PaneWithoutRecord { tty, session } if tty.is_empty() => Err(format!(
+                "cannot spawn: this process belongs to worker `{}` of another project; it cannot spawn a worker here",
+                display_safe(session, false)
+            )),
             Caller::PaneWithoutRecord { tty, session } => Err(format!(
                 "cannot spawn: this process runs on tmux pane `{}` (tty `{}`) but no worker record exists for that session; it cannot spawn a worker",
                 display_safe(session, false),
@@ -251,17 +261,23 @@ impl Caller {
 
 /// Resolve the caller of this process (SPEC-02 §3). The first pane whose
 /// tty matches the controlling tty decides: a record for its session makes
-/// a pane worker, no record makes [`Caller::PaneWithoutRecord`] and stops
-/// (never a fall-through to the environment or to the orchestrator), and
-/// no pane match at all *after a completed enumeration* makes the
-/// orchestrator (the plain human terminal). A failed enumeration - socket
-/// dir unreadable, `tmux` missing or failing - makes the restricted
-/// `PaneWithoutRecord { session: "" }` instead: "could not look" must not
-/// read as "looked, and no pane is mine". Only a process with no
-/// controlling tty consults the environment, and then only as a claim.
+/// a pane worker, a worker pane with no record makes
+/// [`Caller::PaneWithoutRecord`] and stops (never a fall-through to the
+/// environment or to the orchestrator), and the user's own pane, or no pane
+/// match at all *after a completed enumeration*, makes the orchestrator. A
+/// failed enumeration - socket dir unreadable, `tmux` missing or failing -
+/// makes the restricted `PaneWithoutRecord { session: "" }` instead: "could
+/// not look" must not read as "looked, and no pane is mine". Only a process
+/// with no controlling tty consults the environment, and then only as a claim.
 pub(crate) fn resolve_caller(root: &Path) -> Caller {
-    if let Some(tty) = controlling_tty() {
-        return match caller_from_pane_tty(root, &tty) {
+    resolve_caller_on(root, &caller_ttys())
+}
+
+/// [`resolve_caller`] for a process on `ttys` (see [`caller_ttys`]).
+fn resolve_caller_on(root: &Path, ttys: &[String]) -> Caller {
+    if let Some(tty) = ttys.first() {
+        let tty = tty.clone();
+        return match caller_from_pane_ttys(root, ttys) {
             PaneLookup::Worker(name) => Caller::Worker {
                 name,
                 via: CallerVia::Pane,
@@ -277,21 +293,41 @@ pub(crate) fn resolve_caller(root: &Path) -> Caller {
             PaneLookup::NoMatch => Caller::Orchestrator,
         };
     }
-    Caller::NoTty {
-        env_name: env_nonempty("MX_AGENT").or_else(|| env_nonempty("MX_WORKER")),
+    let env_name = env_nonempty("MX_AGENT").or_else(|| env_nonempty("MX_WORKER"));
+    match env_name {
+        // The name is a worker of the project in `MX_PROJECT`. A record of the
+        // same name in `root` is another worker.
+        Some(session) if !crate::util::env_describes_project(root) => Caller::PaneWithoutRecord {
+            tty: String::new(),
+            session,
+        },
+        env_name => Caller::NoTty { env_name },
     }
 }
 
 /// Legacy claimed-name view of [`resolve_caller`], kept for consumers not
-/// yet migrated to `Caller` (the self-kill guard, message append): a pane
-/// worker or a no-tty claimed name, else `None`. New lineage
-/// code must use `resolve_caller`: this wrapper cannot tell a pane without
-/// a record from the orchestrator.
+/// yet migrated to `Caller` (the self-kill guard, message append).
+///
+/// `None` is the user (or an orchestrator mx did not start), and an
+/// unidentified pane whose environment names nobody. Every worker is `Some`:
+/// its name when it is this project's, otherwise a label that no record can
+/// carry (`check_name` refuses the parentheses), so a worker of another
+/// project never passes for the user or for its namesake here.
 pub(crate) fn caller_identity(root: &Path) -> Option<String> {
-    match resolve_caller(root) {
+    identity_of(resolve_caller(root), root)
+}
+
+fn identity_of(caller: Caller, root: &Path) -> Option<String> {
+    match caller {
         Caller::Worker { name, .. } => Some(name),
         Caller::NoTty { env_name } => env_name,
-        Caller::Orchestrator | Caller::PaneWithoutRecord { .. } => None,
+        Caller::Orchestrator => None,
+        Caller::PaneWithoutRecord { session, .. } if session.is_empty() => {
+            env_nonempty("MX_WORKER").filter(|_| crate::util::env_describes_project(root))
+        }
+        Caller::PaneWithoutRecord { session, .. } => {
+            Some(format!("{session} (no record in this project)"))
+        }
     }
 }
 
@@ -302,11 +338,12 @@ pub(crate) fn env_nonempty(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Total pane resolution for one controlling tty: the first pane (on the
+/// Total pane resolution for the caller's ttys: the first pane (on the
 /// `MX_TMUX_SOCKET` server first, then on every server in the socket dir)
-/// whose tty matches decides, record or no record. `NoMatch` is only for a
-/// completed enumeration with no matching pane; any enumeration failure is
-/// `EnumerationFailed` (first reason kept), never silently dropped.
+/// whose tty matches decides, record or no record. `NoMatch` is a pane that
+/// is not a worker's, or a completed enumeration with no matching pane; any
+/// enumeration failure is `EnumerationFailed` (first reason kept), never
+/// silently dropped.
 enum PaneLookup {
     Worker(String),
     WithoutRecord(String),
@@ -330,20 +367,36 @@ fn warn_enumeration_failed_once(reason: &str) {
     }
 }
 
-fn caller_from_pane_tty(root: &Path, tty: &str) -> PaneLookup {
+/// Whether a pane no record of this project carries is a worker's: it sits on
+/// a server mx created, its session has the project's worker prefix, or
+/// `MX_WORKER` is set in its session or in this process. Without such
+/// evidence it is the user's own tmux, which is where an orchestrator runs.
+fn is_worker_pane(root: &Path, server: &Tmux, session: &str) -> bool {
+    if crate::config::is_project_socket(&server.socket) || env_nonempty("MX_WORKER").is_some() {
+        return true;
+    }
+    let prefix = Config::load(root)
+        .unwrap_or_default()
+        .general
+        .session_prefix;
+    (!prefix.is_empty() && session.starts_with(&prefix))
+        || server.session_env_has(session, "MX_WORKER")
+}
+
+fn caller_from_pane_ttys(root: &Path, ttys: &[String]) -> PaneLookup {
     // Fast path: `MX_TMUX_SOCKET` only picks which server to ask; the caller is
     // matched by its controlling tty, never by the `TMUX_PANE` it exports. A
     // worker could otherwise read `list-panes -a`, point `TMUX_PANE` at a
     // sibling's pane and borrow that sibling's identity. The controlling tty is
     // the durable link a process cannot fake, so
     // a pane is trusted only when its tty is the caller's own. No match falls
-    // through to the slow path below, but a match without a record is final:
-    // the caller runs on a worker pane, so it is never the orchestrator.
+    // through to the slow path below, but a match is final, with a record or
+    // without: a tty belongs to one pane.
     //
-    // Enumeration failures are accumulated, not swallowed: a trapped
-    // `TMPDIR` (absent/unreadable socket dir), a `PATH` without `tmux`, or
-    // a wedged server all used to read as "no match" and resolve to the
-    // orchestrator (`all()`). Only a match short-circuits - it is positive
+    // Enumeration failures are accumulated, not swallowed: an unreadable
+    // socket dir, a `PATH` without `tmux`, or a wedged server all used to read
+    // as "no match" and resolve to the orchestrator (`all()`). Only a match
+    // short-circuits - it is positive
     // proof of the caller's pane - every other outcome keeps the first
     // failure reason and fails closed.
     let mut failure: Option<String> = None;
@@ -352,19 +405,24 @@ fn caller_from_pane_tty(root: &Path, tty: &str) -> PaneLookup {
             failure = Some(reason);
         }
     };
-    let scan = |panes: &[(String, String)]| {
-        panes
-            .iter()
-            .find(|(pane_tty, _)| pane_tty == tty)
-            .map(|(_, session)| match worker_for_session(root, session) {
-                Some(name) => PaneLookup::Worker(name),
-                None => PaneLookup::WithoutRecord(session.clone()),
-            })
+    let scan = |server: &Tmux, panes: &[(String, String)]| {
+        ttys.iter()
+            .find_map(|tty| panes.iter().find(|(pane_tty, _)| pane_tty == tty))
+            .map(
+                |(_, session)| match worker_for_session(root, &server.socket, session) {
+                    Some(name) => PaneLookup::Worker(name),
+                    None if is_worker_pane(root, server, session) => {
+                        PaneLookup::WithoutRecord(session.clone())
+                    }
+                    None => PaneLookup::NoMatch,
+                },
+            )
     };
     if let Some(socket) = env_nonempty("MX_TMUX_SOCKET") {
-        match Tmux::new(&socket).pane_ttys_state() {
+        let server = Tmux::new(&socket);
+        match server.pane_ttys_state() {
             Ok(panes) => {
-                if let Some(found) = scan(&panes) {
+                if let Some(found) = scan(&server, &panes) {
                     return found;
                 }
             }
@@ -377,6 +435,8 @@ fn caller_from_pane_tty(root: &Path, tty: &str) -> PaneLookup {
     }
     let dir = crate::util::socket_dir();
     match std::fs::read_dir(&dir) {
+        // tmux creates it with its first server, and a reboot empties /tmp.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => note_failure(format!(
             "cannot list tmux socket dir `{}`: {}",
             display_safe(&dir.to_string_lossy(), false),
@@ -402,9 +462,10 @@ fn caller_from_pane_tty(root: &Path, tty: &str) -> PaneLookup {
                     ));
                     continue;
                 };
-                match Tmux::new(&socket).pane_ttys_state() {
+                let server = Tmux::new(&socket);
+                match server.pane_ttys_state() {
                     Ok(panes) => {
-                        if let Some(found) = scan(&panes) {
+                        if let Some(found) = scan(&server, &panes) {
                             return found;
                         }
                     }
@@ -423,44 +484,58 @@ fn caller_from_pane_tty(root: &Path, tty: &str) -> PaneLookup {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn caller_from_pane_or_tty(root: &Path) -> Option<String> {
-    controlling_tty()?;
-    match resolve_caller(root) {
-        Caller::Worker { name, .. } => Some(name),
-        _ => None,
-    }
-}
-
-pub(crate) fn worker_for_session(root: &Path, session: &str) -> Option<String> {
+/// The worker on `session` of the server `socket`. Every project has its own
+/// server, so the session name alone also matches another project's worker.
+fn worker_for_session(root: &Path, socket: &str, session: &str) -> Option<String> {
     crate::registry::list(root)
         .ok()?
         .into_iter()
-        .find(|w| *w.session == *session)
+        .find(|w| *w.session == *session && socket_ref(w) == socket)
         .map(|w| w.name.to_string())
 }
 
-/// The pty this process is attached to, from `/proc/self/stat`.
+/// The ptys this process runs on, nearest first: its controlling terminal,
+/// then those of its ancestors. Empty without a controlling terminal.
+///
+/// The ancestors matter to a harness that runs its commands on a pty of its
+/// own: that pty is no tmux pane, but the harness above it is on one. The walk
+/// cannot leave the pane, because a tmux server is a daemon child of init.
+fn caller_ttys() -> Vec<String> {
+    let mut ttys: Vec<String> = Vec::new();
+    let mut pid = "self".to_string();
+    // A bound against a `/proc` that changes under the walk.
+    for _ in 0..64 {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let Some((parent, tty)) = parse_stat(&stat) else {
+            break;
+        };
+        match tty {
+            Some(tty) if !ttys.contains(&tty) => ttys.push(tty),
+            None if ttys.is_empty() => break,
+            _ => {}
+        }
+        if parent <= 1 {
+            break;
+        }
+        pid = parent.to_string();
+    }
+    ttys
+}
+
+/// The parent pid and the controlling pty in one `/proc/<pid>/stat` line.
 ///
 /// Field 7 is the controlling terminal's device number in Linux `dev_t`
 /// encoding. Only a Unix98 pty (`/dev/pts/N`, major 136) can be a tmux pane;
 /// a process with no controlling terminal reports 0.
-pub(crate) fn controlling_tty() -> Option<String> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+fn parse_stat(stat: &str) -> Option<(u32, Option<String>)> {
     // The comm field is parenthesised and may contain spaces or `)`, so the
     // fields after it start only at the last `) `.
-    let rest = stat.rsplit_once(") ")?.1;
-    let tty_nr: u32 = rest.split_whitespace().nth(4)?.parse().ok()?;
-    if tty_nr == 0 {
-        return None;
-    }
+    let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    let tty_nr: u32 = fields.nth(2)?.parse().ok()?;
     let major = (tty_nr >> 8) & 0xfff;
     let minor = (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00);
-    if major == 136 {
-        Some(format!("/dev/pts/{minor}"))
-    } else {
-        None
-    }
+    Some((parent, (major == 136).then(|| format!("/dev/pts/{minor}"))))
 }
 
 /// Work out the parent of a worker that did not name one explicitly.
@@ -692,68 +767,132 @@ mod tests {
         assert_ne!(session_slug("café", 36), session_slug("日本", 36));
     }
 
+    /// A project root and a fake `tmux` whose servers are files: `serve` sets
+    /// the `list-panes` answer of one socket, any other server is not running.
+    /// `HOME` and the state home are private, and the environment is restored
+    /// on drop.
+    struct Servers {
+        root: crate::util::TempRoot,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    const TTY: &str = "/dev/pts/424242";
+
+    impl Servers {
+        fn new(tag: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let guard = env_guard();
+            let root = crate::util::TempRoot::new(tag);
+            let dir: &Path = root.as_ref();
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(dir.join("home")).unwrap();
+            let fake = bin.join("tmux");
+            std::fs::write(
+                &fake,
+                format!(
+                    "#!/bin/sh\nsocket=$2; shift 3\ncase \"$1\" in\n  list-panes) cat '{0}'/panes-\"$socket\" 2>/dev/null && exit 0\n    echo 'no server running on x' >&2; exit 1 ;;\n  show-environment) cat '{0}'/env-\"$socket\" 2>/dev/null ;;\nesac\n",
+                    dir.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
+            let mut servers = Servers {
+                root,
+                saved: Vec::new(),
+                _guard: guard,
+            };
+            let base = servers.dir().to_path_buf();
+            servers.set("PATH", Some(path.as_ref()));
+            servers.set("TMUX_TMPDIR", Some(base.as_os_str()));
+            servers.set("HOME", Some(base.join("home").as_os_str()));
+            servers.set("XDG_CONFIG_HOME", None);
+            servers.set("MX_STATE_HOME", Some(base.join("state").as_os_str()));
+            for key in ["MX_AGENT", "MX_WORKER", "MX_PROJECT", "MX_TMUX_SOCKET"] {
+                servers.set(key, None);
+            }
+            servers
+        }
+
+        fn dir(&self) -> &Path {
+            self.root.as_ref()
+        }
+
+        fn set(&mut self, key: &'static str, value: Option<&std::ffi::OsStr>) {
+            self.saved.push((key, env::var_os(key)));
+            match value {
+                Some(value) => env::set_var(key, value),
+                None => env::remove_var(key),
+            }
+        }
+
+        fn serve(&self, socket: &str, panes: &str) {
+            let dir = crate::util::socket_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(socket), "").unwrap();
+            std::fs::write(self.dir().join(format!("panes-{socket}")), panes).unwrap();
+        }
+
+        fn caller(&self, tty: &str) -> Caller {
+            resolve_caller_on(self.dir(), &[tty.to_string()])
+        }
+    }
+
+    impl Drop for Servers {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..).rev() {
+                match value {
+                    Some(value) => env::set_var(key, value),
+                    None => env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// Save a worker of the project `root`, on its default session.
+    fn record(root: &Path, name: &str, socket: &str) {
+        let worker = crate::worker::build_record(
+            &crate::worker::SpawnRequest::default(),
+            name,
+            "claude",
+            "x",
+            root,
+            &format!("mx-{name}"),
+            "",
+            "",
+            0,
+            socket,
+            "",
+            1,
+        );
+        crate::registry::save(root, &worker).unwrap();
+    }
+
+    fn pane_worker(name: &str) -> Caller {
+        Caller::Worker {
+            name: name.to_string(),
+            via: CallerVia::Pane,
+        }
+    }
+
     /// The slow path (no `MX_TMUX_SOCKET`) walks every socket in the user's
     /// socket dir and matches the caller by its controlling tty. This is the
-    /// durable link a restricted worker cannot forge. It only runs when the
-    /// process has a controlling pty, so a tty-less runner skips rather than
-    /// fails.
+    /// durable link a restricted worker cannot forge.
     #[test]
     fn the_slow_path_matches_the_callers_tty_across_socket_dirs() {
-        use std::os::unix::fs::PermissionsExt;
-        let _guard = env_guard();
-
-        let Some(tty) = controlling_tty() else {
-            return;
-        };
-
-        let root = std::env::temp_dir().join(format!("mx-ident-slow-{}", random_id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
-        std::fs::write(
-            root.join(".mx/workers/lead.json"),
-            r#"{"name":"lead","harness":"omp","task":"x","dir":"/tmp","session":"mx-lead","created":1,"updated":1,"status":"running","orchestrator":"","parent":"","depth":0,"socket":""}"#,
-        )
-        .unwrap();
-
-        // Drop a socket file into the real socket dir so the slow path has an
-        // entry to probe. The fake tmux answers for every socket, so the first
-        // entry resolves.
-        let sock_dir = crate::util::socket_dir();
-        std::fs::create_dir_all(&sock_dir).unwrap();
-        let sock = sock_dir.join(format!("mx-slow-{}", random_id()));
-        std::fs::write(&sock, "").unwrap();
-
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let fake = bin.join("tmux");
-        let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"-L\" ]; then shift 2; fi\ncase \"$1\" in\n  list-panes) printf '%s %s\\n' '{tty}' 'mx-lead'; exit 0 ;;\n  *) exit 0 ;;\nesac\n"
-        );
-        std::fs::write(&fake, script).unwrap();
-        let mut perms = std::fs::metadata(&fake).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake, perms).unwrap();
-
-        let saved_path = env::var_os("PATH");
-        env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                saved_path
-                    .clone()
-                    .map_or_default(|p| p.to_string_lossy().into_owned())
-            ),
-        );
-        env::remove_var("MX_TMUX_SOCKET");
-
-        let got = caller_from_pane_or_tty(&root);
+        let servers = Servers::new("ident-slow");
+        servers.serve("default", "/dev/pts/1 work\n");
+        servers.serve("mx-p-0123abcd", &format!("{TTY} mx-lead\n"));
+        record(servers.dir(), "lead", "mx-p-0123abcd");
+        assert_eq!(servers.caller(TTY), pane_worker("lead"));
 
         // Same pane, record deleted: the total resolution is the sentinel,
-        // not `None`/orchestrator and not a fall-through to the slow path
-        // or the environment (ID-03).
-        std::fs::remove_file(root.join(".mx/workers/lead.json")).unwrap();
-        let without = resolve_caller(&root);
+        // not `None`/orchestrator and not a fall-through to the environment
+        // (ID-03).
+        crate::registry::remove(servers.dir(), "lead").unwrap();
+        let without = servers.caller(TTY);
         assert!(
             matches!(&without, Caller::PaneWithoutRecord { session, .. } if session == "mx-lead"),
             "a matched pane with no record must resolve to PaneWithoutRecord: {without:?}"
@@ -763,82 +902,130 @@ mod tests {
             None,
             "the sentinel claims no invocable name"
         );
+    }
 
-        env::remove_var("MX_TMUX_SOCKET");
-        match saved_path {
-            Some(p) => env::set_var("PATH", p),
-            None => env::remove_var("PATH"),
-        }
-        let _ = std::fs::remove_file(&sock);
-        let _ = std::fs::remove_dir_all(&root);
+    /// P0-05: the user's own tmux session is where mx is run from. A pane with
+    /// no record is a worker's only when something says so.
+    #[test]
+    fn the_users_own_pane_is_not_an_orphan_worker() {
+        let mut servers = Servers::new("ident-own");
+        servers.serve("default", &format!("{TTY} main\n"));
+        assert_eq!(servers.caller(TTY), Caller::Orchestrator);
+        assert_eq!(identity_of(servers.caller(TTY), servers.dir()), None);
 
+        let orphan = |servers: &Servers, tty: &str, why: &str| {
+            let caller = servers.caller(tty);
+            assert!(
+                matches!(&caller, Caller::PaneWithoutRecord { .. }),
+                "{why}: {caller:?}"
+            );
+            assert!(caller.spawn_parent(servers.dir()).is_err(), "{why}");
+        };
+        servers.serve("default", &format!("{TTY} mx-gone\n"));
+        orphan(&servers, TTY, "the worker prefix");
+        servers.serve("default", &format!("{TTY} main\n"));
+        std::fs::write(servers.dir().join("env-default"), "MX_WORKER=gone\n").unwrap();
+        orphan(&servers, TTY, "MX_WORKER in the session");
+        std::fs::remove_file(servers.dir().join("env-default")).unwrap();
+        servers.set("MX_WORKER", Some("gone".as_ref()));
+        orphan(&servers, TTY, "MX_WORKER in the process");
+        servers.set("MX_WORKER", None);
+        servers.serve("mx-p-0123abcd", "/dev/pts/7 main\n");
+        orphan(&servers, "/dev/pts/7", "a project server");
+    }
+
+    /// P1-26: every project has a `mx-tests` session on its own server, and a
+    /// `--root` on another project must not turn a worker into its namesake.
+    #[test]
+    fn a_worker_is_not_its_namesake_in_another_project() {
+        let mut servers = Servers::new("ident-namesake");
+        let other = servers.dir().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        servers.serve("mx-a-0123abcd", &format!("{TTY} mx-tests\n"));
+        record(servers.dir(), "tests", "mx-a-0123abcd");
+        record(&other, "tests", "mx-b-0123abcd");
+        let tty = [TTY.to_string()];
+        assert_eq!(servers.caller(TTY), pane_worker("tests"));
+        let foreign = resolve_caller_on(&other, &tty);
+        assert!(
+            matches!(&foreign, Caller::PaneWithoutRecord { .. }),
+            "{foreign:?}"
+        );
+        let label = identity_of(foreign, &other).expect("a worker is never the user");
+        assert!(check_name(&label).is_err(), "{label} could be a record");
+
+        // The same without a terminal, where only the environment speaks.
+        let own = servers.dir().to_path_buf();
+        servers.set("MX_AGENT", Some("tests".as_ref()));
+        servers.set("MX_PROJECT", Some(own.as_os_str()));
+        servers.set("MX_TMUX_SOCKET", Some("mx-a-0123abcd".as_ref()));
         assert_eq!(
-            got.as_deref(),
-            Some("lead"),
-            "the slow path resolves the caller by its controlling tty"
+            resolve_caller_on(&own, &[]).effective_worker_name(&own),
+            Some("tests".to_string())
+        );
+        let foreign = resolve_caller_on(&other, &[]);
+        assert_eq!(foreign.effective_worker_name(&other), None);
+        assert!(foreign.spawn_parent(&other).is_err());
+
+        // And the server mx talks to is the one of the project it was given.
+        let cfg = Config::default();
+        assert_eq!(crate::config::socket_for(&cfg, &own, None), "mx-a-0123abcd");
+        assert_ne!(
+            crate::config::socket_for(&cfg, &other, None),
+            "mx-a-0123abcd"
         );
     }
 
+    /// A harness that runs commands on its own pty is still on its pane.
+    #[test]
+    fn a_nested_pty_resolves_through_its_ancestors() {
+        let servers = Servers::new("ident-nested");
+        servers.serve("mx-p-0123abcd", &format!("{TTY} mx-lead\n"));
+        record(servers.dir(), "lead", "mx-p-0123abcd");
+        let ttys = ["/dev/pts/9".to_string(), TTY.to_string()];
+        assert_eq!(resolve_caller_on(servers.dir(), &ttys), pane_worker("lead"));
+        assert_eq!(
+            parse_stat("12 (a) b) S 34 12 12 34821 12 0 0"),
+            Some((34, Some("/dev/pts/5".to_string())))
+        );
+        assert_eq!(parse_stat("12 (sh) S 1 12 12 0 -1 0"), Some((1, None)));
+    }
+
     /// T1 fail-open regression: a failed tmux enumeration is not "no pane
-    /// matches". Red on the base by code reading: `caller_from_pane_tty`
-    /// returned `PaneLookup::NoMatch` when the socket dir could not be read
-    /// (absent, or under a trapped `TMPDIR` that is a plain file) and when
-    /// every `pane_ttys()` probe failed (no `tmux` on `PATH`), and
-    /// `NoMatch` becomes `Caller::Orchestrator` (`all()`). The lookup takes
-    /// the tty as a parameter, so no controlling tty is needed here.
+    /// matches", which becomes `Caller::Orchestrator`. A socket dir that does
+    /// not exist is not a failure: tmux creates it with its first server, so
+    /// mx used to refuse every spawn after a reboot (P0-05).
     #[test]
     fn enumeration_failure_is_not_a_no_match_pane_lookup() {
-        let _guard = env_guard();
+        let mut servers = Servers::new("ident-enum");
+        let ttys = [TTY.to_string()];
+        assert!(
+            !crate::util::socket_dir().exists(),
+            "the fixture must start without a socket dir"
+        );
+        assert!(
+            matches!(
+                caller_from_pane_ttys(servers.dir(), &ttys),
+                PaneLookup::NoMatch
+            ),
+            "an absent socket dir means no tmux server"
+        );
 
-        let root = std::env::temp_dir().join(format!("mx-ident-enum-{}", random_id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
-        let tty = "/dev/pts/424242";
-        let saved_tmpdir = env::var_os("TMPDIR");
-        let saved_path = env::var_os("PATH");
-        let saved_socket = env::var_os("MX_TMUX_SOCKET");
+        // The socket dir path cannot be a directory.
+        let file = servers.dir().join("tmpdir-file");
+        std::fs::write(&file, "x").unwrap();
+        servers.set("TMUX_TMPDIR", Some(file.as_os_str()));
+        let unreadable = caller_from_pane_ttys(servers.dir(), &ttys);
 
-        // (a) Socket dir absent: TMPDIR points at a missing directory.
-        env::set_var("TMPDIR", root.join("missing-tmpdir"));
-        env::remove_var("MX_TMUX_SOCKET");
-        let absent = caller_from_pane_tty(&root, tty);
-
-        // (b) Trapped TMPDIR: the socket dir path is a plain file.
-        let file_tmp = root.join("tmpdir-file");
-        std::fs::write(&file_tmp, "x").unwrap();
-        env::set_var("TMPDIR", &file_tmp);
-        let file_dir = caller_from_pane_tty(&root, tty);
-
-        // (c) PATH without tmux: a socket dir with one entry whose probe
-        // cannot even spawn `tmux`.
-        let empty_bin = root.join("empty-bin");
-        std::fs::create_dir_all(&empty_bin).unwrap();
-        let real_tmp = root.join("real-tmp");
-        std::fs::create_dir_all(&real_tmp).unwrap();
-        env::set_var("TMPDIR", &real_tmp);
-        let sock_dir = crate::util::socket_dir();
-        std::fs::create_dir_all(&sock_dir).unwrap();
-        std::fs::write(sock_dir.join("fake-sock"), "").unwrap();
-        env::set_var("PATH", &empty_bin);
-        let no_tmux = caller_from_pane_tty(&root, tty);
-
-        match saved_tmpdir {
-            Some(v) => env::set_var("TMPDIR", v),
-            None => env::remove_var("TMPDIR"),
-        }
-        match saved_path {
-            Some(v) => env::set_var("PATH", v),
-            None => env::remove_var("PATH"),
-        }
-        match saved_socket {
-            Some(v) => env::set_var("MX_TMUX_SOCKET", v),
-            None => env::remove_var("MX_TMUX_SOCKET"),
-        }
-        let _ = std::fs::remove_dir_all(&root);
+        // A socket to probe and no `tmux` to probe it with.
+        let base = servers.dir().to_path_buf();
+        servers.set("TMUX_TMPDIR", Some(base.as_os_str()));
+        servers.serve("default", "");
+        servers.set("PATH", Some(base.join("empty-bin").as_os_str()));
+        let no_tmux = caller_from_pane_ttys(servers.dir(), &ttys);
 
         for (lookup, what) in [
-            (&absent, "an absent socket dir"),
-            (&file_dir, "a trapped socket dir"),
+            (&unreadable, "an unreadable socket dir"),
             (&no_tmux, "a PATH without tmux"),
         ] {
             assert!(
@@ -849,80 +1036,18 @@ mod tests {
     }
 
     /// A worker must not borrow a sibling's identity by exporting the
-    /// sibling's pane: `MX_TMUX_SOCKET` + `TMUX_PANE`
-    /// pointing at a pane whose tty is not the caller's own must not resolve.
-    ///
-    /// The fake `list-panes` reports a pane tty that differs from this test's
-    /// controlling tty, so the fast path finds no match and the slow path (no
-    /// matching socket) yields `None`. Before the fix the fast path trusted the
-    /// env pane and returned the sibling.
+    /// sibling's pane: `MX_TMUX_SOCKET` + `TMUX_PANE` pointing at a pane whose
+    /// tty is not the caller's own must not resolve.
     #[test]
     fn a_spoofed_env_pane_does_not_borrow_a_siblings_identity() {
-        // Serialise the process-global env mutation against any other test.
-        use std::os::unix::fs::PermissionsExt;
-        let _guard = env_guard();
-
-        let root = std::env::temp_dir().join(format!("mx-ident-{}", random_id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".mx/workers")).unwrap();
-        std::fs::write(
-            root.join(".mx/workers/sibling.json"),
-            r#"{"name":"sibling","harness":"omp","task":"x","dir":"/tmp","session":"mx-sibling","created":1,"updated":1,"status":"running","orchestrator":"","parent":"","depth":0,"socket":""}"#,
-        )
-        .unwrap();
-
-        // A pane tty that cannot be this process's controlling tty.
-        let own = controlling_tty();
-        let sibling_tty = if own.as_deref() == Some("/dev/pts/424242") {
-            "/dev/pts/424243"
-        } else {
-            "/dev/pts/424242"
-        };
-
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let fake = bin.join("tmux");
-        let script = format!(
-            r#"#!/bin/sh
-if [ "$1" = "-L" ]; then shift 2; fi
-case "$1" in
-  list-panes) printf '%s %s\n' '{sibling_tty}' 'mx-sibling'; exit 0 ;;
-  display-message) echo 'mx-sibling'; exit 0 ;;
-  *) exit 0 ;;
-esac
-"#
-        );
-        std::fs::write(&fake, script).unwrap();
-        let mut perms = std::fs::metadata(&fake).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake, perms).unwrap();
-
-        let saved_path = env::var("PATH").ok();
-        env::set_var(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                saved_path.clone().unwrap_or_default()
-            ),
-        );
-        env::set_var("MX_TMUX_SOCKET", "shared");
-        env::set_var("TMUX_PANE", "%7");
-
-        let got = caller_from_pane_or_tty(&root);
-
-        env::remove_var("MX_TMUX_SOCKET");
-        env::remove_var("TMUX_PANE");
-        match saved_path {
-            Some(p) => env::set_var("PATH", p),
-            None => env::remove_var("PATH"),
-        }
-        let _ = std::fs::remove_dir_all(&root);
-
-        assert_ne!(
-            got.as_deref(),
-            Some("sibling"),
-            "a spoofed env pane must not resolve to the sibling: {got:?}"
-        );
+        let mut servers = Servers::new("ident-spoof");
+        servers.serve("shared", "/dev/pts/7 mx-sibling\n");
+        record(servers.dir(), "sibling", "shared");
+        servers.set("MX_TMUX_SOCKET", Some("shared".as_ref()));
+        servers.set("TMUX_PANE", Some("%7".as_ref()));
+        // The record is found from its own tty, so the refusal below is about
+        // the tty and not about a fixture nothing reads.
+        assert_eq!(servers.caller("/dev/pts/7"), pane_worker("sibling"));
+        assert_eq!(servers.caller(TTY), Caller::Orchestrator);
     }
 }
