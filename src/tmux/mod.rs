@@ -117,6 +117,10 @@ impl Tmux {
     {
         let child = self
             .base()
+            // Without a UTF-8 locale (cron, a container, `LC_ALL=C`) tmux
+            // prints every tab and non-ASCII byte of its answers as `_`: the
+            // columns of a listing merged, and every worker read as exited.
+            .arg("-u")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

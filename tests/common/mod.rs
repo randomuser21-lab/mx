@@ -105,6 +105,7 @@ while [ $# -ge 2 ]; do
   case $1 in
     -L|-S) socket=$2; shift 2 ;;
     -f) shift 2 ;;
+    -u) shift ;;
     *) break ;;
   esac
 done
