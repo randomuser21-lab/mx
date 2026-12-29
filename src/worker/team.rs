@@ -154,19 +154,23 @@ pub(crate) struct StreamBudget {
 }
 
 impl StreamBudget {
-    /// Read the optional budget fields out of a spec object. Absent, null,
-    /// zero and any other non-positive number mean "no budget": a zero limit
-    /// would deadlock the stream, and a caller that writes one means "unset".
-    /// A present value that is not a number at all is refused: a
-    /// `"max_in_flight": "4"` read as "unset" silently starts the whole team,
-    /// which is exactly the cap the caller asked for.
+    /// Read the optional budget fields out of a spec object. Absent, null and
+    /// zero mean "no budget": a zero limit would deadlock the stream, and a
+    /// caller that writes one means "unset". Any other value that is not a
+    /// whole number is refused: a cap of `"4"` or `4.0` read as "unset" starts
+    /// the whole team, which is what the caller asked mx not to do.
     fn from_json(object: &[(String, crate::registry::Json)]) -> Result<Self, String> {
+        use crate::registry::Json;
         let field = |key: &str| object.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         let number = |key: &str| -> Result<Option<u64>, String> {
             match field(key) {
-                None | Some(crate::registry::Json::Null) => Ok(None),
-                Some(crate::registry::Json::Number(raw)) => Ok(raw.parse().ok().filter(|n| *n > 0)),
-                Some(_) => Err(format!("`{key}` must be a positive integer")),
+                None | Some(Json::Null) => Ok(None),
+                Some(value) => value.as_u64().map(|n| (n > 0).then_some(n)).ok_or_else(|| {
+                    format!(
+                        "`{key}` must be a whole number, 0 or more, not {}",
+                        value.to_json()
+                    )
+                }),
             }
         };
         Ok(StreamBudget {
@@ -430,6 +434,15 @@ mod tests {
                 StreamBudget::from_json(&spec(key, crate::registry::Json::String("4".into())))
                     .expect_err("a string budget must be refused");
             assert!(err.contains(key), "the error must name the field: {err}");
+        }
+        // P1-17: a number that is not a whole one is no better.
+        for raw in ["4.0", "-1", "1e3", "99999999999999999999"] {
+            let err = StreamBudget::from_json(&spec(
+                "max_in_flight",
+                crate::registry::Json::Number(raw.into()),
+            ))
+            .expect_err("a budget must be a whole number");
+            assert!(err.contains("max_in_flight") && err.contains(raw), "{err}");
         }
         // A number is still read, and zero stays "unset" (a zero cap would
         // deadlock the stream).

@@ -280,6 +280,17 @@ pub(crate) fn cmd_deny(root: &Path, args: &[String]) -> Result<i32, String> {
     );
     Ok(0)
 }
+/// The value of a `spawn-team` streaming flag. Zero is refused: in a spec file
+/// it means "not set", and leaving the flag out already says that.
+fn stream_limit(raw: &str, flag: &str, unit: &str) -> Result<u64, String> {
+    raw.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
+        format!(
+            "invalid {flag} `{}`: use a whole number of {unit}, 1 or more, or leave {flag} out",
+            util::display_safe(raw, false)
+        )
+    })
+}
+
 /// Start several workers from one JSON specification.
 ///
 /// The spec is a plain JSON object, so a spec a harness writes can be replayed
@@ -310,35 +321,18 @@ pub(crate) fn cmd_spawn_team(
             }
             "--approve" => approve = Some(true),
             "--no-approve" => approve = Some(false),
-            // `--max-in-flight N` and `--memory-budget MB` are the two knobs
-            // the wave script had and mx lacked: at most N members at once,
-            // and only while their declared memory fits in MB.
             "--max-in-flight" => {
                 let raw = cursor.flag_value("--max-in-flight needs a number of members")?;
-                max_in_flight = Some(raw.parse::<usize>().map_err(|_| {
-                    format!(
-                        "invalid --max-in-flight `{}`: use a whole number of members",
-                        util::display_safe(raw, false)
-                    )
-                })?);
+                let members = stream_limit(raw, "--max-in-flight", "members")?;
+                max_in_flight = Some(usize::try_from(members).unwrap_or(usize::MAX));
             }
             "--memory-budget" => {
                 let raw = cursor.flag_value("--memory-budget needs a number of megabytes")?;
-                memory_budget = Some(raw.parse::<u64>().map_err(|_| {
-                    format!(
-                        "invalid --memory-budget `{}`: use a whole number of megabytes",
-                        util::display_safe(raw, false)
-                    )
-                })?);
+                memory_budget = Some(stream_limit(raw, "--memory-budget", "megabytes")?);
             }
             "--stream-timeout" => {
                 let raw = cursor.flag_value("--stream-timeout needs a number of seconds")?;
-                settle_secs = Some(raw.parse::<u64>().map_err(|_| {
-                    format!(
-                        "invalid --stream-timeout `{}`: use a whole number of seconds",
-                        util::display_safe(raw, false)
-                    )
-                })?);
+                settle_secs = Some(stream_limit(raw, "--stream-timeout", "seconds")?);
             }
             "--file" | "-f" => {
                 file = Some(

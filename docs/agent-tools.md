@@ -109,8 +109,9 @@ may add `harness`, `model` and `memory_mb`; the top-level `harness` is the
 default for members that name none, and the three budget keys
 `max_in_flight`, `memory_budget_mb` and `stream_timeout_secs` are the
 counterparts of `--max-in-flight`, `--memory-budget` and `--stream-timeout`
-(`--stream-timeout` is clamped to 1..86400 seconds). A budget key of the wrong
-type is refused by name.
+(`--stream-timeout` is clamped to 1..86400 seconds). A budget that is not a
+whole number is refused by name; `0` means "not set" in a spec, and the flags
+refuse it.
 A team is at most 12 members; a larger spec is refused before anything starts.
 
 Every member is validated *before* the first tmux session: a bad or repeated

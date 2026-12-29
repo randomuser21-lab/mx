@@ -500,7 +500,14 @@ fn spawn_team_refuses_a_nonsense_budget_flag() {
     write_config(&p.dir);
     let spec = p.dir.join("ok.json");
     fs::write(&spec, r#"{"workers": [{"name": "one", "task": "a"}]}"#).unwrap();
-    for (flag, value) in [("--max-in-flight", "many"), ("--memory-budget", "-1")] {
+    for (flag, value) in [
+        ("--max-in-flight", "many"),
+        ("--memory-budget", "-1"),
+        // Zero means "not set" in a spec, so it cannot mean "one" here.
+        ("--max-in-flight", "0"),
+        ("--memory-budget", "0"),
+        ("--stream-timeout", "0"),
+    ] {
         let (ok, _, err) = p.run(&[
             "worker",
             "spawn-team",

@@ -536,11 +536,10 @@ member that has not settled by then stops the stream, and the members that
 never started are listed in "deferred" instead of blocking forever. A team that
 was never fully started exits 1.
 
-Budget values are positive integers: the CLI flags refuse a non-number
-outright, a budget field of another type in a spec file (a string, a bool) is
-refused by name, and an absent, null, zero or otherwise non-positive-integer
-budget field is treated as unset for that field. --stream-timeout is clamped
-to 1..86400 seconds.
+Budget values are whole numbers: anything else is refused by name, on the
+command line and in a spec file. In a spec file null and 0 mean "not set"; the
+flags refuse 0, leave them out instead. --stream-timeout is clamped to
+1..86400 seconds.
 
 Every member is checked before the first tmux session starts, so a bad name, a
 repeated name, two names that map to the same session, an unknown harness fails
