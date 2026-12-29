@@ -117,7 +117,10 @@ pub(crate) fn refresh_statuses_full(
         .collect();
     let warning = tmux_warning;
     let now = crate::util::now_secs();
-    for worker in workers.iter_mut() {
+    // The workers whose state this pass could judge, with the status it found
+    // them in, for the event log.
+    let mut seen: Vec<(usize, std::sync::Arc<str>)> = Vec::with_capacity(workers.len());
+    for (at, worker) in workers.iter_mut().enumerate() {
         let previous_status = worker.status.clone();
         let socket = socket_ref(worker);
         // Lookup stays by session: a worker's record does not carry a pane
@@ -146,9 +149,7 @@ pub(crate) fn refresh_statuses_full(
                 worker.status = "exited".into();
             }
             set_health(worker, pane, now);
-            if worker.status != previous_status {
-                crate::registry::events::record_transition(root, worker, &previous_status, cfg);
-            }
+            seen.push((at, previous_status));
             continue;
         }
         if !pane_live {
@@ -158,16 +159,22 @@ pub(crate) fn refresh_statuses_full(
         } else if &*worker.status == "exited"
             && can_transition(&worker.status, "waiting", TransitionVia::Refresh)
         {
-            worker.status = "waiting".into();
+            // An earlier pass wrote `exited` on this list only; the record
+            // still has the status the worker left off with.
+            worker.status = match crate::registry::find(root, &worker.name) {
+                Ok(Some(live)) if live.same_incarnation(worker) && &*live.status != "exited" => {
+                    live.status
+                }
+                _ => "waiting".into(),
+            };
         }
         set_health(worker, pane, now);
         // After the health pass (so a terminal verdict is not overwritten),
         // give a wedged turn a bounded retry before declaring it failed.
         maybe_retry_turn_failure(root, worker, pane, now, cfg);
-        if worker.status != previous_status {
-            crate::registry::events::record_transition(root, worker, &previous_status, cfg);
-        }
+        seen.push((at, previous_status));
     }
+    crate::registry::events::observe(root, workers, &seen, cfg);
     // Derive the idle visibility signal last, so it sees the activity clock
     // `set_health` just refreshed. Nothing here is persisted: `status` stays
     // `running` and only `status_label` reads `idle` to surface `waiting`.
