@@ -3,9 +3,12 @@ use std::path::PathBuf;
 use std::process::{Command as Process, Output, Stdio};
 
 mod capture;
+mod launch;
 mod run;
 mod send;
 mod session;
+
+pub(crate) use launch::check_launch_size;
 
 /// One pane as the backend last saw it.
 #[derive(Clone, Debug, Default)]

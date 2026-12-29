@@ -1,4 +1,7 @@
+use std::path::{Path, PathBuf};
+
 use super::escape_status_text;
+use super::launch;
 use super::run::{stderr_of, tmux_error};
 use super::Tmux;
 
@@ -163,28 +166,59 @@ impl Tmux {
         }
     }
 
+    /// Create `name` and start `command` in it. `script_dir` receives the
+    /// launch script of a command too long for a tmux request.
+    ///
+    /// On an error nothing is left running: a session created here is closed
+    /// again. One that `new-session` refused is not touched, because a
+    /// "duplicate session" belongs to someone else.
     pub(crate) fn new_session(
         &self,
         name: &str,
         dir: &str,
         command: &str,
         envs: &[(String, String)],
+        script_dir: &Path,
     ) -> Result<(), String> {
-        Self::checked_session_name(name)?;
-        // The scrollback cap must land before the first pane exists: tmux
-        // reads `history-limit` when a pane is created, so a later call leaves
-        // that pane at the server default (50000 lines, or whatever the
-        // user's `~/.tmux.conf` raised it to).
-        self.limit_scrollback();
+        let session_tgt = Self::session_target(name)?;
+        launch::check_launch_size(command, envs)?;
+        let dir = launch::start_directory(dir);
         // Create the session idle first, then configure it and respawn. Passing
         // the harness to new-session races with remain-on-exit: a command that
         // exits immediately destroys the session before options are applied.
-        let out = self.run(["new-session", "-d", "-s", name, "-c", dir])?;
+        // The placeholder is inert, never a shell: if mx dies before the
+        // respawn, a message sent to this pane must not run as a command. It
+        // ends by itself, so such a worker then reads as exited.
+        let mut create = self.limit_scrollback();
+        create.extend(
+            ["new-session", "-d", "-s", name, "-c", &dir, "sleep", "60"].map(str::to_string),
+        );
+        let out = self.run(&create)?;
         if !out.status.success() {
             return Err(tmux_error("new-session", &out));
         }
+        let mut script = None;
+        let launched = self.launch_in_session(name, &dir, command, envs, script_dir, &mut script);
+        if launched.is_err() {
+            self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_tgt]);
+            if let Some(script) = script {
+                let _ = std::fs::remove_file(script);
+            }
+        }
+        launched
+    }
+
+    /// The part of [`Tmux::new_session`] that runs once the session exists.
+    fn launch_in_session(
+        &self,
+        name: &str,
+        dir: &str,
+        command: &str,
+        envs: &[(String, String)],
+        script_dir: &Path,
+        script: &mut Option<PathBuf>,
+    ) -> Result<(), String> {
         let target = Self::pane_target(name)?;
-        let session_tgt = Self::session_target(name)?;
         // One tmux command per variable cost a fork each (twelve forks, ~15 ms
         // apiece, is most of a spawn). tmux separates chained commands with a
         // bare `;` argument, so the whole option and environment setup is a
@@ -194,34 +228,54 @@ impl Tmux {
         // a literal `;` in chained and single invocations alike (probed on
         // tmux 3.8). The old per-variable fallback sent the bare `;` and tmux
         // rejected the call ("no value specified"), failing the spawn.
-        let mut setup: Vec<String> = vec![
-            "set-option".to_string(),
-            "-w".to_string(),
-            "-t".to_string(),
-            target.clone(),
-            "remain-on-exit".to_string(),
-            "on".to_string(),
-        ];
-        for (k, v) in envs {
-            setup.push(";".to_string());
-            setup.push("set-environment".to_string());
-            setup.push("-t".to_string());
-            setup.push(session_tgt.clone());
-            setup.push(Self::escape_trailing_semicolon(k));
-            setup.push(Self::escape_trailing_semicolon(v));
-        }
-        let out = self.run(&setup)?;
+        let session_tgt = Self::session_target(name)?;
+        let setup_argv = |envs: &[&(String, String)]| {
+            let mut setup: Vec<String> =
+                ["set-option", "-w", "-t", &target, "remain-on-exit", "on"]
+                    .map(str::to_string)
+                    .to_vec();
+            for (k, v) in envs {
+                setup.push(";".to_string());
+                setup.push("set-environment".to_string());
+                setup.push("-t".to_string());
+                setup.push(session_tgt.clone());
+                setup.push(Self::escape_trailing_semicolon(k));
+                setup.push(Self::escape_trailing_semicolon(v));
+            }
+            setup
+        };
+        let all: Vec<&(String, String)> = envs.iter().collect();
+        let fits = launch::fits_request(&setup_argv(&all));
+        let (session_envs, script_envs): (Vec<_>, Vec<_>) = envs
+            .iter()
+            .partition(|(_, value)| fits || value.len() <= launch::MAX_SESSION_ENV_VALUE);
+        let out = self.run(setup_argv(&session_envs))?;
         if !out.status.success() {
-            self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_tgt]);
             return Err(format!(
                 "cannot configure session options: {}",
                 crate::util::display_safe(String::from_utf8_lossy(&out.stderr).trim(), false)
             ));
         }
         if !command.trim().is_empty() {
-            let out = self.run(["respawn-pane", "-k", "-t", &target, "-c", dir, command])?;
+            // `/bin/sh -c` as separate arguments: tmux hands a single argument
+            // to the user's `default-shell`, and fish does not read the POSIX
+            // quoting the command is built with.
+            let respawn = |tail: &[&str]| {
+                let mut argv: Vec<String> =
+                    ["respawn-pane", "-k", "-t", &target, "-c", dir, "/bin/sh"]
+                        .map(str::to_string)
+                        .to_vec();
+                argv.extend(tail.iter().map(ToString::to_string));
+                argv
+            };
+            let mut argv = respawn(&["-c", &Self::escape_trailing_semicolon(command)]);
+            if !script_envs.is_empty() || !launch::fits_request(&argv) {
+                let path = launch::write_script(script_dir, name, command, &script_envs)?;
+                argv = respawn(&[&path.to_string_lossy()]);
+                *script = Some(path);
+            }
+            let out = self.run(&argv)?;
             if !out.status.success() {
-                self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_tgt]);
                 return Err(tmux_error("respawn-pane", &out));
             }
             // remain-on-exit needs a few milliseconds to take effect, and a
@@ -260,7 +314,6 @@ impl Tmux {
                     crate::log::warning("capture", &format!("final pane capture failed: {e}"));
                     String::new()
                 });
-                self.cleanup_quietly("kill-session", ["kill-session", "-t", &session_tgt]);
                 return Err(format!(
                     "harness exited immediately in `{}`{}{}",
                     crate::util::display_safe(name, false),
@@ -313,10 +366,14 @@ impl Tmux {
     /// not hot; correctness across a respawn is worth it. The two `set-option
     /// -g` ride a single tmux invocation (commands separated by a bare `;`, the
     /// rule `new_session` already uses) instead of two forks.
-    fn limit_scrollback(&self) {
-        // `run` only errors on the transport; an option tmux refuses comes
-        // back as a non-zero `Output`, which `set-option` rejects land in.
-        match self.run([
+    ///
+    /// The options must land before the first pane exists: tmux reads
+    /// `history-limit` when a pane is created, so a later call leaves that pane
+    /// at the server default. `set-option` alone does not start a server, so
+    /// when none is running the commands come back to be chained in front of
+    /// the `new-session` that starts it; otherwise the result is empty.
+    fn limit_scrollback(&self) -> Vec<String> {
+        let options = [
             "set-option",
             "-g",
             "history-limit",
@@ -333,13 +390,24 @@ impl Tmux {
             // session the moment no client is attached, which is every mx
             // worker.
             "0",
-        ]) {
+        ];
+        // `run` only errors on the transport; an option tmux refuses comes
+        // back as a non-zero `Output`, which `set-option` rejects land in.
+        match self.run(options) {
             Err(e) => crate::log::warning("tmux", &e),
             Ok(out) if !out.status.success() => {
+                if Self::server_absent_text(&stderr_of(&out).to_lowercase()) {
+                    return options
+                        .iter()
+                        .chain(&[";"])
+                        .map(ToString::to_string)
+                        .collect();
+                }
                 crate::log::warning("tmux", &tmux_error("set-option", &out));
             }
             Ok(_) => {}
         }
+        Vec::new()
     }
 
     /// A best-effort cleanup tmux call: a failure is logged, never fatal.
@@ -375,7 +443,7 @@ impl Tmux {
     /// `a\;` stays `a\;` - probed on tmux 3.8, `cmd_parse_from_arguments`).
     /// Doubling would instead corrupt a value that already ends in a
     /// backslash.
-    fn escape_trailing_semicolon(value: &str) -> String {
+    pub(super) fn escape_trailing_semicolon(value: &str) -> String {
         match value.strip_suffix(';') {
             Some(prefix) => format!("{prefix}\\;"),
             None => value.to_string(),
