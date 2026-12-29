@@ -402,10 +402,11 @@ the previous dashboard produced no frame at all within 6 s.
   behaviour. Identity is the `&'static Builtin` itself — there is no enum to keep
   in sync, so adding/removing a harness is one file plus one `BUILTINS` line.
   The argv order is fixed: harness command, its `args`, the `model_args` (only
-  when `--model` is given), the driver's spawn-plan args (`--profile` for Codex,
-  `--session-dir` for OMP and Unharnessed), the `brief_args`, then the prompt —
-  or, on a resume, `resume_args` in the prompt's place (a driver whose resume
-  lives in the spawn plan says so through `continues_conversation` instead).
+  when `--model` is given), the driver's spawn-plan args (`--profile` and
+  `--add-dir` for Codex, `--session-dir` for OMP and Unharnessed, the
+  conversation id for Claude Code and OpenCode), the `brief_args`, then the
+  prompt — or, on a resume, `resume_args` in the prompt's place (a harness
+  without them resumes through its driver's `saved_conversation`).
   `kill --forget` removes the conversation directory a driver reports through
   `session_state_dir`, so it is not a per-harness special case.
 - **No machine-specific absolute paths in tracked files.** Use `MX_BIN`,

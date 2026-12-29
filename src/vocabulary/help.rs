@@ -960,9 +960,9 @@ pub(crate) const WORKER_RESTART_HELP: &str = r"mx worker restart — restart a w
 Usage:
   mx worker restart NAME [--fresh] [--model NAME]
 
-Restarts the worker's harness in the same tmux session. An OMP worker resumes its
-last conversation; --fresh starts a new conversation instead. Omitted options
-keep the recorded values.
+Restarts the worker's harness in the same tmux session. The worker resumes its
+conversation when the harness can, and otherwise gets its task again; --fresh
+starts a new conversation instead. Omitted options keep the recorded values.
 `--model NAME` pins a new model (an empty value clears it) and needs a harness
 with `model_args`.
 ";
