@@ -124,7 +124,8 @@ pub(crate) fn start_session(
     Ok(())
 }
 
-/// Apply the post-session touches and collect their warnings.
+/// Apply the post-session touches and collect their warnings, plus the reason
+/// when the task could not be typed (see [`super::Spawned::undelivered`]).
 ///
 /// This adds the status hint, binds the return key, and — for a harness whose
 /// CLI refuses a positional prompt — types the task into the pane. The task is
@@ -147,8 +148,9 @@ pub(crate) fn post_session_warnings(
     brief_text: &str,
     harness_name: &str,
     worker_name: &str,
-) -> Vec<String> {
+) -> (Vec<String>, Option<String>) {
     let mut warnings = Vec::new();
+    let mut undelivered = None;
     // The status hint, the prefix return-key binding and (for free-pi) extended
     // keys are independent session options, so they ride one chained tmux
     // invocation instead of three forks. The hint and extended keys are
@@ -197,17 +199,19 @@ pub(crate) fn post_session_warnings(
                 // task while the launch reported success. Log it as an error
                 // (project rule: failures go through `log`) and keep it in the
                 // spawn report, which prints it and puts it in the JSON.
+                let name = display_safe(worker_name, false);
                 let message = format!(
-                    "could not type the task into `{}`: {}",
+                    "could not type the task into `{}`: {}; worker `{name}` was kept without its task, send it with: mx worker send {name} TASK",
                     display_safe(harness_name, false),
                     display_safe(&e, false)
                 );
                 crate::log::error("spawn", &message);
-                warnings.push(message);
+                warnings.push(message.clone());
+                undelivered = Some(message);
             }
         }
     }
-    warnings
+    (warnings, undelivered)
 }
 
 /// Type a task into a harness that has no prompt argument.

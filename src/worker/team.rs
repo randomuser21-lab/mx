@@ -112,12 +112,26 @@ impl TeamSpawned {
                     .join(",")
             )
         };
+        // The same rule for the members that run without their task: they are
+        // in `created`, and the reason is in `warnings`.
+        let undelivered: Vec<String> = self
+            .created
+            .iter()
+            .filter(|spawned| spawned.undelivered.is_some())
+            .map(|spawned| crate::registry::json_string(&spawned.agent.name))
+            .collect();
+        let undelivered = if undelivered.is_empty() {
+            String::new()
+        } else {
+            format!(",\"undelivered\":[{}]", undelivered.join(","))
+        };
         format!(
-            "{{\"created\":[{}],\"failed\":[{}],\"warnings\":[{}]{}}}",
+            "{{\"created\":[{}],\"failed\":[{}],\"warnings\":[{}]{}{}}}",
             created.join(","),
             failed.join(","),
             warnings.join(","),
-            deferred
+            deferred,
+            undelivered
         )
     }
 }

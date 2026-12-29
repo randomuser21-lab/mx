@@ -290,8 +290,8 @@ fn freepi_spawn_pastes_a_task_too_long_for_one_send_keys() {
 }
 
 /// The delivery failure must reach the operator, not only a log line: the
-/// spawn report carries it (CLI stderr and the spawn JSON's `warnings`) and
-/// the project log records it as an error, so a worker that never got its
+/// spawn exits non-zero, keeps the worker and says how to send the task again,
+/// and the project log records it as an error, so a worker that never got its
 /// task is not reported as a clean launch.
 #[test]
 fn a_task_that_cannot_be_typed_is_reported_and_logged() {
@@ -316,8 +316,12 @@ fn a_task_that_cannot_be_typed_is_reported_and_logged() {
         ],
         &[("HOME", &home_s), ("MX_FAKE_LOAD_BUFFER_FAIL", "1")],
     );
-    assert!(ok, "{err}");
+    assert!(!ok, "a task that was never typed must not exit 0: {err}");
     assert!(err.contains("could not type the task"), "{err}");
+    assert!(err.contains("mx worker send alpha"), "{err}");
+    let (ok, out, err) = p.run_env(&["worker", "list", "--json"], &[("HOME", &home_s)]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"name\":\"alpha\""), "{out}");
     let log = fs::read_to_string(state_dir(&p.dir).join("mx.log")).unwrap_or_default();
     assert!(log.contains("could not type the task"), "{log}");
     assert!(

@@ -49,6 +49,10 @@ pub(crate) struct SpawnRequest {
 pub(crate) struct Spawned {
     pub agent: Worker,
     pub warnings: Vec<String>,
+    /// The session is up but the task was never typed into it: the reason,
+    /// also present in `warnings`. The worker is kept, and a caller must not
+    /// report a success.
+    pub undelivered: Option<String>,
 }
 
 mod approve;
