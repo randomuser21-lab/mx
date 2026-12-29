@@ -280,6 +280,17 @@ pub(crate) fn cmd_deny(root: &Path, args: &[String]) -> Result<i32, String> {
     );
     Ok(0)
 }
+/// The value of a `spawn-team` streaming flag. Zero is refused: in a spec file
+/// it means "not set", and leaving the flag out already says that.
+fn stream_limit(raw: &str, flag: &str, unit: &str) -> Result<u64, String> {
+    raw.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
+        format!(
+            "invalid {flag} `{}`: use a whole number of {unit}, 1 or more, or leave {flag} out",
+            util::display_safe(raw, false)
+        )
+    })
+}
+
 /// Start several workers from one JSON specification.
 ///
 /// The spec is a plain JSON object, so a spec a harness writes can be replayed
@@ -300,6 +311,7 @@ pub(crate) fn cmd_spawn_team(
     let mut max_in_flight: Option<usize> = None;
     let mut memory_budget: Option<u64> = None;
     let mut settle_secs: Option<u64> = None;
+    let mut close_done = false;
     // Approval gate: absent leaves general.default_approve in charge.
     let mut approve: Option<bool> = None;
     let mut cursor = ArgCursor::new(args);
@@ -310,35 +322,19 @@ pub(crate) fn cmd_spawn_team(
             }
             "--approve" => approve = Some(true),
             "--no-approve" => approve = Some(false),
-            // `--max-in-flight N` and `--memory-budget MB` are the two knobs
-            // the wave script had and mx lacked: at most N members at once,
-            // and only while their declared memory fits in MB.
+            "--close-done" => close_done = true,
             "--max-in-flight" => {
                 let raw = cursor.flag_value("--max-in-flight needs a number of members")?;
-                max_in_flight = Some(raw.parse::<usize>().map_err(|_| {
-                    format!(
-                        "invalid --max-in-flight `{}`: use a whole number of members",
-                        util::display_safe(raw, false)
-                    )
-                })?);
+                let members = stream_limit(raw, "--max-in-flight", "members")?;
+                max_in_flight = Some(usize::try_from(members).unwrap_or(usize::MAX));
             }
             "--memory-budget" => {
                 let raw = cursor.flag_value("--memory-budget needs a number of megabytes")?;
-                memory_budget = Some(raw.parse::<u64>().map_err(|_| {
-                    format!(
-                        "invalid --memory-budget `{}`: use a whole number of megabytes",
-                        util::display_safe(raw, false)
-                    )
-                })?);
+                memory_budget = Some(stream_limit(raw, "--memory-budget", "megabytes")?);
             }
             "--stream-timeout" => {
                 let raw = cursor.flag_value("--stream-timeout needs a number of seconds")?;
-                settle_secs = Some(raw.parse::<u64>().map_err(|_| {
-                    format!(
-                        "invalid --stream-timeout `{}`: use a whole number of seconds",
-                        util::display_safe(raw, false)
-                    )
-                })?);
+                settle_secs = Some(stream_limit(raw, "--stream-timeout", "seconds")?);
             }
             "--file" | "-f" => {
                 file = Some(
@@ -351,7 +347,7 @@ pub(crate) fn cmd_spawn_team(
                 return Err(unknown_option(
                     "spawn-team",
                     other,
-                    "usage: mx worker spawn-team --file SPEC.json [--open] [--approve|--no-approve] [--max-in-flight N] [--memory-budget MB] [--stream-timeout SECS]\n  run `mx worker spawn-team --help` for the spec shape",
+                    "usage: mx worker spawn-team --file SPEC.json [--open] [--approve|--no-approve] [--max-in-flight N] [--memory-budget MB] [--stream-timeout SECS] [--close-done]\n  run `mx worker spawn-team --help` for the spec shape",
                 ))
             }
             other => {
@@ -400,7 +396,14 @@ pub(crate) fn cmd_spawn_team(
         max_in_flight: max_in_flight.or(spec_budget.max_in_flight),
         memory_mb: memory_budget.or(spec_budget.memory_mb),
         settle_secs: settle_secs.unwrap_or(spec_budget.settle_secs),
+        close_done: close_done || spec_budget.close_done,
     };
+    if budget.close_done && budget.max_in_flight.is_none() && budget.memory_mb.is_none() {
+        return Err(
+            "--close-done makes room for the members that wait for their turn: use it with --max-in-flight or --memory-budget"
+                .to_string(),
+        );
+    }
     let mut requests = spec.requests(Some(parent.as_str()), &cfg.general.default_harness);
     // Parity with single `spawn`: `TeamSpec::requests` leaves `pending` at
     // its default (`false`), so apply `--approve`/`--no-approve`, or
@@ -456,9 +459,10 @@ pub(crate) fn cmd_spawn_team(
         log::warning(
             "spawn-team",
             &format!(
-                "streaming stopped before {} of {} members started (settle timeout): {}",
+                "streaming stopped before {} of {} members started: {}; not started: {}",
                 team.deferred.len(),
                 team.created.len() + team.failed.len() + team.deferred.len(),
+                team.stopped.as_deref().unwrap_or("stopped"),
                 team.deferred.join(", ")
             ),
         );

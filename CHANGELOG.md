@@ -40,6 +40,10 @@ No version has been tagged yet.
 - The finish hook runs each time a worker finishes, not once in its life.
 - Words on a worker's screen no longer mark it as failed by themselves.
 - Reused names do not adopt the children of the previous worker.
+- `mx worker spawn-team` checks every member before it starts one, reserves their
+  names, launches 8 at a time and returns after the last launch. A finished member
+  frees its memory budget when its process ends; `--close-done` closes its session.
+  A budget that is not a whole number is refused.
 
 ### Dashboard
 

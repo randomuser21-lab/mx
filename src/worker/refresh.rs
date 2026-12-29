@@ -116,8 +116,7 @@ fn absorb_clock_jump(root: &Path, cfg: &Config, workers: &[Worker]) {
     }
 }
 
-/// Recompute statuses from tmux snapshots and, when a config is given, the
-/// Prime daemon roster. The CLI, the dashboard and the feed all call this, so
+/// Recompute statuses from tmux snapshots. The CLI, the dashboard and the feed all call this, so
 /// the same record does not read "running" on one surface and "exited" on
 /// another.
 ///

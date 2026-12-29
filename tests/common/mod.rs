@@ -87,7 +87,8 @@ pub(crate) fn scrub_worker_env(command: &mut Command) {
 /// `MX_FAKE_PANE_MOVES=1` ends the plain capture with a line that changes on
 /// every call; `MX_FAKE_COMPOSER=<prompt>` fakes a harness that swallows Enter:
 /// typed text stays on a `<prompt>` line, above the `MX_FAKE_PANE` text.
-/// Unknown verbs exit 1 like real tmux.
+/// Unknown verbs exit 1 like real tmux. Concurrent calls are served one at a
+/// time, behind the `fake.lock` directory.
 const FAKE_TMUX_SCRIPT: &str = r#"#!/bin/sh
 # Byte-wise operations everywhere: pattern removals and printf precision
 # then agree on one byte per step, so multibyte argv survives quoting intact.
@@ -112,7 +113,6 @@ while [ $# -ge 2 ]; do
     *) break ;;
   esac
 done
-printf '%s\n' "$socket" >> "$sockets_file"
 
 key=$socket
 case $key in
@@ -129,13 +129,6 @@ else
   state="$fake_dir/sessions-$key"
 fi
 seed_state="$fake_dir/sessions-seed"
-if [ ! -f "$state" ]; then
-  if [ "$key" != default ] && [ -f "$seed_state" ]; then
-    cp "$seed_state" "$state"
-  else
-    : > "$state"
-  fi
-fi
 pane_ids_file="$state.pane-ids"
 pane_id_counter_file="$fake_dir/pane-id-counter"
 assign_pane_id() {
@@ -290,6 +283,27 @@ socket_gone() {
 }
 
 argv_quoted=$(quoted_argv "$@")
+
+# mx calls tmux from several threads. A real server answers one request at a
+# time, so everything below is one critical section; the slow quoting is not in
+# it. A lock whose owner was killed is taken over after about two seconds.
+lock_dir="$fake_dir/fake.lock"
+lock_tries=0
+until mkdir "$lock_dir" 2>/dev/null; do
+  lock_tries=$((lock_tries + 1))
+  if [ "$lock_tries" -ge 400 ]; then break; fi
+  sleep 0.005
+done
+trap 'rmdir "$lock_dir" 2>/dev/null' EXIT
+
+printf '%s\n' "$socket" >> "$sockets_file"
+if [ ! -f "$state" ]; then
+  if [ "$key" != default ] && [ -f "$seed_state" ]; then
+    cp "$seed_state" "$state"
+  else
+    : > "$state"
+  fi
+fi
 printf '%s\n' "$argv_quoted" >> "$log_file"
 if [ -n "$socket" ]; then
   printf 'tmux -L %s %s\n' "$(quote_arg "$socket")" "$argv_quoted" >> "$timeline_file"

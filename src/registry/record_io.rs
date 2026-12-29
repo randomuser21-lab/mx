@@ -193,10 +193,9 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
     let mut starting = None;
     let mut conversation = None;
     let mut turn_failures = None;
-    // Schema version: absent means a legacy v0 record, which is tolerated
-    // and upgraded to version 1 on rewrite. The value is not kept: this
-    // build only ever writes version 1, and a higher version's unknown
-    // fields are preserved raw instead (see `PRESERVED_UNKNOWN_FIELDS`).
+    // Schema version: required, but its value is not kept. This build only
+    // ever writes version 1, and a higher version's unknown fields are
+    // preserved raw instead (see `PRESERVED_UNKNOWN_FIELDS`).
     let mut version_seen = false;
     // Unknown pairs (RG-01), first occurrence wins like every other key.
     // The set only allocates once a first unknown key is captured, and it

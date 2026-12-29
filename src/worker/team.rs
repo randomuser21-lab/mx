@@ -15,6 +15,7 @@ const SPAWN_TEAM_ARGS: &[&str] = &[
     "max_in_flight",
     "memory_budget_mb",
     "stream_timeout_secs",
+    "close_done",
     "workers",
 ];
 
@@ -50,10 +51,12 @@ fn check_unknown_fields<'a>(
 pub(crate) struct TeamSpawned {
     pub created: Vec<Spawned>,
     pub failed: Vec<(String, String)>,
-    /// Members the stream did not reach before its settle timeout. They were
-    /// never started, so they are not failures; a caller that wants them
-    /// replays the spec or raises the timeout.
+    /// Members the stream did not reach before it stopped. They were never
+    /// started, so they are not failures; a caller that wants them replays the
+    /// spec without the others.
     pub deferred: Vec<String>,
+    /// Why the stream stopped, when it deferred members.
+    pub stopped: Option<String>,
 }
 
 impl TeamSpawned {
@@ -138,41 +141,56 @@ impl TeamSpawned {
 
 /// The streaming budget for one team: how many members may run at once, and
 /// how much memory they may declare between them. Both are optional, and a
-/// team with neither starts every member at once, exactly as it did before
-/// there was a budget.
+/// team with neither starts every member without waiting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StreamBudget {
     /// `--max-in-flight`: at most this many members running at once.
     pub max_in_flight: Option<usize>,
-    /// `--memory-budget`: the declared memory the running members may add up
-    /// to, in MB.
+    /// `--memory-budget`: what the declared memory of the members may add up
+    /// to, in MB. A member counts until its process ends, not until it
+    /// reports: a finished harness that waits at its prompt still uses it.
     pub memory_mb: Option<u64>,
-    /// How long the stream waits for a running member to settle before it
-    /// stops and reports the members it never started. Zero means "use the
-    /// surface default".
+    /// How long the whole stream may take before it stops and reports the
+    /// members it never started. Zero means "use the surface default".
     pub settle_secs: u64,
+    /// `--close-done`: close the session of a member that reported `done`
+    /// while others wait for their turn.
+    pub close_done: bool,
 }
 
 impl StreamBudget {
-    /// Read the optional budget fields out of a spec object. Absent, null,
-    /// zero and any other non-positive number mean "no budget": a zero limit
-    /// would deadlock the stream, and a caller that writes one means "unset".
-    /// A present value that is not a number at all is refused: a
-    /// `"max_in_flight": "4"` read as "unset" silently starts the whole team,
-    /// which is exactly the cap the caller asked for.
+    /// Read the optional budget fields out of a spec object. Absent, null and
+    /// zero mean "no budget": a zero limit would deadlock the stream, and a
+    /// caller that writes one means "unset". Any other value that is not a
+    /// whole number is refused: a cap of `"4"` or `4.0` read as "unset" starts
+    /// the whole team, which is what the caller asked mx not to do.
     fn from_json(object: &[(String, crate::registry::Json)]) -> Result<Self, String> {
+        use crate::registry::Json;
         let field = |key: &str| object.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         let number = |key: &str| -> Result<Option<u64>, String> {
             match field(key) {
-                None | Some(crate::registry::Json::Null) => Ok(None),
-                Some(crate::registry::Json::Number(raw)) => Ok(raw.parse().ok().filter(|n| *n > 0)),
-                Some(_) => Err(format!("`{key}` must be a positive integer")),
+                None | Some(Json::Null) => Ok(None),
+                Some(value) => value.as_u64().map(|n| (n > 0).then_some(n)).ok_or_else(|| {
+                    format!(
+                        "`{key}` must be a whole number, 0 or more, not {}",
+                        value.to_json()
+                    )
+                }),
             }
         };
         Ok(StreamBudget {
             max_in_flight: number("max_in_flight")?.map(|n| n as usize),
             memory_mb: number("memory_budget_mb")?,
             settle_secs: number("stream_timeout_secs")?.unwrap_or(0),
+            close_done: match field("close_done") {
+                None | Some(Json::Null) => false,
+                Some(value) => value.as_bool().ok_or_else(|| {
+                    format!(
+                        "`close_done` must be true or false, not {}",
+                        value.to_json()
+                    )
+                })?,
+            },
         })
     }
 }
@@ -231,16 +249,26 @@ pub(crate) fn plan_stream(declared: &[Option<u64>], budget: StreamBudget) -> Str
     }
 }
 
-/// Which members may start now, in spec order, given the members already in
-/// flight and the first index not started yet.
+/// Which members may start now, in spec order, given the members still working
+/// (`running`), the finished ones whose process is still there (`idle`), and
+/// the first index not started yet.
 ///
-/// A member starts while there is room in the cap and room in the budget. A
-/// member whose own estimate is bigger than the whole budget still starts,
+/// A member starts while there is room in the cap, which counts the running
+/// members, and in the budget, which counts the idle ones too. A member whose
+/// own estimate is bigger than the whole budget still starts,
 /// alone: an estimate is a scheduling hint, not a refusal, and refusing it
 /// would make the team unstartable. Nothing else starts with it.
-pub(crate) fn ready_to_start(plan: &StreamPlan, running: &[usize], next: usize) -> Vec<usize> {
+pub(crate) fn ready_to_start(
+    plan: &StreamPlan,
+    running: &[usize],
+    idle: &[usize],
+    next: usize,
+) -> Vec<usize> {
     let mut chosen: Vec<usize> = Vec::new();
-    let mut used: u64 = running.iter().map(|index| plan.estimates[*index]).sum();
+    let mut used: u64 = running
+        .iter()
+        .chain(idle)
+        .fold(0, |sum, index| sum.saturating_add(plan.estimates[*index]));
     for index in next..plan.estimates.len() {
         if running.len() + chosen.len() >= plan.cap {
             break;
@@ -250,8 +278,8 @@ pub(crate) fn ready_to_start(plan: &StreamPlan, running: &[usize], next: usize) 
             .budget
             .is_some_and(|budget| used.saturating_add(cost) > budget);
         // Over the budget: wait for the room, unless this member would run
-        // alone anyway (nothing in flight and nothing chosen yet).
-        if over && (!chosen.is_empty() || !running.is_empty()) {
+        // alone anyway (nothing in memory and nothing chosen yet).
+        if over && !(chosen.is_empty() && running.is_empty() && idle.is_empty()) {
             break;
         }
         chosen.push(index);
@@ -313,7 +341,7 @@ impl TeamSpec {
 
 /// Read a team specification from the JSON shape `mx worker spawn-team`
 /// accepts: `{"objective":…,"directory":…,"harness":…,"max_in_flight":…,
-/// "memory_budget_mb":…,"stream_timeout_secs":…,"workers":[…]}` where each
+/// "memory_budget_mb":…,"stream_timeout_secs":…,"close_done":…,"workers":[…]}` where each
 /// worker is `{"name":…,"task":…,"harness":…,"model":…,"memory_mb":…}`.
 /// Unknown fields are refused at both levels — a member error names
 /// `workers[i].field` — because this parser backs the CLI `spawn-team --file`
@@ -407,7 +435,7 @@ mod tests {
             StreamBudget {
                 max_in_flight: cap,
                 memory_mb: budget,
-                settle_secs: 0,
+                ..StreamBudget::default()
             },
         )
     }
@@ -430,6 +458,15 @@ mod tests {
                 StreamBudget::from_json(&spec(key, crate::registry::Json::String("4".into())))
                     .expect_err("a string budget must be refused");
             assert!(err.contains(key), "the error must name the field: {err}");
+        }
+        // P1-17: a number that is not a whole one is no better.
+        for raw in ["4.0", "-1", "1e3", "99999999999999999999"] {
+            let err = StreamBudget::from_json(&spec(
+                "max_in_flight",
+                crate::registry::Json::Number(raw.into()),
+            ))
+            .expect_err("a budget must be a whole number");
+            assert!(err.contains("max_in_flight") && err.contains(raw), "{err}");
         }
         // A number is still read, and zero stays "unset" (a zero cap would
         // deadlock the stream).
@@ -454,20 +491,20 @@ mod tests {
         assert_eq!(plan.estimates, vec![0, 0, 0]);
         assert!(!plan.is_streaming());
         // One call, every member, in spec order: the pre-budget behaviour.
-        assert_eq!(ready_to_start(&plan, &[], 0), vec![0, 1, 2]);
+        assert_eq!(ready_to_start(&plan, &[], &[], 0), vec![0, 1, 2]);
     }
 
     #[test]
     fn max_in_flight_lets_the_next_member_in_as_one_settles() {
         let plan = plan(Some(2), None, &[None, None, None, None]);
         assert_eq!(plan.cap, 2);
-        assert_eq!(ready_to_start(&plan, &[], 0), vec![0, 1]);
+        assert_eq!(ready_to_start(&plan, &[], &[], 0), vec![0, 1]);
         // Both slots busy: nothing starts even though members remain.
-        assert!(ready_to_start(&plan, &[0, 1], 2).is_empty());
+        assert!(ready_to_start(&plan, &[0, 1], &[], 2).is_empty());
         // One settled: exactly one more starts, not the whole rest.
-        assert_eq!(ready_to_start(&plan, &[0], 2), vec![2]);
-        assert_eq!(ready_to_start(&plan, &[1], 2), vec![2]);
-        assert_eq!(ready_to_start(&plan, &[], 2), vec![2, 3]);
+        assert_eq!(ready_to_start(&plan, &[0], &[], 2), vec![2]);
+        assert_eq!(ready_to_start(&plan, &[1], &[], 2), vec![2]);
+        assert_eq!(ready_to_start(&plan, &[], &[], 2), vec![2, 3]);
     }
 
     #[test]
@@ -478,17 +515,34 @@ mod tests {
         assert_eq!(plan.cap, 3);
         assert_eq!(plan.estimates, vec![5_200; 15]);
         // 5200 * 3 = 15600 fits; a fourth would be 20800.
-        assert_eq!(ready_to_start(&plan, &[], 0), vec![0, 1, 2]);
-        assert!(ready_to_start(&plan, &[0, 1, 2], 3).is_empty());
-        assert_eq!(ready_to_start(&plan, &[0, 1], 3), vec![3]);
+        assert_eq!(ready_to_start(&plan, &[], &[], 0), vec![0, 1, 2]);
+        assert!(ready_to_start(&plan, &[0, 1, 2], &[], 3).is_empty());
+        assert_eq!(ready_to_start(&plan, &[0, 1], &[], 3), vec![3]);
+    }
+
+    /// P1-19: a finished member frees its slot, and its memory only when its
+    /// process ends.
+    #[test]
+    fn a_finished_member_holds_its_memory_until_its_process_ends() {
+        let tight = plan(Some(2), Some(8_000), &[Some(4_000); 3]);
+        assert_eq!(ready_to_start(&tight, &[], &[], 0), vec![0, 1]);
+        assert!(ready_to_start(&tight, &[1], &[0], 2).is_empty());
+        assert!(ready_to_start(&tight, &[], &[0, 1], 2).is_empty());
+        assert_eq!(ready_to_start(&tight, &[1], &[], 2), vec![2]);
+        // Not even a member over the whole budget starts next to one.
+        let big = plan(None, Some(1_000), &[Some(10), Some(4_000)]);
+        assert!(ready_to_start(&big, &[], &[0], 1).is_empty());
+        // Without a memory budget, only the slots count.
+        let capped = plan(Some(1), None, &[Some(4_000); 2]);
+        assert_eq!(ready_to_start(&capped, &[], &[0], 1), vec![1]);
     }
 
     #[test]
     fn an_undeclared_member_costs_an_even_share_of_the_budget() {
         let plan = plan(Some(4), Some(8_000), &[None, None, None, None, None]);
         assert_eq!(plan.estimates, vec![2_000; 5]);
-        assert_eq!(ready_to_start(&plan, &[], 0), vec![0, 1, 2, 3]);
-        assert!(ready_to_start(&plan, &[0, 1, 2, 3], 4).is_empty());
+        assert_eq!(ready_to_start(&plan, &[], &[], 0), vec![0, 1, 2, 3]);
+        assert!(ready_to_start(&plan, &[0, 1, 2, 3], &[], 4).is_empty());
     }
 
     #[test]
@@ -497,22 +551,22 @@ mod tests {
         // is one member at a time.
         let solo = plan(None, Some(9_000), &[None, None, None]);
         assert_eq!(solo.cap, 1);
-        assert_eq!(ready_to_start(&solo, &[], 0), vec![0]);
-        assert!(ready_to_start(&solo, &[0], 1).is_empty());
+        assert_eq!(ready_to_start(&solo, &[], &[], 0), vec![0]);
+        assert!(ready_to_start(&solo, &[0], &[], 1).is_empty());
         // With declarations the budget alone still decides the cap: the
         // biggest member sets the room.
         let declared = plan(None, Some(9_000), &[Some(3_000), Some(1_000), Some(3_000)]);
         assert_eq!(declared.cap, 3);
-        assert_eq!(ready_to_start(&declared, &[], 0), vec![0, 1, 2]);
+        assert_eq!(ready_to_start(&declared, &[], &[], 0), vec![0, 1, 2]);
     }
 
     #[test]
     fn a_member_bigger_than_the_budget_still_starts_alone() {
         let plan = plan(Some(3), Some(1_000), &[Some(4_000), Some(10)]);
-        assert_eq!(ready_to_start(&plan, &[], 0), vec![0]);
+        assert_eq!(ready_to_start(&plan, &[], &[], 0), vec![0]);
         // It is over the budget on its own, so nothing joins it.
-        assert!(ready_to_start(&plan, &[0], 1).is_empty());
+        assert!(ready_to_start(&plan, &[0], &[], 1).is_empty());
         // Once it settles the small member runs.
-        assert_eq!(ready_to_start(&plan, &[], 1), vec![1]);
+        assert_eq!(ready_to_start(&plan, &[], &[], 1), vec![1]);
     }
 }

@@ -500,7 +500,14 @@ fn spawn_team_refuses_a_nonsense_budget_flag() {
     write_config(&p.dir);
     let spec = p.dir.join("ok.json");
     fs::write(&spec, r#"{"workers": [{"name": "one", "task": "a"}]}"#).unwrap();
-    for (flag, value) in [("--max-in-flight", "many"), ("--memory-budget", "-1")] {
+    for (flag, value) in [
+        ("--max-in-flight", "many"),
+        ("--memory-budget", "-1"),
+        // Zero means "not set" in a spec, so it cannot mean "one" here.
+        ("--max-in-flight", "0"),
+        ("--memory-budget", "0"),
+        ("--stream-timeout", "0"),
+    ] {
         let (ok, _, err) = p.run(&[
             "worker",
             "spawn-team",
@@ -765,23 +772,122 @@ fn spawn_team_rejects_unknown_top_and_member_fields_without_starting_anyone() {
     );
 }
 
-/// Streaming replaces a finished member right away: with a cap of one, the
-/// next member starts as soon as the running one reports done, not when the
-/// whole team has finished.
+/// Write a spec of `count` members, the last one with `last` added to it.
+fn write_members(p: &Project, count: usize, last: &str) -> String {
+    let members: Vec<String> = (1..=count)
+        .map(|i| {
+            let extra = if i == count { last } else { "" };
+            format!("{{\"name\":\"m{i}\",\"task\":\"job {i}\"{extra}}}")
+        })
+        .collect();
+    let spec = p.dir.join("members.json");
+    fs::write(&spec, format!("{{\"workers\":[{}]}}", members.join(","))).unwrap();
+    spec.to_string_lossy().to_string()
+}
+
+/// The sessions of the fake tmux, sorted, without its pane-id bookkeeping.
+fn open_sessions(p: &Project) -> Vec<String> {
+    let text = p.fake_sessions();
+    let mut names: Vec<String> = text
+        .lines()
+        .filter(|line| !line.contains('\t'))
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names
+}
+
+/// Everything known before the first launch is checked before it: a member
+/// whose harness is not installed, or whose task no program can be started
+/// with, starts nobody.
 #[test]
-fn spawn_team_replaces_each_member_as_it_settles() {
-    let p = Project::new("team-rolling");
+fn spawn_team_with_a_member_that_cannot_launch_starts_nobody() {
+    let p = Project::new("team-cannot-launch");
     write_config(&p.dir);
-    let spec = p.dir.join("rolling.json");
-    fs::write(
-        &spec,
-        r#"{"workers": [
-  {"name": "one", "task": "a"},
-  {"name": "two", "task": "b"},
-  {"name": "three", "task": "c"}
-]}"#,
-    )
-    .unwrap();
+    let config = state_dir(&p.dir).join("config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "\n[harnesses.ghost]\ncommand = \"mx-no-such-binary\"\n\n[harnesses.plain]\ncommand = \"echo\"\n",
+    );
+    fs::write(&config, text).unwrap();
+    for (last, wanted) in [
+        (",\"harness\":\"ghost\"", "not installed"),
+        (
+            ",\"harness\":\"plain\",\"model\":\"opus\"",
+            "takes no model",
+        ),
+        ("", "too long"),
+    ] {
+        let spec = write_members(&p, 3, last);
+        if wanted == "too long" {
+            let text = fs::read_to_string(&spec).unwrap();
+            fs::write(&spec, text.replace("job 3", &"x".repeat(200_000))).unwrap();
+        }
+        let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", &spec]);
+        assert!(!ok, "{out}");
+        assert!(err.contains(wanted), "{err}");
+        assert!(err.contains("worker 3 (`m3`)"), "{err}");
+    }
+    assert!(!p.logged().contains("new-session"), "{}", p.logged());
+    assert_eq!(p.fake_sessions(), "");
+}
+
+/// More members than launch threads: each of them starts, once.
+#[test]
+fn spawn_team_starts_a_team_larger_than_its_launch_pool() {
+    let p = Project::new("team-large");
+    write_config(&p.dir);
+    let spec = write_members(&p, 24, "");
+    let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", &spec]);
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("\"failed\":[]"), "{out}");
+    assert_eq!(p.logged().matches("new-session").count(), 24);
+    let mut wanted: Vec<String> = (1..=24).map(|i| format!("mx-m{i}")).collect();
+    wanted.sort();
+    assert_eq!(open_sessions(&p), wanted);
+}
+
+/// 512 members pass the size limit and 513 do not. The 512 are stopped by the
+/// check of their last member, so that the test starts nobody.
+#[test]
+fn a_team_is_at_most_512_members() {
+    let p = Project::new("team-limit");
+    write_config(&p.dir);
+    let spec = write_members(&p, 512, ",\"harness\":\"no-such-harness\"");
+    let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", &spec]);
+    assert!(!ok);
+    assert!(err.contains("worker 512 (`m512`)"), "{err}");
+    let spec = write_members(&p, 513, "");
+    let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", &spec]);
+    assert!(!ok);
+    assert!(err.contains("a team is at most 512 workers"), "{err}");
+    assert!(!p.logged().contains("new-session"), "{}", p.logged());
+}
+
+/// A relative directory and a symbolic link are resolved before they are
+/// compared: they used to be refused as "not the same directory".
+#[test]
+fn spawn_team_accepts_any_spelling_of_its_directory() {
+    let p = Project::new("team-dir");
+    write_config(&p.dir);
+    std::os::unix::fs::symlink(&p.dir, p.dir.join("link")).unwrap();
+    for (name, dir) in [("dot", "."), ("link", "./link")] {
+        let spec = p.dir.join("dir.json");
+        fs::write(
+            &spec,
+            format!(
+                r#"{{"directory": "{dir}", "workers": [{{"name": "{name}", "task": "a"}}, {{"name": "{name}2", "task": "b"}}]}}"#
+            ),
+        )
+        .unwrap();
+        let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", spec.to_str().unwrap()]);
+        assert!(ok, "{err}\n{out}");
+    }
+}
+
+/// Run `spawn-team` in the background, for a stream that needs its members to
+/// report while it runs.
+fn start_team(p: &Project, spec: &str, flags: &[&str]) -> std::process::Child {
     let path = format!(
         "{}:{}",
         p.dir.display(),
@@ -789,83 +895,178 @@ fn spawn_team_replaces_each_member_as_it_settles() {
     );
     let mut command = Command::new(mx());
     command
-        .args([
-            "worker",
-            "spawn-team",
-            "--file",
-            spec.to_str().unwrap(),
-            "--max-in-flight",
-            "1",
-            "--stream-timeout",
-            "30",
-        ])
+        .args(["worker", "spawn-team", "--file", spec])
+        .args(flags)
         .current_dir(&p.dir)
         .env("PATH", path);
     scrub_worker_env(&mut command);
-    command.env("MX_STATE_HOME", p.dir.join("state-home"));
-    command.env("HOME", p.dir.join("test-home"));
-    let child = command
+    command
+        .env("MX_STATE_HOME", p.dir.join("state-home"))
+        .env("HOME", p.dir.join("test-home"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
-    let wait_for_session = |name: &str| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            if p.logged().contains(&format!("new-session -d -s {name}")) {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "session {name} did not start:\n{}",
-                p.logged()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        .unwrap()
+}
+
+/// Wait until the tmux log has `text` after the session `mx-<name>` was made.
+fn wait_in_log(p: &Project, name: &str, text: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let log = p.logged();
+        if log
+            .find(&format!("new-session -d -s mx-{name} "))
+            .is_some_and(|at| log[at..].contains(text))
+        {
+            return;
         }
-    };
-    // Wait until the spawn returned and the settle loop is running, so the
-    // status write cannot race the tail of `start_session`.
-    let wait_for_settle = |name: &str| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let log = p.logged();
-            if let Some(at) = log.find(&format!("new-session -d -s {name}")) {
-                if log[at..].contains("list-panes -a") {
-                    return;
-                }
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "session {name} did not finish starting:\n{}",
-                p.logged()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    };
-    wait_for_session("mx-one");
-    wait_for_settle("mx-one");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "`{text}` never followed the start of {name}:\n{log}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Streaming replaces a finished member right away: with a cap of one, the
+/// next member starts as soon as the running one reports done. The command
+/// returns after the last launch, while that member still works.
+#[test]
+fn spawn_team_replaces_each_member_as_it_settles() {
+    let p = Project::new("team-rolling");
+    write_config(&p.dir);
+    let spec = write_members(&p, 3, "");
+    let child = start_team(
+        &p,
+        &spec,
+        &["--max-in-flight", "1", "--stream-timeout", "30"],
+    );
+    // The listing is the stream looking at its members: the start is over, so
+    // the status write cannot race its tail.
+    wait_in_log(&p, "m1", "list-panes -a");
     assert!(
-        !p.logged().contains("new-session -d -s mx-two"),
+        !p.logged().contains("new-session -d -s mx-m2"),
         "a second member started while the first was still running:\n{}",
         p.logged()
     );
-    let (ok, _, err) = p.run(&["worker", "status", "one", "done"]);
+    let (ok, _, err) = p.run(&["worker", "status", "m1", "done"]);
     assert!(ok, "{err}");
-    wait_for_session("mx-two");
-    wait_for_settle("mx-two");
-    let (ok, _, err) = p.run(&["worker", "status", "two", "done"]);
+    wait_in_log(&p, "m2", "list-panes -a");
+    let (ok, _, err) = p.run(&["worker", "status", "m2", "done"]);
     assert!(ok, "{err}");
-    wait_for_session("mx-three");
-    wait_for_settle("mx-three");
-    let (ok, _, err) = p.run(&["worker", "status", "three", "done"]);
+    let settled = std::time::Instant::now();
+    let output = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    let err = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(output.status.success(), "{out}\n{err}");
+    assert!(
+        settled.elapsed() < std::time::Duration::from_secs(10),
+        "the command waited for the last member to finish"
+    );
+    assert!(!out.contains("deferred"), "{out}");
+    for name in ["m1", "m2", "m3"] {
+        assert!(out.contains(&format!("\"name\":\"{name}\"")), "{out}");
+    }
+}
+
+/// A finished harness that waits at its prompt still uses its memory, so its
+/// place is not given away while its session is open.
+#[test]
+fn a_done_member_keeps_its_share_of_the_memory_budget() {
+    let p = Project::new("team-memory");
+    write_config(&p.dir);
+    let spec = write_members(&p, 2, "");
+    let child = start_team(
+        &p,
+        &spec,
+        &["--memory-budget", "100", "--stream-timeout", "3"],
+    );
+    wait_in_log(&p, "m1", "list-panes -a");
+    let (ok, _, err) = p.run(&["worker", "status", "m1", "done"]);
     assert!(ok, "{err}");
     let output = child.wait_with_output().unwrap();
     let out = String::from_utf8_lossy(&output.stdout).to_string();
-    let err_out = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(output.status.success(), "{out}\n{err_out}");
+    assert!(!output.status.success(), "{out}");
+    assert!(out.contains("\"deferred\":[\"m2\"]"), "{out}");
+    assert_eq!(open_sessions(&p), ["mx-m1"]);
+}
+
+/// `--close-done` closes the session of a done member to make room, and its
+/// record still says `done`.
+#[test]
+fn close_done_makes_room_for_the_next_member() {
+    let p = Project::new("team-close-done");
+    write_config(&p.dir);
+    let spec = write_members(&p, 2, "");
+    let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", &spec, "--close-done"]);
+    assert!(!ok && err.contains("--max-in-flight"), "{err}");
+    let child = start_team(
+        &p,
+        &spec,
+        &[
+            "--memory-budget",
+            "100",
+            "--close-done",
+            "--stream-timeout",
+            "30",
+        ],
+    );
+    wait_in_log(&p, "m1", "list-panes -a");
+    let (ok, _, err) = p.run(&["worker", "status", "m1", "done"]);
+    assert!(ok, "{err}");
+    let output = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "{out}");
     assert!(!out.contains("deferred"), "{out}");
-    for name in ["one", "two", "three"] {
-        assert!(out.contains(&format!("\"name\":\"{name}\"")), "{out}");
-    }
+    assert_eq!(open_sessions(&p), ["mx-m2"]);
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(
+        record_segment(&json, "m1").contains("\"status\":\"done\""),
+        "{json}"
+    );
+}
+
+/// A member that waits for its turn has no record, which would look like a dead
+/// worker, but its name is taken: nobody else gets it, and `restore` does not
+/// launch it.
+#[test]
+fn the_names_of_waiting_members_are_reserved() {
+    let p = Project::new("team-reserved");
+    write_config(&p.dir);
+    let spec = write_members(&p, 2, "");
+    let child = start_team(
+        &p,
+        &spec,
+        &["--max-in-flight", "1", "--stream-timeout", "30"],
+    );
+    wait_in_log(&p, "m1", "list-panes -a");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "m2", "--task", "x"]);
+    assert!(!ok && err.contains("reserved by a team"), "{err}");
+    let other = p.dir.join("other.json");
+    fs::write(&other, r#"{"workers": [{"name": "m2", "task": "x"}]}"#).unwrap();
+    let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", other.to_str().unwrap()]);
+    assert!(!ok && err.contains("reserved by a team"), "{err}");
+    let (ok, _, err) = p.run(&["restore"]);
+    assert!(ok, "{err}");
+    assert_eq!(open_sessions(&p), ["mx-m1"]);
+    // A member that is gone makes room for the next one.
+    let (ok, _, err) = p.run(&["worker", "kill", "m1", "--forget"]);
+    assert!(ok, "{err}");
+    let output = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "{out}");
+    assert_eq!(open_sessions(&p), ["mx-m2"]);
+}
+
+/// More pending members than one group: every one of them is recorded.
+#[test]
+fn a_large_team_waits_for_approval_as_a_whole() {
+    let p = Project::new("team-large-pending");
+    write_config(&p.dir);
+    let spec = write_members(&p, 40, "");
+    let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", &spec, "--approve"]);
+    assert!(ok, "{err}\n{out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert_eq!(json.matches("\"status\":\"pending\"").count(), 40, "{json}");
 }

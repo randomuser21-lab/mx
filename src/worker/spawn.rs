@@ -1,8 +1,8 @@
 use super::{
     build_brief, build_envs, build_record, check_name, launch_vars, opening, post_session_warnings,
-    resolve_harness, resolve_lineage, resolve_objective, resolve_working_dir, session_name,
-    session_slug, set_approval_deadline, start_session, undo_launch, MachineVars, SpawnRequest,
-    Spawned,
+    reserved_sessions, resolve_harness, resolve_lineage, resolve_objective, resolve_working_dir,
+    session_name, session_slug, set_approval_deadline, start_session, undo_launch, MachineVars,
+    SpawnRequest, Spawned,
 };
 use crate::config::Config;
 use crate::registry::Worker;
@@ -25,7 +25,7 @@ fn check_spawn_collisions(
         .iter()
         .filter(|a| !previous.is_some_and(|p| a.name == p.name && a.same_incarnation(p)));
     if others.clone().any(|a| &*a.name == name) {
-        return Err(format!("worker `{name}` already exists"));
+        return Err(format!("worker `{name}` already exists; choose another name, or remove it with `mx worker kill {name} --forget`"));
     }
     if let Some(occupant) = others.find(|a| &*a.session == session) {
         return Err(format!(
@@ -37,6 +37,13 @@ fn check_spawn_collisions(
     Ok(())
 }
 
+pub(crate) fn reserved_error(name: &str) -> String {
+    format!(
+        "worker name `{}` is reserved by a team that is still starting; choose another name",
+        display_safe(name, false)
+    )
+}
+
 pub(crate) fn spawn(
     root: &Path,
     cfg: &Config,
@@ -46,6 +53,12 @@ pub(crate) fn spawn(
     // Serialise the check-then-create sequence: two concurrent spawns of the
     // same name would otherwise both pass the duplicate check.
     let lock = crate::registry::lock(root)?;
+    // A relaunch needs no such check: a team does not reserve the name of a
+    // record that exists.
+    let session = session_name(cfg, &session_slug(request.name.trim(), 36));
+    if reserved_sessions(root).contains(&session) {
+        return Err(reserved_error(request.name.trim()));
+    }
     // One listing answers the duplicate-name check, the session-occupant
     // check, orchestrator inference and the depth: a spawn used to list the
     // registry three times, which was 170 ms of a 360 ms spawn at 1000
@@ -72,8 +85,8 @@ pub(crate) struct Relaunch<'a> {
 /// The caller passes the lock it took before the listing; the body holds it
 /// across the collision checks and the record write, and drops it before the
 /// launch: `tmux new-session` starts the harness and must never run under the
-/// flock. `spawn_team` lists again under each member's lock before calling
-/// this, so the snapshot is fresh at the moment the collision check runs.
+/// flock. `spawn_team` calls this for its members, whose names it reserved, so
+/// that [`spawn`] and its reservation check are for everybody else.
 pub(crate) fn spawn_with_existing(
     root: &Path,
     cfg: &Config,

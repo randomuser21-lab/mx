@@ -196,6 +196,7 @@ pub(crate) const VERBS: &[Verb] = &[
             flag("--max-in-flight", true),
             flag("--memory-budget", true),
             flag("--stream-timeout", true),
+            flag("--close-done", false),
         ],
         takes_free_text: false,
         fixed_positionals: 0,
