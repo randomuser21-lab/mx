@@ -1,11 +1,9 @@
 //! Turn an optional explicit root into a resolved project root: explicit path,
 //! `MX_PROJECT`, then a walk up to the nearest project marker.
 //!
-//! A marker identifies the *root*; it does not say which config file
-//! is in effect. In the shipped global state mode the project config
-//! lives in the global per-project store, so a `<root>/.mx` (or its
-//! `config.toml`) found here is only a marker — `Config::load` warns
-//! when such a local file exists but will be ignored (CF-01).
+//! A marker identifies the *root* and nothing else. The project config lives
+//! in the state directory, so a `<root>/.mx/config.toml` found here is never
+//! read; `mx doctor` reports one.
 
 use crate::util;
 use std::env;

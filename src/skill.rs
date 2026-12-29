@@ -1,7 +1,7 @@
 //! The orchestrator supervision playbook, shipped inside the mx binary.
 //!
 //! `OpenCode` also advertises the same text as a project skill, but a skill ID is
-//! meaningless to Claude, Codex, Prime, Pi, OMP, free-pi or Freebuff. The
+//! meaningless to the other harnesses. The
 //! canonical copy lives in the tracked skill file and is baked into every build
 //! with `include_str!`, so `mx orchestrator-skill` works in any harness, in any
 //! project, with no per-harness wiring and no file beside the binary to lose.

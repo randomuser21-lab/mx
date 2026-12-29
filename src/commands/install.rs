@@ -59,9 +59,6 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
 }
 
 pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
-    // In global mode a leftover `<root>/.mx/config.toml` is not the
-    // file this command writes: say so before writing the store copy
-    // (deduped against any `Config::load` warning in this process).
     let state_dir = project_state_dir(root);
     ensure_dir(&state_dir).map_err(|e| {
         format!(

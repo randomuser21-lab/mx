@@ -26,9 +26,7 @@ use draw::{clamp_wait, draw, expire_toast, resize, wait_for_input};
 use refresh::RefreshThread;
 
 /// Status refresh shared by `list` and the dashboard. `cfg` is `None` when
-/// the project has no Prime worker, so a broken config must not hide the
-/// registry; refresh staples the status channels first, which needs
-/// the real root rather than the config.
+/// the config does not load: that must not hide the registry.
 pub(crate) fn refresh_statuses(
     root: &Path,
     cfg: Option<&Config>,
