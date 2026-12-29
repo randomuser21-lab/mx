@@ -3,9 +3,9 @@
 > **Historical snapshot.** These reports describe commit `a999fb6`, before the
 > refactor that removed `mx lock`, `mx master`, `mx history`, hidden aliases,
 > `MX_STATE_MODE=local` and the legacy `.mx/agents/` directory, and that turned
-> the module graph into a DAG. Statements about those commands and paths
-> describe the tree at that commit, not current `mx`. The findings still listed
-> as open below are kept for the record.
+> the module graph into a DAG. Statements about those commands, paths and module
+> names describe the tree at that commit, not current `mx`. Nothing here is kept
+> up to date.
 
 Five independent reviews of this crate, run in parallel by five `mx` workers
 (one concern each) at commit `a999fb6`, each reporting to a scratch file that
@@ -21,6 +21,10 @@ findings outlive the tree they were read from.
 | [`tests.md`](tests.md) | the test architecture | 869 tests, 22 integration binaries, 817 subprocess spawns; the gaps are the attach path, 19 tmux failure branches, and every JSON shape. |
 
 ## Status of the findings
+
+Two "fixed" claims in the list below were wrong when they were written: the sweep
+of abandoned temporary files (state §2.5) and the closed output pipe (EPIPE, as in
+`mx worker list | head`). Both were corrected later; see `CHANGELOG.md`.
 
 Fixed since the audits:
 

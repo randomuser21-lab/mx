@@ -13,7 +13,7 @@ messages and the untested corners the later fix waves worked from.
 | [`admin.md`](admin.md) | `objective`, `feedback`, `lock`, `orchestrator-prompt`, `orchestrator-skill` |
 
 Every finding that was a bug is closed in `a999fb6`, `bda06b7` and later (see
-`docs/audits/README.md`). What is still open from these five: the read boundary
+`docs/archive/README.md`). What is still open from these five: the read boundary
 (`children` scopes to a subtree, `list`/`find_agent` do not), the parser↔table
 test (needs a dispatch dry-run seam), `mx feedback` never being advertised to
 workers, and a run of behavioural tests (`log --json`, `cmd_back`).
