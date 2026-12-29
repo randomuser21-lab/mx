@@ -1429,10 +1429,7 @@ mod flag_parity {
         for verb in VERBS {
             let declared: Vec<&str> = verb.flags.iter().map(|(name, _)| *name).collect();
             for token in option_tokens(verb.example) {
-                if token == "--" || token.starts_with("--") && !declared.contains(&token) {
-                    continue;
-                }
-                if !declared.contains(&token) && !token.eq("--") {
+                if !declared.contains(&token) {
                     problems.push(format!(
                         "`mx {}`: the example uses `{token}`, which Verb.flags does not declare",
                         verb.path
