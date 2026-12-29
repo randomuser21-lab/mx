@@ -93,7 +93,9 @@ fn record(level: &str, scope: &str, message: &str) {
 /// Build one `mx.log` event line. Every event - error or warning - carries
 /// the `cmd=` reproduction line (LOG-02: warnings used to omit it, so a
 /// warning in the trail could not be tied back to the invocation that
-/// produced it). `command` is already redacted by `command_line` callers.
+/// produced it). It comes last: the log overlay clips a line at the box, and
+/// what it cuts must not be the message. `command` is already redacted by
+/// `command_line` callers.
 fn event_line(level: &str, scope: &str, message: &str, command: &str) -> String {
     let mut line = String::with_capacity(160 + message.len());
     line.push_str(&iso8601(crate::util::now_secs()));
@@ -101,8 +103,6 @@ fn event_line(level: &str, scope: &str, message: &str, command: &str) -> String 
     line.push_str(&std::process::id().to_string());
     line.push_str(" v=");
     line.push_str(crate::util::version());
-    line.push_str(" cmd=");
-    line.push_str(command);
     line.push(' ');
     line.push_str(level);
     line.push(' ');
@@ -116,6 +116,8 @@ fn event_line(level: &str, scope: &str, message: &str, command: &str) -> String 
     let mut text = crate::util::display_safe(message, false);
     truncate(&mut text, MAX_MESSAGE);
     line.push_str(&text);
+    line.push_str(" cmd=");
+    line.push_str(command);
     line.push('\n');
     line
 }
@@ -685,12 +687,12 @@ mod tests {
     fn event_line_carries_cmd_for_warnings_too() {
         let warn = event_line("warn", "scope", "careful", "worker list --json");
         assert!(
-            warn.contains(" cmd=worker list --json warn scope careful"),
+            warn.ends_with(" warn scope careful cmd=worker list --json\n"),
             "{warn}"
         );
         let error = event_line("error", "cli", "boom", "worker capture ghost");
         assert!(
-            error.contains(" cmd=worker capture ghost error cli boom"),
+            error.ends_with(" error cli boom cmd=worker capture ghost\n"),
             "{error}"
         );
     }
