@@ -57,6 +57,9 @@ pub(crate) fn reset_temp_sweep_for_test() {
 pub(crate) fn ensure_state(root: &Path) -> Result<(), String> {
     let dir = workers_dir(root);
     ensure_dir(&dir).map_err(|e| format!("cannot create state directory: {e}"))?;
+    if let Some(state) = dir.parent() {
+        crate::util::remember_project_root(state, root);
+    }
     // Hygiene: reap temp files a crashed writer left behind (RG-06),
     // periodically rather than only once per process, so a long-lived
     // dashboard does not accumulate them until restart. A racing second

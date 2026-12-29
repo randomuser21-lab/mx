@@ -497,8 +497,8 @@ mx worker open NAME
   values, and `--model` pins a new model (an empty value clears it).
 - `kill` closes the session and prints `NAME closed`; the record stays listed
   until `--forget`, which prints `NAME removed`. Children of the worker are
-  closed with it. A caller running inside the target's own session (the worker
-  itself, or a descendant) is refused — the kill would end that session before
+  closed with it. A worker may only close its own descendants, with or without
+  `--force`. Its own session is refused — the kill would end that session before
   it could report — unless `--force` is passed.
 - `prune` kills and forgets finished workers in one pass: `done` only by
   default, `--failed` for error workers, `--dry-run` to preview, `--yes` to act

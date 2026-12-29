@@ -433,6 +433,18 @@ fn a_worker_is_itself_and_never_a_namesake() {
         "{listed}"
     );
 
+    // Its child is its own to close, the user's other worker is not.
+    lab.spawn("beside", "x");
+    let said = lab.run_in(
+        "tests",
+        &format!("{bare} {bin} worker kill beside --forget --force"),
+    );
+    assert!(said.contains("only close its own descendants"), "{said}");
+    let said = lab.run_in("tests", &format!("{bare} {bin} worker kill kid --forget"));
+    assert!(said.contains("rc=0"), "{said}");
+    assert!(lab.sessions().contains("mx-beside\n"));
+    assert!(!lab.sessions().contains("mx-kid\n"));
+
     // P1-26: the other project has no `tests`, and this one must survive.
     let elsewhere = format!("{bin} --root {} worker", other.display());
     lab.run_in("tests", &format!("{elsewhere} kill tests --forget"));

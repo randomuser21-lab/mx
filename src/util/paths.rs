@@ -75,6 +75,42 @@ pub(crate) fn project_state_dir(root: &Path) -> PathBuf {
     state_home().join("projects").join(project_key(root))
 }
 
+/// The file in a project's state directory that names the project's folder. The
+/// directory's own name is a hash, which does not lead back to the folder.
+const ROOT_FILE: &str = "project-root";
+
+/// Write `root` into its state directory `state`, once. Best effort: it only
+/// serves to find the project again after its folder was moved or deleted.
+pub(crate) fn remember_project_root(state: &Path, root: &Path) {
+    let file = state.join(ROOT_FILE);
+    if file.exists() {
+        return;
+    }
+    if let Some(root) = root.canonicalize().ok().as_deref().and_then(Path::to_str) {
+        let _ = super::fs::atomic_write(&file, root);
+    }
+}
+
+/// Whether mx holds worker state for `root`, folder or no folder.
+pub(crate) fn has_project_state(root: &Path) -> bool {
+    project_state_dir(root).join("workers").is_dir()
+}
+
+/// The projects with a state directory whose folder no longer exists.
+pub(crate) fn vanished_projects() -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(state_home().join("projects")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| fs::read_to_string(entry.path().join(ROOT_FILE)).ok())
+        .map(PathBuf::from)
+        .filter(|root| matches!(root.try_exists(), Ok(false)) && has_project_state(root))
+        .collect();
+    found.sort_unstable();
+    found
+}
+
 /// The project config file in effect for `root`: `config.toml` inside the
 /// per-project state directory. Every message that points the user at the
 /// project config must print this path, never a hardcoded `.mx/...`.

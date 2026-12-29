@@ -350,6 +350,16 @@ fn forget_removes_the_conversation_directory_of_every_isolating_harness() {
             session_dir.is_dir(),
             "[{harness}] the spawn plan created no per-worker directory"
         );
+        // A removal that fails says so, and the retry finishes it.
+        fs::remove_dir_all(&session_dir).unwrap();
+        fs::write(&session_dir, "not a directory").unwrap();
+        for _ in 0..2 {
+            let (ok, _, err) = p.run(&["worker", "kill", "alpha", "--forget"]);
+            assert!(!ok, "[{harness}] the transcript is still there");
+            assert!(err.contains("cannot remove the transcript"), "{err}");
+        }
+        fs::remove_file(&session_dir).unwrap();
+        fs::create_dir(&session_dir).unwrap();
         let (ok, _, err) = p.run(&["worker", "kill", "alpha", "--forget"]);
         assert!(ok, "[{harness}] forget failed: {err}");
         assert!(

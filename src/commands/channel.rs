@@ -174,12 +174,23 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
             }
         }
     }
+    let caller = inbox_caller(root);
+    // A worker's pane without a record here has no name, so it has no cursor of
+    // its own: moving the default one would hide the lines from the
+    // orchestrator, whose cursor that is.
+    let nameless = caller.as_deref().is_some_and(str::is_empty);
+    if nameless && since.is_none() {
+        log::warning(
+            label,
+            "this pane has no worker record: the read position is not saved",
+        );
+    }
     let options = inbox::Options {
         since,
         reset,
         // A replay from an explicit cursor must not move the stored position;
         // a plain read and --reset both persist where they stopped.
-        persist: since.is_none(),
+        persist: since.is_none() && !nameless,
     };
     if since.is_some() && all {
         return Err("--since takes one worker; it cannot be combined with --all".to_string());
@@ -199,7 +210,6 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     // every worker the `--all` loop drains read this snapshot, so a many-worker
     // project no longer re-parses the store once per worker.
     let workers = registry::list(root)?;
-    let caller = inbox_caller(root);
     // The cursor is keyed by this already-resolved caller alone: build the
     // reader key from `inbox_caller` (which prefers the resolved caller
     // name) and never re-read `MX_AGENT`/`MX_WORKER` here as a forgeable
@@ -217,6 +227,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
             write!(out, "{{\"workers\":{{").map_err(|e| e.to_string())?;
         }
         let mut first = true;
+        let mut unread = 0;
         for worker in &workers {
             // Out of scope first: a worker whose channel this caller may not
             // read is not even stat'ed, let alone drained.
@@ -230,15 +241,38 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
             if !channel.has(root, worker) {
                 continue;
             }
-            let mut pending = channel.read_pending(root, worker, &options, &reader)?;
-            for warning in &pending.outcome.warnings {
-                log::warning(label, warning);
-            }
+            let read = channel.read_pending(root, worker, &options, &reader);
             if json {
                 if !first {
                     write!(out, ",").map_err(|e| e.to_string())?;
                 }
                 first = false;
+            }
+            // The cursors of the workers before this one are saved already, so
+            // stopping here would lose their lines in a report cut short.
+            let mut pending = match read {
+                Ok(pending) => pending,
+                Err(e) => {
+                    unread += 1;
+                    let e = util::display_safe(&e, false);
+                    let name = util::display_safe(&worker.name, false);
+                    log::error(label, &format!("cannot read `{name}`: {e}"));
+                    if json {
+                        write!(
+                            out,
+                            "{}:{{\"cursor\":null,\"lines\":[],\"skipped\":0,\"error\":{}}}",
+                            registry::json_string(&worker.name),
+                            registry::json_string(&e)
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    continue;
+                }
+            };
+            for warning in &pending.outcome.warnings {
+                log::warning(label, warning);
+            }
+            if json {
                 write!(
                     out,
                     "{}:{{\"cursor\":{},\"lines\":{},\"skipped\":{}}}",
@@ -268,6 +302,11 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
             writeln!(out, "}}}}").map_err(|e| e.to_string())?;
         }
         out.flush().map_err(|e| e.to_string())?;
+        if unread > 0 {
+            return Err(format!(
+                "the {label} of {unread} worker(s) could not be read"
+            ));
+        }
         return Ok(0);
     }
     let name = match name {

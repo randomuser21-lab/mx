@@ -75,6 +75,8 @@ mod status_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) use tests::sample;
+#[cfg(test)]
 mod tests_record;
 #[cfg(test)]
 mod tests_snapshot;

@@ -68,6 +68,24 @@ fn install_command(harness: &str) -> String {
     }
 }
 
+/// How many of these workers have a live session.
+///
+/// One snapshot per recorded server, not one subprocess per worker: a worker
+/// lives on the socket its record names, whatever this process resolved.
+fn live_count(workers: &[registry::Worker]) -> usize {
+    let mut live_sessions: HashMap<&str, HashSet<String>> = HashMap::new();
+    workers
+        .iter()
+        .filter(|a| {
+            let socket = crate::worker::socket_ref(a);
+            live_sessions
+                .entry(socket)
+                .or_insert_with(|| Tmux::new(socket).sessions().into_iter().collect())
+                .contains(&*a.session)
+        })
+        .count()
+}
+
 pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
     let mut problems = 0;
     println!(
@@ -203,20 +221,22 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         util::display_safe(&state.display().to_string(), false)
     );
     let workers = registry::list(root)?;
-    // One snapshot per recorded server, not one subprocess per worker: a worker
-    // lives on the socket its record names, whatever this process resolved.
-    let mut live_sessions: HashMap<&str, HashSet<String>> = HashMap::new();
-    let live = workers
-        .iter()
-        .filter(|a| {
-            let socket = crate::worker::socket_ref(a);
-            live_sessions
-                .entry(socket)
-                .or_insert_with(|| Tmux::new(socket).sessions().into_iter().collect())
-                .contains(&*a.session)
-        })
-        .count();
-    println!("workers      {} tracked, {} live", workers.len(), live);
+    println!(
+        "workers      {} tracked, {} live",
+        workers.len(),
+        live_count(&workers)
+    );
+    // Nobody runs mx in a folder that is gone, so its workers would never show.
+    for gone in util::vanished_projects() {
+        let live = registry::list(&gone).map_or(0, |workers| live_count(&workers));
+        if live > 0 {
+            let gone = util::display_safe(&gone.display().to_string(), false);
+            println!(
+                "warning     project   {gone} no longer exists but {live} of its worker(s) still run; see `mx --root {} worker list`",
+                util::shell_quote(&gone)
+            );
+        }
+    }
     if !cfg.general.status_hint {
         println!("hint        status hint disabled");
     }
