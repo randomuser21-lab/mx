@@ -1,7 +1,7 @@
 //! The dashboard's state, types and module map. Key handling lives in
 //! [`keys`], the live filter in [`filter`], the worker tree in [`tree`], the
 //! log overlay's window in [`log`], the unread-feed bookkeeping in [`state`],
-//! and frame composition and painting in [`paint`].
+//! and frame composition and painting in [`mod@paint`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

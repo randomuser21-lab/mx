@@ -23,7 +23,7 @@
 //!
 //! The module is split by concern: [`base64`] (the opaque cursor codec),
 //! [`cursor`] (the cursor type, its file format, per-reader keys/paths, the
-//! per-pair lock and the orphan sweep), [`line`] (the line/result/outcome
+//! per-pair lock and the orphan sweep), [`mod@line`] (the line/result/outcome
 //! shapes and their JSON rendering), [`path`] (the outbox path), [`append`]
 //! (append-only writes and rotation) and [`read`] (the channel scan and
 //! pending-commit protocol). The public surface is re-exported here so

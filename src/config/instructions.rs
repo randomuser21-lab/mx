@@ -4,7 +4,7 @@
 //! A worker is steered through the mx CLI alone, so this text describes the
 //! verbs (`mx worker spawn|list|wait|inbox|submit-result`) and nothing else:
 //! there is no tool list, no server and no allowlist to advertise. The system
-//! brief ([`crate::config::brief`]) is a pointer to `mx --help` on purpose: it
+//! brief ([`crate::config::brief()`]) is a pointer to `mx --help` on purpose: it
 //! no longer repeats this text on every spawn, so the project context file is
 //! where the rule lives. `mx init`'s orchestrator notes are prose of their own:
 //! they are written once and never regenerated, so an install cannot keep them

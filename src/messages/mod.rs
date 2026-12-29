@@ -14,8 +14,8 @@
 //!
 //! The module is split by concern:
 //! - [`paths`] locates the log, cursor and outbound queue on disk.
-//! - [`line`] renders the JSON line one delivered message records as.
-//! - [`append`] writes a delivered message (or queues it) and forgets a worker.
+//! - [`mod@line`] renders the JSON line one delivered message records as.
+//! - [`mod@append`] writes a delivered message (or queues it) and forgets a worker.
 //! - [`drain`] moves worker-queued lines into the recipients' logs.
 //! - [`reclaim`] folds back claims a crashed drain left behind.
 //! - [`route`] parses one queued line and rate-limits warnings.
