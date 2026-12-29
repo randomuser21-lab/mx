@@ -137,7 +137,14 @@ impl Tmux {
             // (free-pi, docs/sharp-edges.md) would park it in its composer.
             return self.paste_text_target(target, text, false);
         }
-        let out = self.run(["send-keys", "-t", target, "-l", "--", text])?;
+        self.send_literal(target, text)
+    }
+
+    /// Type `text` as it is. `-l` keeps key names literal, but tmux still takes
+    /// a final `;` as its command separator, so that one is escaped.
+    fn send_literal(&self, target: &str, text: &str) -> Result<(), String> {
+        let text = Self::escape_trailing_semicolon(text);
+        let out = self.run(["send-keys", "-t", target, "-l", "--", &text])?;
         if !out.status.success() {
             return Err(tmux_error("send-keys", &out));
         }
@@ -168,27 +175,25 @@ impl Tmux {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| spawn_error(&e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            if let Err(e) = stdin.write_all(text.as_bytes()) {
-                // The child (tmux load-buffer) is still running; reap it so
-                // a failed write does not leave a zombie in this long-lived
-                // process. Drop stdin first so the child sees a closed pipe.
-                drop(stdin);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "cannot write tmux buffer: {}",
-                    crate::util::display_safe(&e.to_string(), false)
-                ));
-            }
-        }
-        // The stdin write end was taken and dropped above, so the child
-        // sees EOF and drive() can wait under the same deadline as every
-        // other tmux call instead of blocking a send forever.
+        // A text bigger than the pipe buffer blocks the writer until tmux reads
+        // it, so the write runs on its own thread and `drive` keeps the
+        // deadline: killing a wedged child closes the pipe and ends the write.
+        // The thread drops stdin when it is done, which is the child's EOF.
+        let writer = child.stdin.take().map(|mut stdin| {
+            let payload = text.as_bytes().to_vec();
+            std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &payload))
+        });
         let loaded = drive(child).map_err(|e| format!("cannot load tmux buffer: {e}"))?;
         if !loaded.status.success() {
             return Err(tmux_error("load-buffer", &loaded));
+        }
+        // The child has exited, so the write has ended too. A success that did
+        // not take the whole text holds a cut message.
+        if let Some(Ok(Err(e))) = writer.map(std::thread::JoinHandle::join) {
+            return Err(format!(
+                "cannot write tmux buffer: {}",
+                crate::util::display_safe(&e.to_string(), false)
+            ));
         }
         let mut paste = vec!["paste-buffer", "-d"];
         if bracketed {
@@ -242,12 +247,7 @@ impl Tmux {
             Key::Paste(text) => self.type_text(session, &text),
             Key::Char(ch) => {
                 let mut buf = [0u8; 4];
-                let text = ch.encode_utf8(&mut buf);
-                let out = self.run(["send-keys", "-t", &target, "-l", "--", text])?;
-                if !out.status.success() {
-                    return Err(tmux_error("send-keys", &out));
-                }
-                Ok(())
+                self.send_literal(&target, ch.encode_utf8(&mut buf))
             }
             Key::Unknown => Ok(()),
             other => {
