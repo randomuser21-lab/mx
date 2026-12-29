@@ -222,7 +222,7 @@ impl Cursor {
         root: &Path,
         name: &str,
         cursor: Cursor,
-        generation: Option<u64>,
+        generation: Option<Generation>,
     ) -> Result<(), String> {
         save_cursor_after_generation_reset_with_generation(
             root,
@@ -310,46 +310,60 @@ pub(super) fn lock_cursor(root: &Path, cursor_file: &Path) -> Result<CursorLockG
     Ok(CursorLockGuard { _file: file })
 }
 
-/// Fingerprint of one channel-file generation: a hash of its (device,
-/// inode) pair. Appends and in-place truncation keep it; a rotation rename
-/// moves it to `<path>.1` while the fresh file gets a new one, and a
-/// replacement-by-rename likewise lands on a new inode (created while the
-/// old file still existed, so the number cannot be a reuse of the old one).
-/// The generation fingerprint of a kept outbox, from a name and directory.
-/// Mirrors what the recording path derives from a `Worker`, for the forget that
-/// has no record left to ask.
-fn outbox_generation_at(name: &str, dir: &Path) -> Option<u64> {
-    match fs::metadata(super::path::outbox_path_into_for(name, dir)) {
-        Ok(meta) => {
-            #[cfg(unix)]
-            let generation = Some(generation_fingerprint(&meta));
-            #[cfg(not(unix))]
-            let generation = generation_fingerprint(&meta);
-            generation
+/// Which generation of a channel file a cursor belongs to.
+///
+/// `file` is a hash of the (device, inode) pair: appends and in-place
+/// truncation keep it, a rotation rename moves it to `<path>.1`. It is not
+/// enough alone, because the inode a rotation frees is often the next one the
+/// filesystem hands out: after two rotations the live file can carry the inode
+/// of the generation the cursor was in. `born`, the inode's creation time in
+/// nanoseconds, tells those apart and also orders generations. It is `None` on
+/// a filesystem that does not record it and in a cursor file written before it
+/// was saved; then only `file` is compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Generation {
+    file: u64,
+    born: Option<u64>,
+}
+
+impl Generation {
+    pub(super) fn of(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for value in [meta.dev(), meta.ino()] {
+            hash ^= value;
+            hash = hash.wrapping_mul(0x100_0000_01b3);
         }
-        Err(_) => None,
+        let born = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_nanos()).ok());
+        Self { file: hash, born }
+    }
+
+    pub(super) fn is_same(self, other: Self) -> bool {
+        self.file == other.file
+            && match (self.born, other.born) {
+                (Some(mine), Some(theirs)) => mine == theirs,
+                _ => true,
+            }
+    }
+
+    /// Known to have been created after `other`; `false` when either creation
+    /// time is unknown.
+    pub(super) fn is_newer_than(self, other: Self) -> bool {
+        matches!((self.born, other.born), (Some(mine), Some(theirs)) if mine > theirs)
     }
 }
 
-/// On unix the hash itself; on platforms without inode numbers there is
-/// no fingerprint (`None`), where generation detection falls back to the
-/// legacy offset-past-EOF check. Callers holding an `Option<u64>`
-/// generation wrap the unix hash in `Some` under `#[cfg(unix)]`, so the
-/// `Option` handling at those call sites is unchanged.
-#[cfg(unix)]
-pub(super) fn generation_fingerprint(meta: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt as _;
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for value in [meta.dev(), meta.ino()] {
-        hash ^= value;
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    hash
-}
-
-#[cfg(not(unix))]
-pub(super) fn generation_fingerprint(_meta: &fs::Metadata) -> Option<u64> {
-    None
+/// The generation of a kept outbox, from a name and directory. Mirrors what
+/// the recording path derives from a `Worker`, for the forget that has no
+/// record left to ask.
+fn outbox_generation_at(name: &str, dir: &Path) -> Option<Generation> {
+    fs::metadata(super::path::outbox_path_into_for(name, dir))
+        .ok()
+        .map(|meta| Generation::of(&meta))
 }
 
 fn remove_cursor_file(path: &Path) -> Result<(), String> {
@@ -538,11 +552,11 @@ pub(super) fn load_cursor(cursor_file: &Path, label: &str) -> (Cursor, Option<St
 /// (`None` for a cursor file written before generations were recorded, or
 /// an unreadable/missing file). The generation is what lets `read.rs`
 /// tell an append from a rotation even when the fresh file has already
-/// grown past the stored offset; see `generation_fingerprint`.
+/// grown past the stored offset; see [`Generation`].
 pub(super) fn load_cursor_with_generation(
     cursor_file: &Path,
     label: &str,
-) -> (Cursor, Option<u64>, Option<String>) {
+) -> (Cursor, Option<Generation>, Option<String>) {
     let unreadable = |detail: String| {
         format!(
             "{}: unreadable {} cursor ({}), reading from the start",
@@ -669,7 +683,10 @@ pub(super) fn load_cursor_with_generation(
                     .map(|(_, v)| v)
                     .and_then(Json::as_u64)
             };
-            let generation = field("generation");
+            let generation = field("generation").map(|file| Generation {
+                file,
+                born: field("born"),
+            });
             Some((
                 Cursor {
                     byte_offset: field("byte_offset")?,
@@ -695,12 +712,13 @@ pub(super) fn load_cursor_with_generation(
 
 /// The pretty shape `save_cursor` writes, read without a JSON tree:
 /// `{\n  "byte_offset": N,\n  "last_line": M\n}\n`, with an optional
-/// `"generation": G` line after them. `byte_offset` is mandatory and
+/// `"generation": G` line (and `"born": B`) after them. `byte_offset` is mandatory and
 /// `last_line` defaults to 0, exactly as in the slow path.
-fn parse_cursor_file(text: &str) -> Option<(Cursor, Option<u64>)> {
+fn parse_cursor_file(text: &str) -> Option<(Cursor, Option<Generation>)> {
     let mut offset = None;
     let mut line = None;
-    let mut generation = None;
+    let mut file = None;
+    let mut born = None;
     for row in text.lines() {
         let row = row.trim();
         if let Some(rest) = row.strip_prefix("\"byte_offset\":") {
@@ -708,7 +726,9 @@ fn parse_cursor_file(text: &str) -> Option<(Cursor, Option<u64>)> {
         } else if let Some(rest) = row.strip_prefix("\"last_line\":") {
             line = Some(rest.trim().trim_end_matches(',').parse().ok()?);
         } else if let Some(rest) = row.strip_prefix("\"generation\":") {
-            generation = Some(rest.trim().trim_end_matches(',').parse().ok()?);
+            file = Some(rest.trim().trim_end_matches(',').parse().ok()?);
+        } else if let Some(rest) = row.strip_prefix("\"born\":") {
+            born = Some(rest.trim().trim_end_matches(',').parse().ok()?);
         }
     }
     Some((
@@ -716,10 +736,11 @@ fn parse_cursor_file(text: &str) -> Option<(Cursor, Option<u64>)> {
             byte_offset: offset?,
             last_line: line.unwrap_or(0),
         },
-        generation,
+        file.map(|file| Generation { file, born }),
     ))
 }
 
+#[cfg(test)]
 pub(super) fn save_cursor(root: &Path, cursor_file: &Path, cursor: Cursor) -> Result<(), String> {
     save_cursor_inner(root, cursor_file, cursor, false, None)
 }
@@ -729,7 +750,7 @@ pub(super) fn save_cursor_with_generation(
     root: &Path,
     cursor_file: &Path,
     cursor: Cursor,
-    generation: Option<u64>,
+    generation: Option<Generation>,
 ) -> Result<(), String> {
     save_cursor_inner(root, cursor_file, cursor, false, generation)
 }
@@ -743,6 +764,7 @@ pub(super) fn save_cursor_with_generation(
 /// `existing.max(cursor)` there would leave it past EOF forever,
 /// replaying the new file's lines on every read until it grew past the
 /// phantom offset again.
+#[cfg(test)]
 pub(super) fn save_cursor_after_generation_reset(
     root: &Path,
     cursor_file: &Path,
@@ -753,14 +775,14 @@ pub(super) fn save_cursor_after_generation_reset(
 
 /// Generation-reset save that also records the new channel generation, so
 /// the next read of this reader can tell an append from a rotation. The
-/// fingerprint is (device, inode): it proves a rename happened, and it does
-/// NOT move when the file is truncated in place, so a channel truncated and
-/// regrown past the stored offset is indistinguishable from an append here.
+/// generation proves a rename happened, and it does NOT move when the file is
+/// truncated in place, so a channel truncated and regrown past the stored
+/// offset is indistinguishable from an append here.
 pub(super) fn save_cursor_after_generation_reset_with_generation(
     root: &Path,
     cursor_file: &Path,
     cursor: Cursor,
-    generation: Option<u64>,
+    generation: Option<Generation>,
 ) -> Result<(), String> {
     save_cursor_inner(root, cursor_file, cursor, true, generation)
 }
@@ -770,8 +792,9 @@ fn save_cursor_inner(
     cursor_file: &Path,
     cursor: Cursor,
     generation_reset: bool,
-    generation: Option<u64>,
+    generation: Option<Generation>,
 ) -> Result<(), String> {
+    use std::fmt::Write as _;
     registry::ensure_state(root)?;
     // Monotone, unless `generation_reset`: the persisted cursor never
     // moves backward within a generation. The scan in `read_channel_pending`
@@ -793,18 +816,20 @@ fn save_cursor_inner(
         let (existing, _warning) = load_cursor(cursor_file, "");
         existing.max(cursor)
     };
-    // The generation line is additive: a reader that does not know it
-    // (an older mx, the fast path above) simply ignores the extra field.
-    let text = match generation {
-        Some(generation) => format!(
-            "{{\n  \"byte_offset\": {},\n  \"last_line\": {},\n  \"generation\": {}\n}}\n",
-            cursor.byte_offset, cursor.last_line, generation
-        ),
-        None => format!(
-            "{{\n  \"byte_offset\": {},\n  \"last_line\": {}\n}}\n",
-            cursor.byte_offset, cursor.last_line
-        ),
-    };
+    // The generation lines are additive: a reader that does not know them
+    // (an older mx) simply ignores the extra fields.
+    let mut text = format!(
+        "{{\n  \"byte_offset\": {},\n  \"last_line\": {}",
+        cursor.byte_offset, cursor.last_line
+    );
+    // `write!` into a `String` is infallible.
+    if let Some(Generation { file, born }) = generation {
+        let _ = write!(text, ",\n  \"generation\": {file}");
+        if let Some(born) = born {
+            let _ = write!(text, ",\n  \"born\": {born}");
+        }
+    }
+    text.push_str("\n}\n");
     atomic_write_durable(cursor_file, &text, false).map_err(|e| {
         format!(
             "cannot write {}: {}",
