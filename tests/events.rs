@@ -76,6 +76,48 @@ fn spawn_watch_child(p: &Project, args: &[&str]) -> Child {
         .unwrap()
 }
 
+/// The lines a child prints, as they come.
+fn lines_of(child: &mut Child) -> std::sync::mpsc::Receiver<String> {
+    use std::io::BufRead as _;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// The hook log once it has `count` lines, and shortly after, so that a run too
+/// many shows.
+fn hook_runs(log: &std::path::Path, count: usize) -> Vec<String> {
+    let read = || -> Vec<String> {
+        fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while read().len() < count && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    read()
+}
+
+fn run_ok(p: &Project, args: &[&str]) -> String {
+    let (ok, out, err) = p.run(args);
+    assert!(ok, "{args:?}: {err}");
+    out
+}
+
 #[test]
 fn finished_event_and_hook_fire_once_with_report_and_env() {
     let p = Project::new("events-finish");
@@ -172,19 +214,7 @@ fn watch_since_replays_events_from_an_earlier_cursor() {
     assert!(ok, "{err}");
 
     let mut child = spawn_watch_child(&p, &["worker", "watch", "--all", "--json", "--since", "0"]);
-    let stdout = child.stdout.take().expect("piped stdout");
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        use std::io::BufRead as _;
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
+    let rx = lines_of(&mut child);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut lines: Vec<String> = Vec::new();
     loop {
@@ -214,4 +244,207 @@ fn watch_since_replays_events_from_an_earlier_cursor() {
     assert!(finished.contains("\"name\":\"gamma\""), "{finished}");
     assert!(finished.contains("\"status\":\"done\""), "{finished}");
     assert!(finished.contains("\"report\":\"ready\""), "{finished}");
+}
+
+/// P0-08: a message reopens a worker that failed, so its second report counts:
+/// status, event and hook.
+#[test]
+fn a_worker_reopened_by_a_message_finishes_a_second_time() {
+    let p = Project::new("events-second-turn");
+    write_config(&p.dir);
+    let hook_log = add_finish_hook(&p);
+    spawn_one(&p, "kid");
+    let (ok, _, _) = p.run(&[
+        "worker",
+        "submit-result",
+        "kid",
+        "--fail",
+        "--summary",
+        "one",
+    ]);
+    assert!(!ok, "a recorded failure exits 1");
+    run_ok(&p, &["worker", "send", "kid", "fix it and try again"]);
+    let (ok, _, _) = p.run(&["worker", "wait", "kid", "--timeout", "1"]);
+    assert!(!ok, "wait must wait for the second turn");
+    run_ok(&p, &["worker", "submit-result", "kid", "--summary", "two"]);
+    run_ok(&p, &["worker", "wait", "kid", "--timeout", "1"]);
+
+    let runs = hook_runs(&hook_log, 2);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs
+        .iter()
+        .any(|r| r.starts_with("kid|error|") && r.ends_with("|one")));
+    assert!(runs
+        .iter()
+        .any(|r| r.starts_with("kid|done|") && r.ends_with("|two")));
+}
+
+/// P1-21: a worker spawned under a name that reported before does not inherit
+/// that report when it dies without one.
+#[test]
+fn a_successor_does_not_report_the_result_of_its_predecessor() {
+    let p = Project::new("events-successor");
+    write_config(&p.dir);
+    let hook_log = add_finish_hook(&p);
+    spawn_one(&p, "api");
+    run_ok(
+        &p,
+        &["worker", "submit-result", "api", "--summary", "all good"],
+    );
+    run_ok(&p, &["worker", "kill", "api", "--forget"]);
+    spawn_one(&p, "api");
+    let (ok, _, err) = p.run_env(&["worker", "list"], &[("MX_FAKE_PANE_DEAD", "1")]);
+    assert!(ok, "{err}");
+    let runs = hook_runs(&hook_log, 2);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(
+        runs[1].starts_with("api|exited|") && runs[1].ends_with('|'),
+        "{runs:?}"
+    );
+    // The history stays readable, marked as what it is.
+    let (ok, out, err) = p.run(&["worker", "inbox", "api", "--reset"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("all good"), "{out}");
+    assert!(err.contains("line 1 of the outbox"), "{err}");
+}
+
+/// TEST-13: whatever ends a worker, and whatever happens to it afterwards, the
+/// hook runs once.
+#[test]
+fn the_hook_runs_once_for_every_way_to_end() {
+    let p = Project::new("events-hook-once");
+    write_config(&p.dir);
+    let hook_log = add_finish_hook(&p);
+    for name in ["reported", "failed", "parked", "closed"] {
+        spawn_one(&p, name);
+    }
+    run_ok(
+        &p,
+        &["worker", "submit-result", "reported", "--summary", "r"],
+    );
+    run_ok(&p, &["worker", "status", "failed", "error"]);
+    run_ok(&p, &["worker", "status", "parked", "paused"]);
+    run_ok(&p, &["worker", "kill", "closed"]);
+    spawn_one(&p, "crashed");
+    let dead = [("MX_FAKE_PANE_DEAD", "1")];
+    for _ in 0..2 {
+        let (ok, _, err) = p.run_env(&["worker", "list"], &dead);
+        assert!(ok, "{err}");
+    }
+    for name in ["reported", "failed", "parked", "closed", "crashed"] {
+        run_ok(&p, &["worker", "kill", name]);
+        run_ok(&p, &["worker", "kill", name, "--forget"]);
+    }
+    let mut runs: Vec<String> = hook_runs(&hook_log, 5)
+        .iter()
+        .map(|run| run.split('|').take(2).collect::<Vec<_>>().join(" "))
+        .collect();
+    runs.sort();
+    assert_eq!(
+        runs,
+        [
+            "closed killed",
+            "crashed exited",
+            "failed error",
+            "parked paused",
+            "reported done"
+        ]
+    );
+}
+
+/// P1-23: a report too long for an environment variable is cut when it is
+/// written, and still reaches the inbox, the event and the hook.
+#[test]
+fn a_very_long_report_is_cut_and_still_delivered() {
+    let p = Project::new("events-long-report");
+    write_config(&p.dir);
+    let hook_log = add_finish_hook(&p);
+    spawn_one(&p, "novel");
+    let text = "word ".repeat(1 << 20);
+    let (ok, _, err) = p.run_stdin(&["worker", "submit-result", "novel", "--stdin"], &text, &[]);
+    assert!(ok, "{err}");
+    assert!(err.contains("--artifact"), "{err}");
+    let runs = hook_runs(&hook_log, 1);
+    assert_eq!(runs.len(), 1, "the hook did not run");
+    assert!(
+        runs[0].contains("[truncated by mx: "),
+        "no note in the report"
+    );
+    let out = run_ok(&p, &["worker", "inbox", "novel"]);
+    assert!(out.len() < 70_000 && out.contains("[truncated by mx: "));
+}
+
+/// P1-24: a `done` that waits in the status channel is not outranked by a
+/// message, and a broadcast leaves it at that.
+#[test]
+fn a_queued_report_survives_a_message() {
+    let p = Project::new("events-queued-send");
+    write_config(&p.dir);
+    spawn_one(&p, "kid");
+    // Without the registry lock the report can only be queued.
+    let lock = state_dir(&p.dir).join("workers.lock");
+    let _ = fs::remove_file(&lock);
+    fs::create_dir(&lock).unwrap();
+    let out = run_ok(
+        &p,
+        &["worker", "submit-result", "kid", "--summary", "ready"],
+    );
+    assert!(out.contains("queued"), "{out}");
+    fs::remove_dir(&lock).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    run_ok(&p, &["worker", "send", "kid", "and now this"]);
+    let statuses: Vec<String> = event_lines(&p)
+        .iter()
+        .map(|line| {
+            let rest = line.split("\"status\":\"").nth(1).unwrap();
+            rest.split('"').next().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(statuses, ["running", "done", "running"]);
+}
+
+/// P2-22 and TEST-14: a name nobody has is an error, and a watch prints only
+/// the names asked for, from where it was told to, and no half line.
+#[test]
+fn watch_filters_resumes_and_waits_for_whole_lines() {
+    use std::io::Write as _;
+    let p = Project::new("events-watch-names");
+    write_config(&p.dir);
+    spawn_one(&p, "one");
+    spawn_one(&p, "two");
+    let (ok, _, err) = p.run(&["worker", "watch", "one", "nobody"]);
+    assert!(!ok);
+    assert!(err.contains("unknown worker `nobody`"), "{err}");
+
+    run_ok(
+        &p,
+        &["worker", "submit-result", "one", "--summary", "first"],
+    );
+    run_ok(
+        &p,
+        &["worker", "submit-result", "two", "--summary", "second"],
+    );
+    // Events 1 and 2 are the spawns: resume after them, for `two` only.
+    let mut child = spawn_watch_child(&p, &["worker", "watch", "two", "--json", "--since", "2"]);
+    let rx = lines_of(&mut child);
+    let next = |ms| rx.recv_timeout(Duration::from_millis(ms));
+    let replayed = next(5000).unwrap();
+    // The same event once more, written in two halves.
+    let again = replayed.replacen("\"seq\":4", "\"seq\":5", 1) + "\n";
+    let (start, rest) = again.split_at(again.len() / 2);
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(state_dir(&p.dir).join("events.jsonl"))
+        .unwrap();
+    log.write_all(start.as_bytes()).unwrap();
+    let half = next(900);
+    log.write_all(rest.as_bytes()).unwrap();
+    let whole = next(5000);
+    let more = next(700);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(replayed.contains("\"report\":\"second\""));
+    assert!(half.is_err(), "half a line was printed: {half:?}");
+    assert!(whole.unwrap().contains("\"seq\":5"));
+    assert!(more.is_err(), "an event was printed twice: {more:?}");
 }
