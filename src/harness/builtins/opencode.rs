@@ -70,19 +70,35 @@ impl HarnessDriver for Driver {
     }
 
     fn login_check(&self) -> Option<LoginCheck> {
-        Some(LoginCheck {
-            path: opencode_config_home().join("auth.json"),
-            hint: "run `opencode auth login` and pick a provider",
-        })
+        // `auth.json` moved from the config home to the data home, and newer
+        // versions may keep the login in their database. A file that is there
+        // proves a login; no file proves nothing, so report no check rather
+        // than a false "signed out".
+        [opencode_data_home(), opencode_config_home()]
+            .into_iter()
+            .map(|dir| dir.join("auth.json"))
+            .find(|path| path.is_file())
+            .map(|path| LoginCheck {
+                path,
+                hint: "run `opencode auth login` and pick a provider",
+            })
     }
 }
 
-/// `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`.
-///
-/// The directory `OpenCode` keeps its own `auth.json` in, which is the whole use
-/// of this path: `mx install opencode` writes no config any more, so only the
-/// doctor login check reads it.
-pub(crate) fn opencode_config_home() -> PathBuf {
+/// `$XDG_DATA_HOME/opencode`, else `~/.local/share/opencode`: where `OpenCode`
+/// keeps `auth.json`.
+fn opencode_data_home() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::util::home_dir().map(|home| home.join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from(".local/share"));
+    base.join("opencode")
+}
+
+/// `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`: where older versions
+/// kept `auth.json`. Only the login check reads either directory.
+fn opencode_config_home() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)

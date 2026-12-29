@@ -41,6 +41,17 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
         }
     }
     let mut workers = registry::list(root)?;
+    // A name nobody carries is a typo, not an empty answer, in every output
+    // mode. Asked of the whole registry, so `--objective` cannot turn a worker
+    // that exists into an unknown one.
+    if let Some(name) = only.as_deref() {
+        if !workers.iter().any(|w| *w.name == *name) {
+            return Err(format!(
+                "unknown worker `{}`\n\n  `mx worker list` shows the workers that exist",
+                util::display_safe(name, false)
+            ));
+        }
+    }
     if let Some(name) = objective.as_deref() {
         let slug = crate::objective::slug(name);
         workers.retain(|w| *w.objective == slug);
@@ -70,15 +81,9 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
         return Ok(0);
     }
     if workers.is_empty() {
-        // Three different empty answers, because they mean three different
-        // things. A filter that matched nothing used to print "No workers yet"
-        // while five were running, and pointed at `spawn` instead of the typo.
-        if let Some(name) = only.as_deref() {
-            return Err(format!(
-                "unknown worker `{}`\n\n  `mx worker list` shows the workers that exist",
-                util::display_safe(name, false)
-            ));
-        }
+        // Two different empty answers, because they mean two different things.
+        // A filter that matched nothing used to print "No workers yet" while
+        // five were running, and pointed at `spawn` instead of the filter.
         if let Some(name) = objective.as_deref() {
             println!(
                 "No worker matches --objective `{}`.",

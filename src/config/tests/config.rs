@@ -249,8 +249,7 @@ fn generated_config_writes_the_harness_args() {
         codex.contains(r#"args = ["-a", "never", "-s", "workspace-write", "--no-alt-screen"]"#),
         "{codex}"
     );
-    // The other harnesses keep an explicit empty list rather than losing
-    // the key: a missing key inherits the default, which is not the same.
+    // An empty list is shown too, so the key is visible and editable.
     let claude = text.split("[harnesses.claude]").nth(1).unwrap();
     let claude = claude.split("[harnesses.").next().unwrap();
     assert!(claude.contains("args = []"), "{claude}");

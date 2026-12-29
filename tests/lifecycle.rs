@@ -2699,10 +2699,10 @@ fn models_reads_a_table_by_column() {
     );
 }
 
-/// A `models_command` that exits non-zero is a hard error: its stderr is
-/// surfaced, not swallowed into an empty list.
+/// A `models_command` that exits non-zero surfaces its stderr. The static list
+/// answers in its place; without one the command fails.
 #[test]
-fn models_command_failure_is_an_error_with_stderr() {
+fn models_command_failure_surfaces_stderr_and_falls_back() {
     let p = Project::new("models-fail");
     write_config(&p.dir);
     let config = state_dir(&p.dir).join("config.toml");
@@ -2713,8 +2713,15 @@ fn models_command_failure_is_an_error_with_stderr() {
          models_command = [\"sh\", \"-c\", \"echo kaboom >&2; exit 3\"]\n",
     );
     fs::write(&config, text).unwrap();
+    let (ok, out, err) = p.run(&["models", "boom"]);
+    assert!(ok, "the static list answers: {err}");
+    assert_eq!(out, "fallback\n");
+    assert!(err.contains("kaboom"), "stderr must be surfaced: {err}");
+
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("models = [\"fallback\"]\n", "")).unwrap();
     let (ok, _, err) = p.run(&["models", "boom"]);
-    assert!(!ok, "a failing models_command must fail the command");
+    assert!(!ok, "a failing models_command with no fallback must fail");
     assert!(err.contains("kaboom"), "stderr must be surfaced: {err}");
 }
 

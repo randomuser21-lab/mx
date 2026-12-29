@@ -2,12 +2,19 @@ use super::{toml_string, Vars};
 use std::fmt::Write as _;
 use std::path::Path;
 
+/// The project file `mx init` writes: every setting at its built-in default,
+/// commented out. An active default would override the user's global config in
+/// each initialised project without a word.
 pub(crate) fn default_config_text() -> String {
     let cfg = super::Config::default();
     let mut out = String::new();
     out.push_str("# Multiplexeur — mx workers, each in its own harness session\n");
     out.push_str("# Layered over the global config. This file lives in the global\n");
-    out.push_str("# per-project store (see `mx config` for the path in effect).\n\n");
+    out.push_str("# per-project store (see `mx config` for the path in effect).\n");
+    out.push_str("# Every setting is commented out and shows mx's built-in default: a\n");
+    out.push_str(
+        "# commented line follows the global config, an uncommented one wins over it.\n\n",
+    );
     out.push_str("[general]\n");
     let _ = writeln!(out, "default_harness = \"{}\"", cfg.general.default_harness);
     let _ = writeln!(out, "session_prefix = \"{}\"", cfg.general.session_prefix);
@@ -51,7 +58,7 @@ pub(crate) fn default_config_text() -> String {
         cfg.general.approve_timeout_secs
     );
     out.push_str(
-        "# [notifications]\n# on_worker_finish = \"tmux display-message 'worker done'\"\n\n",
+        "[notifications]\n# on_worker_finish = \"tmux display-message 'worker done'\"\n\n",
     );
     for h in &cfg.harnesses {
         let _ = writeln!(out, "[harnesses.{}]", h.name);
@@ -89,9 +96,7 @@ pub(crate) fn default_config_text() -> String {
             let _ = writeln!(out, "resume_args = [{args}]");
         }
         // The model fields are part of the same contract: a generated file that
-        // omitted them silently pinned `command`/`args`/`prompt` while
-        // inheriting these from the built-in, so a user who edited one list had
-        // no way to see the others existed.
+        // omitted them would leave a user no way to see that they exist.
         let _ = writeln!(out, "model_args = {}", toml_string_array(&h.model_args));
         let _ = writeln!(out, "models = {}", toml_string_array(&h.models));
         let _ = writeln!(
@@ -103,6 +108,20 @@ pub(crate) fn default_config_text() -> String {
         let _ = writeln!(out, "models_column = {}", h.models_column);
         let _ = writeln!(out, "models_skip_lines = {}", h.models_skip_lines);
         let _ = writeln!(out, "enabled = {}", h.enabled);
+        out.push('\n');
+    }
+    comment_settings(&out)
+}
+
+/// Comment out every `key = value` line. The section headers stay active, so
+/// uncommenting one key is enough; an empty section sets nothing.
+fn comment_settings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 512);
+    for line in text.lines() {
+        if !(line.is_empty() || line.starts_with(['#', '['])) {
+            out.push_str("# ");
+        }
+        out.push_str(line);
         out.push('\n');
     }
     out

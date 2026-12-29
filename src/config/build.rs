@@ -113,6 +113,16 @@ pub(super) fn validate_template_placeholders(
 }
 
 impl Harness {
+    /// Whether `--` before the prompt keeps a task such as `- fix A` from being
+    /// read as an option. Only the harnesses whose command line is known to
+    /// honour it: elsewhere `--` could itself become the prompt.
+    fn takes_end_of_options(&self) -> bool {
+        matches!(
+            crate::harness::from_name(&self.name).spec.name,
+            "claude" | "codex" | "pi"
+        )
+    }
+
     /// The executable prefix plus arguments, ready for a POSIX shell.
     pub(crate) fn build_command(&self, vars: &Vars<'_>) -> String {
         self.build(vars, false)
@@ -177,6 +187,9 @@ impl Harness {
         } else {
             let prompt = expand(&self.prompt, vars);
             if !prompt.trim().is_empty() {
+                if prompt.starts_with('-') && self.takes_end_of_options() {
+                    part!("--");
+                }
                 part!(crate::util::shell_quote(&prompt));
             }
         }

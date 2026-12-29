@@ -6,7 +6,7 @@
 use crate::config::{self, Config};
 use crate::util::{self, ensure_dir, project_config_path, project_state_dir, which};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 /// `mx install [HARNESS]`.
 ///
 /// A worker is controlled through the CLI alone, so there is no harness
@@ -72,25 +72,23 @@ pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
     })?;
     let path = project_config_path(root);
     if path.exists() {
-        // If the file does not parse, `init` is the repair command: keep the
-        // broken file as a backup and write a fresh one.
-        let valid = Config::load(root).is_ok();
-        if valid {
+        // If this file is the broken one, `init` is the repair command: keep it
+        // as a backup and write a fresh one. A global file that does not load
+        // says nothing about this one, which must then survive.
+        if Config::load_failure(root).project.is_none() {
             println!(
                 "config already exists: {}",
                 util::display_safe(&path.display().to_string(), false)
             );
         } else {
-            let backup = path.with_extension("toml.invalid");
             // A failed backup must not be swallowed: overwriting the broken
             // file after a failed copy would destroy the user's data while
             // printing a backup path that does not exist. Abort before the
             // write so the invalid file is left untouched.
-            fs::copy(&path, &backup).map_err(|e| {
+            let backup = back_up(&path).map_err(|e| {
                 format!(
-                    "cannot back up {} to {}: {}; left the invalid config untouched",
+                    "cannot back up {}: {}; left the invalid config untouched",
                     util::display_safe(&path.display().to_string(), false),
-                    util::display_safe(&backup.display().to_string(), false),
                     util::display_safe(&e.to_string(), false)
                 )
             })?;
@@ -133,7 +131,49 @@ pub(crate) fn cmd_init(root: &Path) -> Result<i32, String> {
         "Add this to your orchestrator instructions if useful:\n  See {}",
         util::display_safe(&notes.display().to_string(), false)
     );
-    Ok(0)
+    // The project file is good from here on, so a config that still does not
+    // load is broken somewhere `init` never writes. Say it instead of letting
+    // the output above read as a repair.
+    match Config::load(root) {
+        Ok(_) => Ok(0),
+        Err(e) => {
+            println!();
+            print_config_repair_hint(root);
+            Err(format!(
+                "the global config still does not load, and `mx init` does not repair it: {e}"
+            ))
+        }
+    }
+}
+
+/// Copy an invalid config next to itself under the first free
+/// `config.toml.invalid[.N]`: an earlier backup may hold the only good copy.
+fn back_up(path: &Path) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let content = fs::read(path)?;
+    let mode = fs::metadata(path)?.permissions().mode();
+    let mut n = 0u32;
+    loop {
+        let backup = if n == 0 {
+            path.with_extension("toml.invalid")
+        } else {
+            path.with_extension(format!("toml.invalid.{n}"))
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&backup)
+        {
+            Ok(mut file) => {
+                file.write_all(&content)?;
+                return Ok(backup);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Every path `mx config` can resolve without parsing a file, plus the state
@@ -158,6 +198,24 @@ pub(crate) fn print_config_header(root: &Path) {
         "state dir     {}",
         util::display_safe(&util::project_state_dir(root).display().to_string(), false)
     );
+}
+
+/// Which file to fix when the config does not load. `mx init` rewrites the
+/// project file only, so it is advised for that file only.
+pub(crate) fn print_config_repair_hint(root: &Path) {
+    let failure = Config::load_failure(root);
+    if failure.global.is_some() {
+        println!(
+            "  fix {} by hand (`mx init` never touches the global file)",
+            util::display_safe(&util::global_config_path().display().to_string(), false)
+        );
+    }
+    if failure.project.is_some() {
+        println!(
+            "  fix {}, or run `mx init` to back it up and write a fresh one",
+            util::display_safe(&project_config_path(root).display().to_string(), false)
+        );
+    }
 }
 
 pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> i32 {

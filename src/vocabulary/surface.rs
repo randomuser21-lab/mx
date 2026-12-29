@@ -116,7 +116,7 @@ pub(crate) const VERBS: &[Verb] = &[
     // ---- worker verbs ---------------------------------------------------
     Verb {
         path: "worker list",
-        aliases: &["list", "ls"],
+        aliases: &["worker ls", "list", "ls"],
         top_level_aliases: &["list", "ls"],
         flags: &[
             flag("--json", false),

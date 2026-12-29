@@ -148,7 +148,7 @@ pub(crate) fn from_name(name: &str) -> &'static Builtin {
 
 /// Allocation-free, case-insensitive exact match against the built-in table and
 /// its declared aliases.
-fn exact(name: &str) -> Option<&'static Builtin> {
+pub(crate) fn exact(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().copied().find(|b| {
         b.spec.name.eq_ignore_ascii_case(name)
             || b.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
@@ -244,9 +244,9 @@ impl Builtin {
 
 /// A configured name that resolves to a built-in only by naming convention
 /// (`omp-local`, `codex_fast`) is an alias nobody declared: a custom harness
-/// with that name inherits the built-in's launch flags and status source. Warn
-/// once per name per process, because `from_name` runs for every worker of every
-/// list.
+/// with that name is driven like the built-in (spawn plan, task delivery) but
+/// keeps its own config entry. Warn once per name per process, because
+/// `from_name` runs for every worker of every list.
 fn warn_undeclared_alias(name: &str, builtin: &Builtin) {
     use std::collections::HashSet;
     use std::sync::{LazyLock, Mutex};
@@ -261,7 +261,7 @@ fn warn_undeclared_alias(name: &str, builtin: &Builtin) {
     crate::log::warning(
         "harness",
         &format!(
-            "`{}` is not a built-in name but resolves to `{}`: a custom harness with that name inherits its flags and status source",
+            "`{}` is not a built-in name but is driven like `{}`: it gets that harness's session handling, not its command, args or brief",
             crate::util::display_safe(name, false),
             builtin.spec.name
         ),

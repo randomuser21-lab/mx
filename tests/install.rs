@@ -503,11 +503,10 @@ fn init_keeps_invalid_config_when_backup_copy_fails() {
     let p = Project::new("init-backup-fail");
     fs::create_dir_all(state_dir(&p.dir)).unwrap();
     let config = state_dir(&p.dir).join("config.toml");
-    let broken = "this is not valid toml [[[\n";
-    fs::write(&config, broken).unwrap();
-    // A directory at the backup path makes `fs::copy` fail (EISDIR), the
-    // cheapest portable way to force a copy error without touching permissions.
-    fs::create_dir_all(state_dir(&p.dir).join("config.toml.invalid")).unwrap();
+    // A directory cannot be read (EISDIR), the cheapest portable way to force a
+    // copy error without touching permissions. An occupied backup name is not
+    // one any more: init picks the next free name.
+    fs::create_dir_all(&config).unwrap();
 
     let (ok, out, err) = p.run(&["init"]);
     assert!(!ok, "a failed backup must fail init: {out}");
@@ -515,10 +514,9 @@ fn init_keeps_invalid_config_when_backup_copy_fails() {
         out.contains("cannot back up") || err.contains("cannot back up"),
         "the failure must be reported: {out} {err}"
     );
-    assert_eq!(
-        fs::read_to_string(&config).unwrap(),
-        broken,
-        "the invalid config was overwritten despite the failed backup"
+    assert!(
+        config.is_dir(),
+        "the invalid config was replaced despite the failed backup"
     );
     assert!(
         !out.contains("backup: "),
@@ -542,6 +540,45 @@ fn init_backs_up_invalid_config_on_copy_success() {
     assert_eq!(fs::read_to_string(&backup).unwrap(), broken);
     assert!(out.contains("backup: "), "{out}");
     assert_ne!(fs::read_to_string(&config).unwrap(), broken);
+
+    // A second repair keeps the first backup.
+    fs::write(&config, "[broken again\n").unwrap();
+    let (ok, out, err) = p.run(&["init"]);
+    assert!(ok, "{err}");
+    assert_eq!(fs::read_to_string(&backup).unwrap(), broken);
+    let second = state_dir(&p.dir).join("config.toml.invalid.1");
+    assert_eq!(fs::read_to_string(&second).unwrap(), "[broken again\n");
+    assert!(out.contains("config.toml.invalid.1"), "{out}");
+}
+
+/// A broken *global* config says nothing about the project file: `init` must
+/// leave a good one alone and say what is really broken, and `mx config` must
+/// not advise `init` for it.
+#[test]
+fn a_broken_global_config_never_costs_the_project_file() {
+    let p = Project::new("init-global-broken");
+    fs::create_dir_all(state_dir(&p.dir)).unwrap();
+    let config = state_dir(&p.dir).join("config.toml");
+    let good = "[general]\nsession_prefix = \"mine-\"\n";
+    fs::write(&config, good).unwrap();
+    let xdg = p.dir.join("xdg");
+    let global = xdg.join("mx/config.toml");
+    fs::create_dir_all(global.parent().unwrap()).unwrap();
+    fs::write(&global, "[general\n").unwrap();
+    let envs = [("XDG_CONFIG_HOME", xdg.to_str().unwrap())];
+    let global = global.display().to_string();
+
+    let (ok, out, err) = p.run_env(&["init"], &envs);
+    assert!(!ok, "the config still does not load: {out}");
+    assert!(err.contains("does not repair it"), "{err}");
+    assert!(err.contains(&global), "{err}");
+    assert_eq!(fs::read_to_string(&config).unwrap(), good);
+    assert!(!state_dir(&p.dir).join("config.toml.invalid").exists());
+
+    let (ok, out, _) = p.run_env(&["config"], &envs);
+    assert!(!ok);
+    assert!(out.contains(&format!("fix {global} by hand")), "{out}");
+    assert!(!out.contains("or run `mx init`"), "{out}");
 }
 
 /// There is nothing harness-specific to install any more, so the harness

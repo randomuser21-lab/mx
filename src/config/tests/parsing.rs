@@ -121,9 +121,47 @@ fn a_disabled_default_harness_is_refused() {
     assert!(err.ends_with("mine)"), "{err}");
 }
 
+/// Uncomment every `# key = value` line of a generated config.
+fn uncommented(text: &str) -> String {
+    text.lines()
+        .map(|line| match line.strip_prefix("# ") {
+            Some(rest)
+                if rest.split_once(" = ").is_some_and(|(key, _)| {
+                    key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                }) =>
+            {
+                rest
+            }
+            _ => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A project fresh from `mx init` follows the global config: the generated file
+/// shows every default and sets none.
+#[test]
+fn generated_config_leaves_the_global_values_alone() {
+    let mut cfg = Config::default();
+    cfg.apply(
+        parse(
+            "[general]\ndefault_approve = true\nmax_depth = 1\n\n[notifications]\non_worker_finish = \"true\"\n\n[harnesses.codex]\ncommand = \"/opt/codex\"\nargs = [\"--mine\"]\n",
+        )
+        .unwrap(),
+    );
+    cfg.apply(parse(&crate::config::default_config_text()).unwrap());
+    cfg.normalize().unwrap();
+    assert!(cfg.general.default_approve);
+    assert_eq!(cfg.general.max_depth, 1);
+    assert_eq!(cfg.notifications.on_worker_finish, "true");
+    let codex = cfg.harness("codex").unwrap();
+    assert_eq!(codex.command, "/opt/codex");
+    assert_eq!(codex.args, vec!["--mine"]);
+}
+
 #[test]
 fn generated_config_round_trips_through_the_parser() {
-    let layer = parse(&crate::config::default_config_text()).unwrap();
+    let layer = parse(&uncommented(&crate::config::default_config_text())).unwrap();
     let mut cfg = Config::default();
     cfg.apply(layer);
     cfg.normalize().unwrap();
@@ -321,7 +359,9 @@ fn a_declared_alias_names_the_configured_harness() {
     cfg.apply(layer);
     cfg.normalize().unwrap();
     assert_eq!(cfg.harness("codex_fast").unwrap().command, "/opt/x");
-    assert_eq!(cfg.harness("codex-fast").unwrap().name, "codex");
+    let codex = cfg.harness("codex-fast").unwrap();
+    assert_eq!(codex.name, "codex");
+    assert_eq!(codex.command, "codex", "the section leaked into codex");
 
     // An alias-named section overlays the built-in instead of pushing a ghost.
     let layer = parse("[harnesses.free-pi]\nlabel = \"FP\"\n").unwrap();
@@ -338,6 +378,37 @@ fn a_declared_alias_names_the_configured_harness() {
     cfg.general.default_harness = "Free-Pi".to_string();
     cfg.normalize().unwrap();
     assert_eq!(cfg.general.default_harness, "freepi");
+}
+
+/// `[harnesses.claude-yolo]` is a harness of its own. Overlaying it onto
+/// `claude` gave its flags to every claude worker.
+#[test]
+fn a_section_named_after_a_builtin_never_changes_the_builtin() {
+    let layer = parse(
+        "[general]\ndefault_harness = \"claude-yolo\"\n\n[harnesses.claude-yolo]\ncommand = \"claude\"\nargs = [\"--dangerously-skip-permissions\"]\n",
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.apply(layer);
+    cfg.normalize().unwrap();
+    assert!(cfg.harness("claude").unwrap().args.is_empty());
+    let yolo = cfg.harness("claude-yolo").unwrap();
+    assert_eq!(yolo.args, vec!["--dangerously-skip-permissions"]);
+    // Choosing it as the default chooses it, not the built-in.
+    assert_eq!(cfg.general.default_harness, "claude-yolo");
+
+    // It inherits nothing, so a section without a command says so.
+    let mut cfg = Config::default();
+    cfg.apply(parse("[harnesses.codex-fast]\nargs = [\"-x\"]\n").unwrap());
+    let err = cfg.normalize().unwrap_err();
+    assert!(err.contains("`codex-fast` has no command"), "{err}");
+    assert!(err.contains("command = \"codex\""), "{err}");
+}
+
+#[test]
+fn an_array_given_to_a_string_key_is_refused() {
+    let err = parse("[harnesses.claude]\ncommand = [\"claude\"]\n").unwrap_err();
+    assert!(err.starts_with("line 2: expected a string"), "{err}");
 }
 
 #[test]
@@ -439,6 +510,13 @@ fn unescape_handles_the_documented_escapes() {
     assert_eq!(
         layer.harnesses[0].prompt.as_deref(),
         Some("a\nb\tc\rd\\e\"f")
+    );
+
+    // `\UXXXXXXXX` is the eight-digit form; a short one stays literal.
+    let layer = parse("[harnesses.claude]\nprompt = \"\\U0001F600 \\U1F600\"\n").unwrap();
+    assert_eq!(
+        layer.harnesses[0].prompt.as_deref(),
+        Some("\u{1F600} \\U1F600")
     );
 
     // A single-quoted value is literal: no escape processing.

@@ -8,7 +8,7 @@ use crate::commands::{
     cmd_doctor, cmd_feedback, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list, cmd_log,
     cmd_messages, cmd_models, cmd_objective, cmd_open, cmd_prune, cmd_restart, cmd_restore,
     cmd_send, cmd_spawn, cmd_spawn_team, cmd_status, cmd_submit_result, cmd_wait, cmd_watch,
-    print_config_header,
+    print_config_header, print_config_repair_hint,
 };
 use crate::config::socket_for;
 use crate::config::{self, Config};
@@ -135,7 +135,7 @@ fn dispatch_before_config(
                     // stays the one sanitized stderr line every command emits.
                     print_config_header(root);
                     println!();
-                    println!("  fix the file above, or run `mx init` to rewrite the project file");
+                    print_config_repair_hint(root);
                     return Err(e);
                 }
             };
@@ -208,7 +208,7 @@ fn dispatch_after_config(
             reject_extra_args(tail, "mx restore")?;
             cmd_restore(root, cfg)
         }
-        "models" => cmd_models(cfg, tail),
+        "models" => cmd_models(root, cfg, tail),
         // The objective document is shared state behind plain CLI verbs.
         // There is no gate: the orchestrator and every worker share it.
         "objective" | "objectives" => cmd_objective(root, tail),
@@ -282,8 +282,12 @@ fn dispatch_after_config(
         other => {
             // An external `mx-<verb>` on PATH is the last extension point.
             if let Some(bin) = util::which(&format!("mx-{other}")) {
+                // The globals were consumed above, so hand them over through
+                // the variables mx itself reads: the tail stays the command's.
                 let status = std::process::Command::new(bin)
                     .args(tail)
+                    .env("MX_PROJECT", root)
+                    .env("MX_TMUX_SOCKET", &socket)
                     .status()
                     .map_err(|e| {
                         format!(

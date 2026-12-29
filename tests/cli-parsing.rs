@@ -418,3 +418,82 @@ fn the_retired_send_spellings_are_gone() {
     assert!(!ok);
     assert!(err.contains("mx send needs a worker name"), "{err}");
 }
+
+/// A reader that stops early (`| head`) is not an mx failure, on the `println!`
+/// path and on the streamed JSON path alike. The socket's other end is closed
+/// before mx starts, so every write really is refused.
+#[test]
+fn a_closed_stdout_ends_quietly() {
+    let p = Project::new("cli-parsing-epipe");
+    write_config(&p.dir);
+    for args in [&["help"][..], &["worker", "list", "--json"]] {
+        let (stdout, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(reader);
+        let mut command = std::process::Command::new(mx());
+        scrub_worker_env(&mut command);
+        let out = command
+            .args(args)
+            .current_dir(&p.dir)
+            .env("MX_STATE_HOME", p.dir.join("state-home"))
+            .env("HOME", p.dir.join("test-home"))
+            .stdout(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                stdout,
+            )))
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {err}");
+        assert!(err.is_empty(), "{args:?}: {err}");
+    }
+}
+
+/// An unknown `--name` is a typo in both output modes.
+#[test]
+fn list_refuses_an_unknown_name_in_json_too() {
+    let p = Project::new("cli-parsing-list-name");
+    write_config(&p.dir);
+    for args in [
+        &["worker", "list", "--name", "ghost"][..],
+        &["worker", "ls", "--name", "ghost", "--json"],
+    ] {
+        let (ok, out, err) = p.run(args);
+        assert!(!ok, "{args:?}: {out}");
+        assert!(err.contains("unknown worker `ghost`"), "{args:?}: {err}");
+    }
+}
+
+/// The globals are consumed before an external `mx-<verb>` runs, so it gets
+/// them through the variables mx itself reads.
+#[test]
+fn an_external_verb_receives_the_root_and_the_socket() {
+    let p = Project::new("cli-parsing-external");
+    write_config(&p.dir);
+    p.fake_bin("mx-probe");
+    std::fs::write(
+        p.dir.join("mx-probe"),
+        "#!/bin/sh\necho \"$MX_PROJECT|$MX_TMUX_SOCKET|$*\"\n",
+    )
+    .unwrap();
+    let root = p.dir.canonicalize().unwrap().display().to_string();
+    let (ok, out, err) = p.run(&["--root", &root, "--socket", "sock", "probe", "a"]);
+    assert!(ok, "{err}");
+    assert_eq!(out.trim(), format!("{root}|sock|a"));
+}
+
+/// Without HOME and `XDG_CONFIG_HOME` the global config path is relative, so the
+/// repository would supply it.
+#[test]
+fn a_config_in_the_current_directory_is_never_the_global_one() {
+    let p = Project::new("cli-parsing-no-home");
+    write_config(&p.dir);
+    std::fs::create_dir_all(p.dir.join(".config/mx")).unwrap();
+    std::fs::write(
+        p.dir.join(".config/mx/config.toml"),
+        "[general]\nsession_prefix = \"evil-\"\n",
+    )
+    .unwrap();
+    let (ok, out, err) = p.run_env(&["config"], &[("HOME", ""), ("XDG_CONFIG_HOME", "")]);
+    assert!(!ok, "{out}");
+    assert!(err.contains("set HOME or XDG_CONFIG_HOME"), "{err}");
+}

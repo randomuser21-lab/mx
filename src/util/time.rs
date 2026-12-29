@@ -89,7 +89,10 @@ fn parse_time(text: &str) -> Option<(i64, i64, i64, i64)> {
     let mut parts = body.split('.').next()?.split(':');
     let hour: i64 = parts.next()?.parse().ok()?;
     let minute: i64 = parts.next()?.parse().ok()?;
-    let second: i64 = parts.next()?.parse().ok()?;
+    let second: i64 = match parts.next() {
+        Some(second) => second.parse().ok()?,
+        None => 0,
+    };
     if parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
         return None;
     }

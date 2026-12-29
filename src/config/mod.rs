@@ -14,7 +14,7 @@ pub(crate) use build::expand;
 use self::parse::parse_file;
 use self::spec::builtin_harnesses;
 use crate::util::{display_safe, global_config_path, project_config_path};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Harness {
@@ -110,6 +110,12 @@ pub(crate) struct Config {
     pub general: General,
     pub notifications: Notifications,
     pub harnesses: Vec<Harness>,
+}
+
+/// The error of each config file that cannot be loaded.
+pub(crate) struct LoadFailure {
+    pub global: Option<String>,
+    pub project: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -223,16 +229,52 @@ fn validate_placeholder_templates(h: &Harness) -> Result<(), String> {
 
 impl Config {
     pub(crate) fn load(project_root: &Path) -> Result<Config, String> {
-        let mut cfg = Config::default();
         let global = global_config_path();
-        if global.exists() {
-            let layer = parse_file(&global)?;
-            cfg.apply(layer);
+        // With neither variable set the path is relative to the current
+        // directory, so whatever repository mx runs in would supply the
+        // "global" config.
+        if global.is_relative() {
+            return Err(
+                "cannot locate the global config: set HOME or XDG_CONFIG_HOME to an absolute path"
+                    .to_string(),
+            );
         }
+        Self::load_files(&[global, project_config_path(project_root)])
+    }
+
+    /// Why [`Config::load`] fails, file by file, so advice and repairs reach
+    /// the file that is really broken.
+    pub(crate) fn load_failure(project_root: &Path) -> LoadFailure {
+        let global = global_config_path();
         let project = project_config_path(project_root);
-        if project.exists() {
-            let layer = parse_file(&project)?;
-            cfg.apply(layer);
+        let global_error = if global.is_relative() {
+            None
+        } else {
+            Self::load_files(std::slice::from_ref(&global)).err()
+        };
+        let project_error = if !project.exists() {
+            None
+        } else if let Err(e) = parse_file(&project) {
+            Some(e)
+        } else if global_error.is_none() && !global.is_relative() {
+            // The global file loads on its own, so whatever breaks the merge
+            // comes from the project file.
+            Self::load_files(&[global, project]).err()
+        } else {
+            None
+        };
+        LoadFailure {
+            global: global_error,
+            project: project_error,
+        }
+    }
+
+    fn load_files(files: &[PathBuf]) -> Result<Config, String> {
+        let mut cfg = Config::default();
+        for file in files {
+            if file.exists() {
+                cfg.apply(parse_file(file)?);
+            }
         }
         // The merge happens before `normalize` so the default harness is
         // validated like any other.
@@ -271,18 +313,20 @@ impl Config {
             layer.notifications.on_worker_finish,
         );
         for h in layer.harnesses {
-            // Match like `harness::from_name`: case-insensitively, and through
-            // the registry's declared aliases, so a layer naming `Claude` or
-            // `free-pi` overlays the built-in it names instead of pushing a
-            // ghost that inherits that built-in's driver in silence. The
-            // parser preserves the written casing (custom names are display
-            // data), so this merge is where a built-in identity is matched
-            // without regard to case or alias.
-            let canonical = crate::harness::from_name(&h.name).spec.name;
-            if let Some(existing) = self.harnesses.iter_mut().find(|x| {
-                x.name.eq_ignore_ascii_case(&h.name)
-                    || (!canonical.is_empty() && x.name == canonical)
-            }) {
+            // Match case-insensitively, and through the registry's declared
+            // aliases, so a layer naming `Claude` or `free-pi` overlays the
+            // built-in it names instead of pushing a ghost. Never through the
+            // naming convention `from_name` also accepts: `claude-yolo` is a
+            // harness of its own, and overlaying it would hand its flags to
+            // every `claude` worker. The parser preserves the written casing
+            // (custom names are display data), so this merge is where a
+            // built-in identity is matched without regard to case or alias.
+            let builtin = crate::harness::exact(&h.name).map(|b| b.spec.name);
+            if let Some(existing) = self
+                .harnesses
+                .iter_mut()
+                .find(|x| x.name.eq_ignore_ascii_case(&h.name) || builtin == Some(x.name.as_str()))
+            {
                 overlay(&mut existing.label, h.label);
                 overlay(&mut existing.command, h.command);
                 overlay(&mut existing.args, h.args);
@@ -297,7 +341,18 @@ impl Config {
                 overlay(&mut existing.models_skip_lines, h.models_skip_lines);
                 overlay(&mut existing.enabled, h.enabled);
             } else {
-                let command = h.command.unwrap_or_else(|| h.name.clone());
+                // The name is the command by default, except for a name built
+                // on a built-in's (`codex-fast`): that one reads as "codex,
+                // plus these keys", so `normalize` asks for the command
+                // instead of launching a binary nobody has.
+                let wraps_builtin = !crate::harness::from_name(&h.name).spec.name.is_empty();
+                let command = h.command.unwrap_or_else(|| {
+                    if wraps_builtin && h.enabled != Some(false) {
+                        String::new()
+                    } else {
+                        h.name.clone()
+                    }
+                });
                 self.harnesses.push(Harness {
                     label: h.label.unwrap_or_else(|| h.name.clone()),
                     name: h.name,
@@ -327,6 +382,15 @@ impl Config {
                 return Err("a harness has an empty name".to_string());
             }
             if h.command.trim().is_empty() {
+                let builtin = crate::harness::from_name(&h.name).spec;
+                if !builtin.name.is_empty() && !h.name.eq_ignore_ascii_case(builtin.name) {
+                    return Err(format!(
+                        "harness `{0}` has no command: it is a harness of its own and does not inherit the settings of `{1}` (add command = \"{2}\" and the args it needs to [harnesses.{0}])",
+                        display_safe(&h.name, false),
+                        builtin.name,
+                        builtin.command
+                    ));
+                }
                 return Err(format!(
                     "harness `{}` has an empty command",
                     display_safe(&h.name, false)
@@ -359,18 +423,11 @@ impl Config {
         // or in another case (`Free-Pi`); `harness()` resolves those, but the
         // check below and every label compare exact names, so rewrite the value
         // to the configured spelling once, here.
-        let default_alias = crate::harness::from_name(&self.general.default_harness)
-            .spec
-            .name;
-        if !default_alias.is_empty() {
-            if let Some(name) = self
-                .harnesses
-                .iter()
-                .find(|h| h.name == default_alias)
-                .map(|h| h.name.clone())
-            {
-                self.general.default_harness = name;
-            }
+        if let Some(name) = self
+            .resolve(&self.general.default_harness)
+            .map(|h| h.name.clone())
+        {
+            self.general.default_harness = name;
         }
         // A disabled harness is absent everywhere (see `harness`), so it cannot
         // be the default either: such a config would load and then fail on
@@ -439,6 +496,11 @@ impl Config {
     /// harness disabled in config is treated as absent everywhere: spawn,
     /// restart, `mx models` and `mx doctor`.
     pub(crate) fn harness(&self, name: &str) -> Option<&Harness> {
+        self.resolve(name).filter(|h| h.enabled)
+    }
+
+    /// [`Config::harness`], disabled entries included.
+    fn resolve(&self, name: &str) -> Option<&Harness> {
         let canonical = crate::harness::from_name(name).spec.name;
         self.harnesses
             .iter()
@@ -450,7 +512,6 @@ impl Config {
                     self.harnesses.iter().find(|h| h.name == canonical)
                 }
             })
-            .filter(|h| h.enabled)
     }
 
     /// Every harness a user can pick, in config order. The new-worker form
