@@ -542,10 +542,10 @@ flags refuse 0, leave them out instead. --stream-timeout is clamped to
 1..86400 seconds.
 
 Every member is checked before the first tmux session starts, so a bad name, a
-repeated name, two names that map to the same session, an unknown harness fails
-the whole call and starts nothing. tmux sessions cannot be
-rolled back, so a failure after that point leaves the earlier members running;
-the report names exactly which ones.
+repeated name, two names that map to the same session, an unknown or missing
+harness, or a task too long to launch fails the whole call and starts nothing.
+tmux sessions cannot be rolled back, so a failure after that point leaves the
+earlier members running; the report names exactly which ones.
 
 The report is one JSON object on stdout:
 

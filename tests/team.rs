@@ -772,6 +772,119 @@ fn spawn_team_rejects_unknown_top_and_member_fields_without_starting_anyone() {
     );
 }
 
+/// Write a spec of `count` members, the last one with `last` added to it.
+fn write_members(p: &Project, count: usize, last: &str) -> String {
+    let members: Vec<String> = (1..=count)
+        .map(|i| {
+            let extra = if i == count { last } else { "" };
+            format!("{{\"name\":\"m{i}\",\"task\":\"job {i}\"{extra}}}")
+        })
+        .collect();
+    let spec = p.dir.join("members.json");
+    fs::write(&spec, format!("{{\"workers\":[{}]}}", members.join(","))).unwrap();
+    spec.to_string_lossy().to_string()
+}
+
+/// The sessions of the fake tmux, sorted, without its pane-id bookkeeping.
+fn open_sessions(p: &Project) -> Vec<String> {
+    let text = p.fake_sessions();
+    let mut names: Vec<String> = text
+        .lines()
+        .filter(|line| !line.contains('\t'))
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names
+}
+
+/// Everything known before the first launch is checked before it: a member
+/// whose harness is not installed, or whose task no program can be started
+/// with, starts nobody.
+#[test]
+fn spawn_team_with_a_member_that_cannot_launch_starts_nobody() {
+    let p = Project::new("team-cannot-launch");
+    write_config(&p.dir);
+    let config = state_dir(&p.dir).join("config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "\n[harnesses.ghost]\ncommand = \"mx-no-such-binary\"\n\n[harnesses.plain]\ncommand = \"echo\"\n",
+    );
+    fs::write(&config, text).unwrap();
+    for (last, wanted) in [
+        (",\"harness\":\"ghost\"", "not installed"),
+        (
+            ",\"harness\":\"plain\",\"model\":\"opus\"",
+            "takes no model",
+        ),
+        ("", "too long"),
+    ] {
+        let spec = write_members(&p, 3, last);
+        if wanted == "too long" {
+            let text = fs::read_to_string(&spec).unwrap();
+            fs::write(&spec, text.replace("job 3", &"x".repeat(200_000))).unwrap();
+        }
+        let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", &spec]);
+        assert!(!ok, "{out}");
+        assert!(err.contains(wanted), "{err}");
+        assert!(err.contains("worker 3 (`m3`)"), "{err}");
+    }
+    assert!(!p.logged().contains("new-session"), "{}", p.logged());
+    assert_eq!(p.fake_sessions(), "");
+}
+
+/// More members than launch threads: each of them starts, once.
+#[test]
+fn spawn_team_starts_a_team_larger_than_its_launch_pool() {
+    let p = Project::new("team-large");
+    write_config(&p.dir);
+    let spec = write_members(&p, 24, "");
+    let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", &spec]);
+    assert!(ok, "{err}\n{out}");
+    assert!(out.contains("\"failed\":[]"), "{out}");
+    assert_eq!(p.logged().matches("new-session").count(), 24);
+    let mut wanted: Vec<String> = (1..=24).map(|i| format!("mx-m{i}")).collect();
+    wanted.sort();
+    assert_eq!(open_sessions(&p), wanted);
+}
+
+/// 512 members pass the size limit and 513 do not. The 512 are stopped by the
+/// check of their last member, so that the test starts nobody.
+#[test]
+fn a_team_is_at_most_512_members() {
+    let p = Project::new("team-limit");
+    write_config(&p.dir);
+    let spec = write_members(&p, 512, ",\"harness\":\"no-such-harness\"");
+    let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", &spec]);
+    assert!(!ok);
+    assert!(err.contains("worker 512 (`m512`)"), "{err}");
+    let spec = write_members(&p, 513, "");
+    let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", &spec]);
+    assert!(!ok);
+    assert!(err.contains("a team is at most 512 workers"), "{err}");
+    assert!(!p.logged().contains("new-session"), "{}", p.logged());
+}
+
+/// A relative directory and a symbolic link are resolved before they are
+/// compared: they used to be refused as "not the same directory".
+#[test]
+fn spawn_team_accepts_any_spelling_of_its_directory() {
+    let p = Project::new("team-dir");
+    write_config(&p.dir);
+    std::os::unix::fs::symlink(&p.dir, p.dir.join("link")).unwrap();
+    for (name, dir) in [("dot", "."), ("link", "./link")] {
+        let spec = p.dir.join("dir.json");
+        fs::write(
+            &spec,
+            format!(
+                r#"{{"directory": "{dir}", "workers": [{{"name": "{name}", "task": "a"}}, {{"name": "{name}2", "task": "b"}}]}}"#
+            ),
+        )
+        .unwrap();
+        let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", spec.to_str().unwrap()]);
+        assert!(ok, "{err}\n{out}");
+    }
+}
+
 /// Streaming replaces a finished member right away: with a cap of one, the
 /// next member starts as soon as the running one reports done, not when the
 /// whole team has finished.
