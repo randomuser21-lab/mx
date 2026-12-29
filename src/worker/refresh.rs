@@ -1,5 +1,6 @@
 use super::{
-    is_idle, maybe_retry_turn_failure, set_health, socket_ref, sweep_approvals, Health, Pane,
+    approval_deadline, is_idle, maybe_retry_turn_failure, set_approval_deadline, set_health,
+    socket_ref, sweep_approvals, Health, Pane,
 };
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
@@ -12,6 +13,108 @@ type PaneSnapshot =
     std::collections::HashMap<String, std::collections::HashMap<(String, String), Pane>>;
 /// Full refresh result: warning and the pane snapshot.
 type RefreshFull = (Option<String>, PaneSnapshot);
+
+/// A forward step of the wall clock this large (seconds) is a correction, not
+/// time that passed.
+const CLOCK_JUMP_SECS: u64 = 60;
+
+/// The wall clock beside a clock nobody can set, in seconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClockMark {
+    boot: String,
+    uptime: u64,
+    wall: u64,
+}
+
+impl ClockMark {
+    fn now() -> Option<ClockMark> {
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+        Some(ClockMark {
+            boot: boot.trim().to_string(),
+            uptime: uptime.split('.').next()?.parse().ok()?,
+            wall: crate::util::now_secs(),
+        })
+    }
+
+    fn parse(text: &str) -> Option<ClockMark> {
+        let mut fields = text.split_whitespace();
+        Some(ClockMark {
+            boot: fields.next()?.to_string(),
+            uptime: fields.next()?.parse().ok()?,
+            wall: fields.next()?.parse().ok()?,
+        })
+    }
+
+    /// How far the wall clock was set forward between `self` and `now`; `None`
+    /// when it was not, or when a reboot in between leaves nothing to compare.
+    fn jump_to(&self, now: &ClockMark) -> Option<u64> {
+        let passed = now.uptime.checked_sub(self.uptime)?;
+        let jump = now.wall.checked_sub(self.wall.checked_add(passed)?)?;
+        (self.boot == now.boot && jump > CLOCK_JUMP_SECS).then_some(jump)
+    }
+}
+
+/// Move the deadlines of the pending approval requests along with a wall clock
+/// that was set forward, which would otherwise expire them all at once.
+///
+/// The mark to compare with is written by the first refresh that sees a pending
+/// request, so a jump before that one goes unnoticed.
+fn absorb_clock_jump(root: &Path, cfg: &Config, workers: &[Worker]) {
+    if !workers.iter().any(|w| &*w.status == "pending") {
+        return;
+    }
+    let path = crate::util::project_state_dir(root).join("approvals.clock");
+    let read = || {
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| ClockMark::parse(&text))
+    };
+    let Some(now) = ClockMark::now() else {
+        return;
+    };
+    let settled = |mark: &Option<ClockMark>| {
+        mark.as_ref()
+            .is_some_and(|mark| mark.boot == now.boot && mark.jump_to(&now).is_none())
+    };
+    if settled(&read()) {
+        return;
+    }
+    let Ok(_lock) = crate::registry::lock(root) else {
+        return;
+    };
+    // Another process may have moved the deadlines meanwhile.
+    let mark = read();
+    if settled(&mark) {
+        return;
+    }
+    if let Some(jump) = mark.and_then(|mark| mark.jump_to(&now)) {
+        let fallback = cfg.general.approve_timeout_secs;
+        for worker in workers.iter().filter(|w| &*w.status == "pending") {
+            // Asked for after the jump: its deadline is right already.
+            if worker.updated > now.wall - jump {
+                continue;
+            }
+            let deadline = approval_deadline(root, &worker.name)
+                .or_else(|| (fallback > 0).then(|| worker.updated.saturating_add(fallback)));
+            if let Some(deadline) = deadline {
+                let moved = Some(deadline.saturating_add(jump));
+                if let Err(e) = set_approval_deadline(root, &worker.name, moved) {
+                    crate::log::warning("approve clock", &e);
+                    return;
+                }
+            }
+        }
+        crate::log::warning(
+            "approve",
+            &format!("the clock went forward by {jump}s; approval deadlines moved with it"),
+        );
+    }
+    let text = format!("{} {} {}\n", now.boot, now.uptime, now.wall);
+    if let Err(e) = crate::util::atomic_write(&path, &text) {
+        crate::log::warning("approve clock", &e.to_string());
+    }
+}
 
 /// Recompute statuses from tmux snapshots and, when a config is given, the
 /// Prime daemon roster. The CLI, the dashboard and the feed all call this, so
@@ -48,6 +151,7 @@ pub(crate) fn refresh_statuses_full(
     // A pending worker nobody answered stops being pending once its deadline
     // passes; without this the record waits forever and `wait` blocks on it.
     if let Some(cfg) = cfg {
+        absorb_clock_jump(root, cfg, workers);
         sweep_approvals(root, cfg, workers);
     }
     // Query each recorded server once. A record with an empty socket is the
@@ -183,4 +287,24 @@ pub(crate) fn refresh_statuses_full(
         worker.idle = is_idle(worker, idle_timeout_secs, now);
     }
     (warning, panes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClockMark;
+
+    #[test]
+    fn only_a_clock_set_forward_is_a_jump() {
+        let mark = |boot: &str, uptime, wall| ClockMark {
+            boot: boot.to_string(),
+            uptime,
+            wall,
+        };
+        let start = mark("a", 100, 1_000);
+        assert_eq!(start.jump_to(&mark("a", 400, 1_300)), None);
+        assert_eq!(start.jump_to(&mark("a", 100, 1_060)), None);
+        assert_eq!(start.jump_to(&mark("a", 400, 9_300)), Some(8_000));
+        assert_eq!(start.jump_to(&mark("a", 400, 900)), None);
+        assert_eq!(start.jump_to(&mark("b", 10, 9_300)), None);
+    }
 }
