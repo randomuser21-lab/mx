@@ -13,6 +13,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 /// Rotate to `mx.log.1` before the file grows past this.
@@ -45,6 +46,24 @@ pub(crate) fn init(root: &Path) {
     };
     // The root is resolved once per process; a second call is a no-op.
     let _ = CONTEXT.set(context);
+}
+
+/// Set while the dashboard owns the terminal: a line on stderr would land in
+/// the middle of its picture, and the diff would not repaint over it.
+static SCREEN_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Say whether the dashboard owns the terminal. Until it gives it back,
+/// warnings go to `mx.log` only.
+pub(crate) fn set_screen_taken(taken: bool) {
+    SCREEN_TAKEN.store(taken, Ordering::SeqCst);
+}
+
+/// One warning line for the user, unless the dashboard owns the terminal.
+/// Not `eprintln!`: a closed stderr would panic in the middle of the command.
+fn print_warning(out: &mut dyn Write, text: &str) {
+    if !SCREEN_TAKEN.load(Ordering::SeqCst) {
+        let _ = writeln!(out, "warning: {text}");
+    }
 }
 
 fn context() -> Option<&'static Context> {
@@ -110,12 +129,12 @@ fn warn(scope: &str, message: &str) {
 }
 
 /// Report a warning the way mx always has (one sanitized stderr line) and log
-/// it: the user sees it now, the next session finds it later.
+/// it: the user sees it now, the next session finds it later. Under the
+/// dashboard only the log gets it, see [`set_screen_taken`].
 pub(crate) fn warning(scope: &str, message: &str) {
     let text = crate::util::display_safe(message, false);
     warn(scope, &text);
-    // Not `eprintln!`: a closed stderr would panic in the middle of the command.
-    let _ = writeln!(std::io::stderr(), "warning: {text}");
+    print_warning(&mut std::io::stderr(), &text);
 }
 
 fn command_line() -> String {
@@ -381,12 +400,12 @@ fn append(path: &Path, line: &str) {
     // lock failure must be visible to the caller that lost the line without
     // this failure path re-entering the log (which would fail the same way).
     if let Err(e) = append_limited(path, line, MAX_BYTES) {
-        let _ = writeln!(
-            std::io::stderr(),
-            "warning: cannot append to {}: {}",
+        let text = format!(
+            "cannot append to {}: {}",
             crate::util::display_safe(&path.display().to_string(), false),
             crate::util::display_safe(&e.to_string(), false)
         );
+        print_warning(&mut std::io::stderr(), &text);
     }
 }
 
@@ -650,6 +669,16 @@ mod tests {
             !dir.join("mx.log.1").exists(),
             "no rotation happened unlocked"
         );
+    }
+
+    #[test]
+    fn a_warning_stays_off_the_terminal_the_dashboard_owns() {
+        let mut out = Vec::new();
+        set_screen_taken(true);
+        print_warning(&mut out, "hidden");
+        set_screen_taken(false);
+        print_warning(&mut out, "shown");
+        assert_eq!(out, b"warning: shown\n");
     }
 
     #[test]

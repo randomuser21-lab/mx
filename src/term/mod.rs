@@ -111,6 +111,9 @@ impl Terminal {
             screen_reset: false,
         };
         term.enter_screen();
+        // Until the drop, `tmux attach` included: tmux owns the screen then,
+        // and a line on stderr would spoil its picture as well.
+        crate::log::set_screen_taken(true);
         term.enter_raw();
         Ok(term)
     }
@@ -365,6 +368,7 @@ impl Drop for Terminal {
         if self.alt {
             self.leave_screen();
         }
+        crate::log::set_screen_taken(false);
         // The normal restore is done; forget the signal/panic restore
         // target so nothing can write to this fd number after reuse.
         // (In the `panic = "abort"` profile this `Drop` never runs —
