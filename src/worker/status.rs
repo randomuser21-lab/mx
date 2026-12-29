@@ -269,6 +269,13 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
             display_safe(name, false)
         ));
     }
+    if current.is_starting() {
+        // The pane is still the inert placeholder, or not there at all.
+        return Err(format!(
+            "worker `{}` is still starting; message not sent, retry in a moment",
+            display_safe(name, false)
+        ));
+    }
     let located = target
         .locate_pane(&session)
         .map_err(|e| format!("worker `{}` is not running: {e}", display_safe(name, false)))?;

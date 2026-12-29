@@ -166,10 +166,11 @@ pub(crate) struct Worker {
     /// Model pinned at spawn, empty for the harness default. Recorded so a
     /// restart rebuilds the same command line.
     pub model: Arc<str>,
+    pub launch: Launch,
     /// Liveness of the harness as of the last `refresh_statuses` pass.
     ///
     /// Presentation only: it is not part of the record (see `write_json`), so
-    /// the on-disk bytes stay identical and `respawn_record`'s record compare
+    /// the on-disk bytes stay identical and `restore`'s record compare
     /// is unaffected. A wedged harness keeps `status: "running"`; this is what
     /// tells the two apart.
     pub health: crate::registry::Health,
@@ -188,6 +189,22 @@ pub(crate) struct Worker {
     /// surface the worker as `waiting` so a stuck worker is visible.
     pub idle: bool,
 }
+
+/// How the harness of a record was, or is being, launched. On disk only.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Launch {
+    /// When a launch began (unix seconds), until its session is up. The record
+    /// is written first, so for that time a missing session means nothing: see
+    /// [`Worker::is_starting`].
+    pub starting: Option<u64>,
+    /// Id of the harness conversation, for the harnesses that let mx choose
+    /// it. A restart and a restore keep it. Empty on an older record.
+    pub conversation: Box<str>,
+}
+
+/// How long a launch may leave its record without a session. The tmux calls of
+/// a launch add up to half of this at worst; past it the launcher is dead.
+const STARTING_SECS: u64 = 60;
 
 /// Share one allocation for a value drawn from a small closed set.
 ///
@@ -259,7 +276,38 @@ pub(crate) fn new_incarnation_token() -> Box<str> {
     out.into_boxed_str()
 }
 
+/// A random UUID (version 4).
+pub(crate) fn new_conversation_id() -> Box<str> {
+    let hex = new_incarnation_token();
+    let variant = match hex.as_bytes()[16] {
+        b'0' | b'4' | b'8' | b'c' => '8',
+        b'1' | b'5' | b'9' | b'd' => '9',
+        b'2' | b'6' | b'a' | b'e' => 'a',
+        _ => 'b',
+    };
+    format!(
+        "{}-{}-4{}-{variant}{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[13..16],
+        &hex[17..20],
+        &hex[20..]
+    )
+    .into()
+}
+
 impl Worker {
+    /// Whether a launch is under way: the session of this worker is about to
+    /// exist, so its absence is not an exit. False again after
+    /// [`STARTING_SECS`], for a launcher that died.
+    pub(crate) fn is_starting(&self) -> bool {
+        matches!(&*self.status, "running" | "waiting")
+            && self
+                .launch
+                .starting
+                .is_some_and(|at| crate::util::now_secs().abs_diff(at) < STARTING_SECS)
+    }
+
     /// THE incarnation identity comparison, for every site that used to
     /// match on `(created, session)`: two records are the same
     /// incarnation only when session, `created` AND incarnation token

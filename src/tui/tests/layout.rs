@@ -32,6 +32,7 @@ fn every_box_row_keeps_its_sides() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
+        launch: Default::default(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
         last_output_secs: None,

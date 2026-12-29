@@ -27,6 +27,16 @@ pub(crate) fn refresh_statuses(
     warning
 }
 
+/// Whether a restart took the record over after `worker` was listed. The panes
+/// are read later than the records, so its old session may just have closed.
+fn relaunched_since_listed(root: &Path, worker: &Worker) -> bool {
+    can_transition(&worker.status, "exited", TransitionVia::Refresh)
+        && matches!(
+            crate::registry::find(root, &worker.name),
+            Ok(Some(live)) if live.is_starting() || !live.same_incarnation(worker)
+        )
+}
+
 /// Like [`refresh_statuses`], but also hands back the per-socket pane snapshot
 /// it already built. A caller that needs liveness (the `wait` loop) reuses it
 /// instead of forking a second `list-panes -a` per socket.
@@ -141,6 +151,14 @@ pub(crate) fn refresh_statuses_full(
         // unknown status is left intact instead of silently becoming
         // `exited`. Health below - and the turn-failure retry on a present
         // pane - still run: a refused status write refuses only that write.
+        // A launch writes its record before its session exists: until then a
+        // missing pane is not an exit, and must not reach the event log or the
+        // finish hook.
+        if worker.is_starting() || (!session_present && relaunched_since_listed(root, worker)) {
+            worker.health = Health::Unknown;
+            worker.last_output_secs = None;
+            continue;
+        }
         if !session_present {
             if can_transition(&worker.status, "exited", TransitionVia::Refresh) {
                 worker.status = "exited".into();
