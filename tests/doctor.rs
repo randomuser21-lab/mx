@@ -213,3 +213,18 @@ fn doctor_probes_the_version_with_the_literal_dash_v() {
         "doctor must ask the server with a bare `-V`: {log}"
     );
 }
+
+/// A worker lives on the server its record names, not on the one this doctor
+/// run resolved.
+#[test]
+fn doctor_counts_the_sessions_of_every_recorded_socket() {
+    let p = Project::new("doctor-sockets");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&[
+        "--socket", "other", "worker", "spawn", "--name", "far", "--task", "x",
+    ]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&["doctor"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("1 tracked, 1 live"), "{out}");
+}

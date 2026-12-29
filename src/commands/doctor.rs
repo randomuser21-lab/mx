@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::registry;
 use crate::tmux::Tmux;
 use crate::util::{self, project_config_path, project_state_dir, which};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 /// `MemAvailable` from `/proc/meminfo`, in MiB. This is the number a
 /// `--memory-budget` has to be set against, and the one thing mx cannot infer
@@ -17,6 +17,55 @@ fn available_memory_mib() -> Option<u64> {
     let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb / 1024)
+}
+
+/// The value of every occurrence of a Codex option, in each form its parser
+/// accepts: `-a never`, `-anever`, `-a=never`, `--ask-for-approval=never`.
+fn codex_option_values<'a>(args: &'a [String], short: &str, long: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == short || arg == long {
+            out.extend(args.next().map(String::as_str));
+        } else if let Some(value) = arg.strip_prefix(long).and_then(|v| v.strip_prefix('=')) {
+            out.push(value);
+        } else if let Some(value) = arg.strip_prefix(short).filter(|_| !arg.starts_with("--")) {
+            out.push(value.strip_prefix('=').unwrap_or(value));
+        }
+    }
+    out
+}
+
+/// Whether the args set Codex's config `key` to `value` (`-c key="value"`).
+fn codex_config_is(args: &[String], key: &str, value: &str) -> bool {
+    codex_option_values(args, "-c", "--config")
+        .iter()
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(k, v)| k.trim() == key && v.trim().trim_matches(['"', '\'']) == value)
+}
+
+/// Whether these args keep Codex from ever asking for an approval. Only `never`
+/// does: `on-request` is exactly the setting that leaves a worker waiting on a
+/// prompt, so it must not pass.
+fn codex_runs_unattended(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--approve-for-me" | "--dangerously-bypass-approvals-and-sandbox" | "--yolo"
+        )
+    }) || codex_option_values(args, "-a", "--ask-for-approval").contains(&"never")
+        || codex_config_is(args, "approval_policy", "never")
+}
+
+/// The `mx install` spelling that writes `harness`'s instructions file. The
+/// command refuses a harness mx does not ship; the bare form writes the file
+/// those read.
+fn install_command(harness: &str) -> String {
+    if crate::harness::instructions_file(Some(harness)).is_ok() {
+        format!("mx install {}", util::display_safe(harness, false))
+    } else {
+        "mx install".to_string()
+    }
 }
 
 pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
@@ -125,18 +174,14 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         if !crate::harness::from_name(&h.name).is_codex() {
             continue;
         }
-        // Only `never` runs unattended. `on-request` is exactly the setting
-        // that leaves a worker waiting on a prompt, so it must not pass.
-        let unattended = h.args.iter().any(|a| a == "--approve-for-me")
-            || h.args
-                .windows(2)
-                .any(|w| matches!(w[0].as_str(), "-a" | "--ask-for-approval") && w[1] == "never");
-        if !unattended {
+        if !codex_runs_unattended(&h.args) {
             println!(
                 "warning     codex    no approval flag: workers will wait on a prompt (add args = [\"-a\", \"never\"])"
             );
         }
-        if !h.args.iter().any(|a| a == "--no-alt-screen") {
+        if !h.args.iter().any(|a| a == "--no-alt-screen")
+            && !codex_config_is(&h.args, "tui.alternate_screen", "never")
+        {
             println!(
                 "warning     codex    no --no-alt-screen: capture only sees the visible screen"
             );
@@ -148,8 +193,8 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
     // command that fixes it, not a failure.
     if !crate::config::instructions::has_instructions_block(root, &cfg.general.default_harness) {
         println!(
-            "warning     install   no <!-- mx:begin --> block for the default harness; run `mx install {}`",
-            util::display_safe(&cfg.general.default_harness, false)
+            "warning     install   no <!-- mx:begin --> block for the default harness; run `{}`",
+            install_command(&cfg.general.default_harness)
         );
     }
     let state = project_state_dir(root);
@@ -158,11 +203,18 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         util::display_safe(&state.display().to_string(), false)
     );
     let workers = registry::list(root)?;
-    // One snapshot instead of one subprocess per worker.
-    let live_sessions: std::collections::HashSet<String> = tmux.sessions().into_iter().collect();
+    // One snapshot per recorded server, not one subprocess per worker: a worker
+    // lives on the socket its record names, whatever this process resolved.
+    let mut live_sessions: HashMap<&str, HashSet<String>> = HashMap::new();
     let live = workers
         .iter()
-        .filter(|a| live_sessions.contains(&*a.session))
+        .filter(|a| {
+            let socket = crate::worker::socket_ref(a);
+            live_sessions
+                .entry(socket)
+                .or_insert_with(|| Tmux::new(socket).sessions().into_iter().collect())
+                .contains(&*a.session)
+        })
         .count();
     println!("workers      {} tracked, {} live", workers.len(), live);
     if !cfg.general.status_hint {
@@ -173,4 +225,42 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
     }
     println!("\nEverything is ready.");
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_unattended_codex_spelling_is_recognised() {
+        let args =
+            |list: &[&str]| -> Vec<String> { list.iter().map(ToString::to_string).collect() };
+        for ok in [
+            &["-a", "never"][..],
+            &["-anever"],
+            &["--ask-for-approval=never"],
+            &["-c", "approval_policy=\"never\""],
+            &["--config=approval_policy=never"],
+            &["--dangerously-bypass-approvals-and-sandbox"],
+        ] {
+            assert!(codex_runs_unattended(&args(ok)), "{ok:?}");
+        }
+        for asks in [
+            &["-a", "on-request"][..],
+            &["--ask-for-approval=on-request"],
+            &["-c", "approval_policy=on-request"],
+            &["-c", "model=never"],
+            &["never"],
+            &[],
+        ] {
+            assert!(!codex_runs_unattended(&args(asks)), "{asks:?}");
+        }
+    }
+
+    /// The advice must be a command `mx install` accepts.
+    #[test]
+    fn the_install_advice_never_names_a_custom_harness() {
+        assert_eq!(install_command("codex"), "mx install codex");
+        assert_eq!(install_command("company"), "mx install");
+    }
 }
