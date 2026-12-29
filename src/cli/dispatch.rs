@@ -208,7 +208,7 @@ fn dispatch_after_config(
             reject_extra_args(tail, "mx restore")?;
             cmd_restore(root, cfg)
         }
-        "models" => cmd_models(cfg, tail),
+        "models" => cmd_models(root, cfg, tail),
         // The objective document is shared state behind plain CLI verbs.
         // There is no gate: the orchestrator and every worker share it.
         "objective" | "objectives" => cmd_objective(root, tail),
