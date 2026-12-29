@@ -387,6 +387,13 @@ unsafe extern "C" {
     fn signal(signum: core::ffi::c_int, handler: usize) -> usize;
     fn raise(signum: core::ffi::c_int) -> core::ffi::c_int;
     fn _exit(status: core::ffi::c_int) -> !;
+    fn sigemptyset(set: *mut SigSet) -> core::ffi::c_int;
+    fn sigaddset(set: *mut SigSet, signum: core::ffi::c_int) -> core::ffi::c_int;
+    fn pthread_sigmask(
+        how: core::ffi::c_int,
+        set: *const SigSet,
+        old: *mut SigSet,
+    ) -> core::ffi::c_int;
     fn pipe2(fds: *mut core::ffi::c_int, flags: core::ffi::c_int) -> core::ffi::c_int;
     fn fcntl(
         fd: core::ffi::c_int,
@@ -442,11 +449,17 @@ pub(super) fn restore_terminal_from_globals() {
     }
 }
 
+/// glibc's and musl's `sigset_t` on Linux: 1024 bits, opaque.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct SigSet([core::ffi::c_ulong; 1024 / core::ffi::c_ulong::BITS as usize]);
+
 /// `SIGINT`/`SIGTERM`/`SIGHUP`: restore, then die *by* the signal.
 /// Resetting the disposition to `SIG_DFL` and re-raising keeps the
 /// wait-status a shell expects (killed by the signal, not a plain
-/// exit code), and `_exit` is only the unreachable fallback if `raise`
-/// itself fails. Nothing here allocates or locks.
+/// exit code). The signal is blocked while its own handler runs, so the
+/// raised one stays pending until it is unblocked here; `_exit` is only the
+/// fallback if one of these calls fails. Nothing here allocates or locks.
 #[cfg(target_os = "linux")]
 extern "C" fn fatal_signal_handler(sig: core::ffi::c_int) {
     let fd = RESTORE_FD.load(Ordering::SeqCst);
@@ -456,6 +469,10 @@ extern "C" fn fatal_signal_handler(sig: core::ffi::c_int) {
     unsafe {
         signal(sig, SIG_DFL);
         raise(sig);
+        let mut set = SigSet([0; 1024 / core::ffi::c_ulong::BITS as usize]);
+        sigemptyset(&raw mut set);
+        sigaddset(&raw mut set, sig);
+        pthread_sigmask(SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
         _exit(128 + sig);
     }
 }
@@ -480,6 +497,8 @@ extern "C" fn winch_signal_handler(_sig: core::ffi::c_int) {
 const SIG_DFL: usize = 0;
 #[cfg(target_os = "linux")]
 const SIG_ERR: usize = usize::MAX;
+#[cfg(target_os = "linux")]
+const SIG_UNBLOCK: core::ffi::c_int = 1;
 #[cfg(target_os = "linux")]
 const SIGHUP: core::ffi::c_int = 1;
 #[cfg(target_os = "linux")]
@@ -775,9 +794,9 @@ mod tests {
     /// TUI-01's core claim, proven in a forked child (the handler
     /// re-raises, so it cannot run in the test process itself): the
     /// fatal handler writes the leave-screen stream to the registered
-    /// fd and the child dies *by* `SIGTERM`. The child only calls the
-    /// handler — lock-free atomics and raw syscalls — between `fork`
-    /// and `_exit`, the textbook async-signal-safe shape.
+    /// fd and the child dies *by* `SIGTERM`. The child installs the handler
+    /// and raises the signal, because the kernel blocks a signal only while
+    /// it delivers it, and only raw syscalls run between `fork` and `_exit`.
     #[cfg(target_os = "linux")]
     #[test]
     fn fatal_handler_restores_screen_and_reraises_in_child() {
@@ -791,8 +810,11 @@ mod tests {
         let pid = unsafe { fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
-            fatal_signal_handler(SIGTERM);
-            unsafe { _exit(99) };
+            unsafe {
+                signal(SIGTERM, fatal_signal_handler as *const () as usize);
+                raise(SIGTERM);
+                _exit(99)
+            };
         }
         clear_restore_state();
         unsafe {
