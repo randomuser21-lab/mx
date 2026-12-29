@@ -49,7 +49,7 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
             .ok_or_else(|| format!("agent `{}` does not exist", display_safe(name, false)))?;
         // Judge on the record re-read under the lock (SPEC-01 §3.5): a
         // terminal or pending worker must not be rewritten to `running`.
-        if !can_transition(&agent.status, status, TransitionVia::Direct) {
+        if !can_transition(agent.reported_status(), status, TransitionVia::Direct) {
             return Err(transition_refusal(
                 &agent.status,
                 status,
@@ -57,6 +57,7 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
             ));
         }
         agent.status = status.into();
+        agent.turn_failures = 0;
         agent.updated = crate::util::now_secs();
         crate::registry::save(root, &agent)?;
         Ok(agent)
@@ -90,7 +91,7 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
             // merge then refuses - never apply an illegal one.
             let current = crate::registry::find(root, name).ok().flatten();
             if let Some(current) = &current {
-                if !can_transition(&current.status, status, TransitionVia::Channel) {
+                if !can_transition(current.reported_status(), status, TransitionVia::Channel) {
                     return Err(transition_refusal(
                         &current.status,
                         status,

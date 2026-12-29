@@ -1,6 +1,6 @@
 use super::{is_terminal_status, tmux_for, Health, Pane};
 use crate::config::Config;
-use crate::registry::{can_transition, TransitionVia, Worker};
+use crate::registry::{can_transition, TransitionVia, TurnRecheck, Worker};
 use std::path::Path;
 
 /// Default re-check interval for a worker whose last turn-failure check was
@@ -10,6 +10,23 @@ const TURN_RECHECK_SECS: u64 = 30;
 /// Cap on the exponential backoff between turn-failure re-checks, so a worker
 /// is judged within seconds, never hours.
 const TURN_BACKOFF_CAP_MS: u64 = 30_000;
+
+/// How many of the last non-empty lines may carry a failure signature. A
+/// composer box and its footer take about four; anything higher up is the
+/// transcript, where the same words are just something the worker read or wrote.
+const SIGNATURE_LINES: usize = 8;
+
+/// The part of a capture a signature is looked for in.
+pub(crate) fn signature_lines(text: &str) -> String {
+    let mut lines: Vec<&str> = text
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(SIGNATURE_LINES)
+        .collect();
+    lines.reverse();
+    lines.join("\n")
+}
 
 /// Fallbacks used when no config is loaded (the CLI paths that pass `None`).
 const DEFAULT_TURN_RETRY_MAX: u32 = 3;
@@ -38,7 +55,7 @@ pub(crate) fn turn_retry_exhausted(failures: u32, max: u32) -> bool {
 /// provider is down, the harness prints the failure and tries again, and the
 /// pane never goes quiet, so the stall detector never fires.
 pub(crate) fn turn_failure_reason(text: &str) -> Option<String> {
-    let tail = crate::util::sanitize_terminal_text(text);
+    let tail = signature_lines(&crate::util::sanitize_terminal_text(text));
     let lower = tail.to_lowercase();
     if !lower.contains("turn failed") && !lower.contains("all providers failed") {
         return None;
@@ -80,6 +97,10 @@ pub(crate) fn provider_status_code(lower: &str) -> Option<&str> {
 /// turn failure it re-checks up to `turn_retry_max` times with exponential
 /// backoff, then sets `status = "error"` and logs the reason. A clean check
 /// clears the budget. Successful turns are never touched.
+///
+/// The words alone prove nothing: a worker that recovered still shows the old
+/// failure for a while. Only a screen that has not changed since the failure
+/// was first seen spends the budget; a changed one starts it again.
 pub(crate) fn maybe_retry_turn_failure(
     root: &Path,
     worker: &mut Worker,
@@ -99,7 +120,7 @@ pub(crate) fn maybe_retry_turn_failure(
         return;
     }
     // Backoff gate: capture at most once per scheduled check.
-    if worker.turn_retry_at.is_some_and(|at| now < at) {
+    if worker.turn_retry_at.is_some_and(|check| now < check.at) {
         return;
     }
     let (max, base_ms) = cfg.map_or(
@@ -107,18 +128,29 @@ pub(crate) fn maybe_retry_turn_failure(
         |c| (c.general.turn_retry_max, c.general.turn_retry_backoff_ms),
     );
     let cap_ms = TURN_BACKOFF_CAP_MS.max(base_ms);
+    let first_screen = worker.turn_retry_at.map_or(0, |check| check.screen);
+    let recheck = |screen: u64, delay_secs: u64| {
+        Some(TurnRecheck {
+            at: now.saturating_add(delay_secs),
+            screen,
+        })
+    };
     let Ok(text) = tmux_for(worker).capture(&worker.session, 40) else {
         // Cannot read the pane: try again on the normal recheck cadence.
-        worker.turn_retry_at = Some(now.saturating_add(TURN_RECHECK_SECS));
+        worker.turn_retry_at = recheck(first_screen, TURN_RECHECK_SECS);
         return;
     };
     match turn_failure_reason(&text) {
         None => {
             // Recovered, or never failing: clear the budget, recheck later.
             worker.turn_failures = 0;
-            worker.turn_retry_at = Some(now.saturating_add(TURN_RECHECK_SECS));
+            worker.turn_retry_at = recheck(0, TURN_RECHECK_SECS);
         }
         Some(reason) => {
+            let screen = crate::util::fnv1a(&text);
+            if worker.turn_failures > 0 && screen != first_screen {
+                worker.turn_failures = 0;
+            }
             if turn_retry_exhausted(worker.turn_failures, max) {
                 crate::log::error(
                     &format!("{} turn failed", worker.name),
@@ -138,11 +170,15 @@ pub(crate) fn maybe_retry_turn_failure(
                 // becoming `error` (the abandon log line above still
                 // stands). `update` re-finds under the lock and matches
                 // identity.
+                let failures = worker.turn_failures.max(1);
                 match crate::registry::update(root, worker, |live| {
                     if !can_transition(&live.status, "error", TransitionVia::Refresh) {
                         return false;
                     }
                     live.status = "error".into();
+                    // Marks the error as mx's own guess, which the worker's
+                    // own report may still replace.
+                    live.turn_failures = failures;
                     live.health = Health::Error(reason);
                     live.turn_retry_at = None;
                     true
@@ -151,13 +187,13 @@ pub(crate) fn maybe_retry_turn_failure(
                     // Gone, replaced, or Refresh -> `error` refused on the
                     // live record: keep the snapshot's status instead of
                     // resurrecting a stale (or illegal) error.
-                    Ok(None) => {}
+                    Ok(None) => worker.turn_retry_at = recheck(screen, TURN_RECHECK_SECS),
                     Err(e) => crate::log::warning("turn-failure save", &e),
                 }
             } else {
                 worker.turn_failures += 1;
                 let delay_ms = backoff_delay_ms(worker.turn_failures, base_ms, cap_ms);
-                worker.turn_retry_at = Some(now.saturating_add(delay_ms.div_ceil(1000)));
+                worker.turn_retry_at = recheck(screen, delay_ms.div_ceil(1000));
                 worker.health = Health::Error(reason);
             }
         }

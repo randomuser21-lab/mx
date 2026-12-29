@@ -176,17 +176,28 @@ pub(crate) struct Worker {
     /// Seconds since the pane last wrote, `None` when tmux reported no
     /// activity timestamp or this thread never refreshed.
     pub last_output_secs: Option<u64>,
-    /// Consecutive turn-failure re-checks seen for the bounded retry, and the
-    /// next time one is due (unix seconds). Runtime only, like `health`: not
-    /// part of the record (`write_json`), so the on-disk bytes stay
-    /// identical and a fresh dashboard gives a worker a fresh budget.
+    /// Consecutive turn-failure re-checks seen for the bounded retry. Runtime
+    /// only, like `health`, with one exception: on a record whose status is
+    /// `error`, a non-zero count says that mx inferred that error from the
+    /// screen (see [`Worker::error_is_inferred`]), and only then is it written.
     pub turn_failures: u32,
-    pub turn_retry_at: Option<u64>,
+    /// The next turn-failure check. Runtime only.
+    pub turn_retry_at: Option<TurnRecheck>,
     /// Derived idle signal: a `running` worker whose activity clock has passed
     /// `general.idle_timeout_secs`. Presentation only, never persisted; it is
     /// recomputed on every `refresh_statuses` pass and makes `status_label`
     /// surface the worker as `waiting` so a stuck worker is visible.
     pub idle: bool,
+}
+
+/// A scheduled turn-failure check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TurnRecheck {
+    /// When it is due (unix seconds).
+    pub at: u64,
+    /// Hash of the screen the current failure was first seen on, 0 when no
+    /// failure is pending.
+    pub screen: u64,
 }
 
 /// Share one allocation for a value drawn from a small closed set.
@@ -303,6 +314,23 @@ impl Worker {
             self.incarnation.clone()
         };
         (self.session.clone(), self.created, token)
+    }
+
+    /// Whether mx wrote this `error` itself, from what the screen showed,
+    /// rather than on a report.
+    pub(crate) fn error_is_inferred(&self) -> bool {
+        &*self.status == "error" && self.turn_failures > 0
+    }
+
+    /// The status a report (`Direct` or `Channel`) is judged from. The worker
+    /// never left `running` as far as it knows when the error is only
+    /// inferred, so its own report must still land.
+    pub(crate) fn reported_status(&self) -> &str {
+        if self.error_is_inferred() {
+            "running"
+        } else {
+            &self.status
+        }
     }
 
     pub(crate) fn status_label(&self) -> &str {

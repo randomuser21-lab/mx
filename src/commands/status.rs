@@ -404,7 +404,7 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
     let _lock = registry::lock(root).ok();
     let worker = registry::find(root, &name)?
         .ok_or_else(|| format!("unknown worker `{}`", util::display_safe(&name, false)))?;
-    gate_direct_transition(&worker.status, target)?;
+    gate_direct_transition(worker.reported_status(), target)?;
     let summary = summary.unwrap_or_default();
     let blocked = blocked.unwrap_or_default();
     // The line format has no room for a newline: a second line would be read

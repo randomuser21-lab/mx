@@ -1,5 +1,5 @@
 use super::{
-    health_note, is_finished_status, refresh_statuses_full, scope_label, tmux_for,
+    health_note, is_finished_status, is_wedged, refresh_statuses_full, scope_label, tmux_for,
     unknown_wait_error, Health, IDLE_SAMPLE, IDLE_SETTLE_SECS, UNKNOWN_NAME_GRACE,
 };
 use crate::registry::Worker;
@@ -287,7 +287,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                 // A pane whose tail names a cause will not recover on its own.
                 // Counting it as pending is what made `wait` block for the
                 // whole timeout on a wedged harness.
-                if matches!(&w.health, Health::Error(_)) {
+                if is_wedged(w) {
                     return false;
                 }
                 let key = (tmux_for(w).socket, w.session.to_string());
