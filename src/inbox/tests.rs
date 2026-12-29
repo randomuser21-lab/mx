@@ -1137,3 +1137,18 @@ fn remove_cursor_removes_every_reader_cursor_and_lock() {
         );
     }
 }
+
+/// Forgetting a worker whose outbox ends mid-line must still bound its inbox:
+/// a cursor seeded inside that line is reset by the successor's first read,
+/// which then replays everything the predecessor wrote.
+#[test]
+fn a_successor_never_sees_an_outbox_that_ended_mid_line() {
+    let root = project("forget-midline");
+    let w = worker(&root, "w");
+    append(&w, "{\"n\":1}\n{\"torn\":");
+    Cursor::forget_incarnation(&root, &w).unwrap();
+    append_line(&w, "{\"successor\":true}").unwrap();
+    let outcome = read_now(&root, &w);
+    assert_eq!(texts(&outcome), vec!["{\"successor\":true}"]);
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+}

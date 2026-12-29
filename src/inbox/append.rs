@@ -39,10 +39,6 @@ pub(crate) fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String
     append_line_path(&outbox_path(worker), line)
 }
 
-/// Append one line to a channel file, creating its parent directory so a
-/// fresh file can appear without a harness running. Shared by the outbox
-/// and the message log: both are append-only because a stored cursor
-/// points into the file by byte offset.
 /// Refuse to append through a symlinked directory inside a worker's sandbox.
 ///
 /// A worker controls its own `sandbox/<component>` directory and could point it
@@ -79,6 +75,13 @@ pub(crate) fn refuse_symlinked_sandbox_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Append one line to a channel file, creating its parent directory so a
+/// fresh file can appear without a harness running. Shared by the outbox
+/// and the message log: both are append-only because a stored cursor
+/// points into the file by byte offset.
+///
+/// A file whose last line has no newline (a full disk, a line written by hand)
+/// gets it first, so this line cannot be glued onto that fragment.
 pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     // Before creating anything: a symlinked parent would make `ensure_dir`
@@ -117,6 +120,7 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
     // which is when the parent directory must be synced as well. An
     // existing regular file falls through to the `O_NOFOLLOW` append open.
     let (mut file, created) = match fs::OpenOptions::new()
+        .read(true)
         .append(true)
         .create_new(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -125,6 +129,7 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
         Ok(file) => (file, true),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let file = fs::OpenOptions::new()
+                .read(true)
                 .append(true)
                 .custom_flags(O_NOFOLLOW | O_NONBLOCK)
                 .open(path)
@@ -147,19 +152,26 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
     };
     // Check the opened inode, not just the path: a swap between the
     // pre-check and the open must not stream an append into a device.
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(format!(
-            "refusing to append to {}: not a regular file",
-            display_safe(&path.display().to_string(), false)
-        ));
-    }
+    let len = match file.metadata() {
+        Ok(meta) if meta.is_file() => meta.len(),
+        _ => {
+            return Err(format!(
+                "refusing to append to {}: not a regular file",
+                display_safe(&path.display().to_string(), false)
+            ))
+        }
+    };
     // One `write_all` for line + newline: `writeln!` could split the record
     // across writes, leaving a torn prefix that a concurrent reader would
     // have to treat as a partial line.
-    let mut bytes = String::with_capacity(line.len() + 1);
+    let mut bytes = String::with_capacity(line.len() + 2);
+    if ends_mid_line(&file, len) {
+        bytes.push('\n');
+    }
     bytes.push_str(line);
     bytes.push('\n');
     file.write_all(bytes.as_bytes()).map_err(|e| {
+        take_back_torn_append(&file, len, bytes.as_bytes());
         format!(
             "cannot append to {}: {}",
             display_safe(&path.display().to_string(), false),
@@ -185,6 +197,35 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
     Ok(path.to_path_buf())
 }
 
+/// Whether a file of `len` bytes ends in an unterminated line.
+fn ends_mid_line(file: &fs::File, len: u64) -> bool {
+    use std::os::unix::fs::FileExt as _;
+    let mut last = [0u8; 1];
+    len > 0 && matches!(file.read_at(&mut last, len - 1), Ok(1)) && last[0] != b'\n'
+}
+
+/// Remove what a failed append of `bytes` left after `len`, best effort.
+///
+/// Only when the tail is exactly a prefix of `bytes`: another writer may have
+/// appended meanwhile, and its line must not be cut (the next append then
+/// terminates our fragment instead). A newline written first to terminate an
+/// older fragment is kept: a reader may already have moved past it.
+fn take_back_torn_append(file: &fs::File, len: u64, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt as _;
+    let Ok(now) = file.metadata().map(|m| m.len()) else {
+        return;
+    };
+    let torn = usize::try_from(now.saturating_sub(len)).unwrap_or(usize::MAX);
+    if torn == 0 || torn >= bytes.len() {
+        return;
+    }
+    let mut tail = vec![0u8; torn];
+    if file.read_exact_at(&mut tail, len).is_ok() && tail == bytes[..torn] {
+        let keep = len + u64::from(bytes[0] == b'\n');
+        let _ = file.set_len(keep);
+    }
+}
+
 /// Rotate `path` to `path.1` once it has grown to `limit` bytes, the same
 /// bounded treatment `crate::log` gives the diagnostics log.
 ///
@@ -194,10 +235,10 @@ pub(crate) fn append_line_path(path: &Path, line: &str) -> Result<PathBuf, Strin
 /// one rename away. A reader whose stored generation no longer matches drains
 /// the unread tail of `.1` and then reads the fresh file from its start (see
 /// the delivery contract in `crate::inbox::read`). It is not free: with a
-/// single `.1` slot, a second rotation between two reads overwrites the middle
-/// generation and those lines are lost, and a legacy cursor with no generation
-/// fingerprint is not drained at all. A non-regular path (a symlink a worker
-/// planted) is left untouched rather than renamed.
+/// single `.1` slot, a second rotation between two reads overwrites the
+/// generation the reader was in and its unread tail is lost, and a legacy
+/// cursor with no generation is not drained at all. A non-regular path (a
+/// symlink a worker planted) is left untouched rather than renamed.
 pub(crate) fn rotate_past(path: &Path, limit: u64) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_file() && meta.len() >= limit {
@@ -207,5 +248,45 @@ pub(crate) fn rotate_past(path: &Path, limit: u64) {
             rotated.push(".1");
             let _ = fs::rename(path, PathBuf::from(rotated));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unterminated_last_line_cannot_swallow_the_next_one() {
+        let root = crate::util::TempRoot::new("append-fragment");
+        let path = root.join("OUTBOX.jsonl");
+        fs::write(&path, "{\"n\":1}\n{\"torn\":").unwrap();
+        append_line_path(&path, "{\"n\":2}").unwrap();
+        append_line_path(&path, "{\"n\":3}").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\"n\":1}\n{\"torn\":\n{\"n\":2}\n{\"n\":3}\n"
+        );
+    }
+
+    #[test]
+    fn a_torn_append_is_taken_back_unless_another_writer_followed() {
+        let root = crate::util::TempRoot::new("append-torn");
+        let path = root.join("OUTBOX.jsonl");
+        let after = |contents: &str, len: u64, bytes: &str| {
+            fs::write(&path, contents).unwrap();
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            take_back_torn_append(&file, len, bytes.as_bytes());
+            fs::read_to_string(&path).unwrap()
+        };
+        assert_eq!(after("one\ntw", 4, "two\n"), "one\n");
+        assert_eq!(after("on\ntw", 2, "\ntwo\n"), "on\n");
+        assert_eq!(
+            after("one\ntwthree\n", 4, "two and more\n"),
+            "one\ntwthree\n"
+        );
     }
 }

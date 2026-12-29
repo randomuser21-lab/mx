@@ -8,10 +8,11 @@
 //!
 //! Incarnation policy (LC-07): `sandbox/` is the worker's user-visible
 //! workspace, so mx never truncates, moves or deletes this file -- it stays
-//! on disk for inspection after a forget, predecessor results and all. The
+//! on disk for inspection after a forget, predecessor results and all (an
+//! unterminated last line gets its newline, nothing else). The
 //! incarnation bound is the persisted cursor instead: at forget time it is
 //! seeded at this file's EOF (`Cursor::forget_incarnation` in `cursor.rs`,
-//! fed by [`outbox_eof`]) on the legacy cursor and on every per-reader
+//! fed by [`outbox_eof_at`]) on the legacy cursor and on every per-reader
 //! cursor already on disk, together with the outbox generation fingerprint,
 //! so a respawn under the same name and directory reads an empty inbox for
 //! every reader who has read before and only ever returns lines its own
@@ -21,7 +22,7 @@
 //! stale offset against its own (shorter) file.
 
 use crate::registry::Worker;
-use crate::util::display_safe;
+use crate::util::{display_safe, open_regular, O_NOFOLLOW, O_NONBLOCK};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -42,80 +43,72 @@ pub(crate) fn has_outbox(worker: &Worker) -> bool {
     crate::util::has_outbox_at(&outbox_path(worker))
 }
 
-/// `(byte_offset, complete lines)` at this outbox's EOF, for seeding the
-/// incarnation cursor at forget time (LC-07; policy in the module doc).
-/// `None` means there is no outbox file to bound. A non-regular entry --
-/// the symlink `has_outbox` also refuses -- is an error rather than a seed
-/// through a link, and the line count streams in fixed chunks so a large
-/// outbox is never loaded whole to count it. The `stat` above cannot close the
-/// window on its own, so the open repeats the `O_NOFOLLOW`/`O_NONBLOCK`
-/// hardening of `append_line_path` and `registry::record_io`: a worker owns its
-/// sandbox and could swap the file for a symlink (seeding from a host file) or
-/// a FIFO (blocking the forget) between the two calls.
 /// The outbox for a name and directory, without a record: the forget path that
 /// runs after the record is gone still knows both.
 pub(super) fn outbox_path_into_for(name: &str, dir: &Path) -> PathBuf {
     crate::util::outbox_path_into(name, dir)
 }
 
-/// [`outbox_eof`] from a name and a directory.
+/// `(byte_offset, complete lines)` at this outbox's end, for seeding the
+/// incarnation cursor at forget time (LC-07; policy in the module doc).
+/// `None` means there is no outbox file to bound. A non-regular entry --
+/// the symlink `has_outbox` also refuses -- is an error rather than a seed
+/// through a link (see [`open_regular`]), and the line count streams in fixed
+/// chunks so a large outbox is never loaded whole to count it.
+///
+/// The offset is always a line boundary. An outbox that ends mid-line gets the
+/// missing newline first: a cursor left inside that line would be reset by the
+/// successor's first read, which then replays the whole predecessor inbox.
 pub(super) fn outbox_eof_at(name: &str, dir: &Path) -> Result<Option<(u64, u64)>, String> {
     use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let path = outbox_path_into_for(name, dir);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "cannot stat {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            ))
-        }
+    let failed = |e: &std::io::Error| {
+        format!(
+            "cannot seed an inbox cursor from {}: {}",
+            display_safe(&path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
     };
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "refusing to seed an inbox cursor from the non-regular outbox {}",
-            display_safe(&path.display().to_string(), false)
-        ));
-    }
-    // Same spelling as `append_line_path` / `registry::record_io` (no `libc`
-    // in a zero-dependency crate): `O_NOFOLLOW` (`00400000`) fails the open
-    // with `ELOOP` instead of following a swapped-in link, and `O_NONBLOCK`
-    // (`00004000`) keeps a swapped-in FIFO from blocking before the inode
-    // check below can refuse it.
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(0o400_000 | 0o4_000)
-        .open(&path)
-        .map_err(|e| {
-            format!(
-                "cannot read {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(format!(
-            "refusing to seed an inbox cursor from the non-regular outbox {}",
-            display_safe(&path.display().to_string(), false)
-        ));
-    }
+    let mut file = match open_regular(&path) {
+        Ok((file, _)) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed(&e)),
+    };
     let mut lines: u64 = 0;
+    let mut len: u64 = 0;
+    let mut boundary: u64 = 0;
     let mut buf = [0u8; 8192];
     loop {
-        let read = file.read(&mut buf).map_err(|e| {
-            format!(
-                "cannot read {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
+        let read = file.read(&mut buf).map_err(|e| failed(&e))?;
         if read == 0 {
             break;
         }
-        lines += buf[..read].iter().filter(|b| **b == b'\n').count() as u64;
+        for (i, _) in buf[..read].iter().enumerate().filter(|(_, b)| **b == b'\n') {
+            lines += 1;
+            boundary = len + i as u64 + 1;
+        }
+        len += read as u64;
     }
-    Ok(Some((meta.len(), lines)))
+    if boundary < len && terminate_last_line(&path, len) {
+        return Ok(Some((len + 1, lines + 1)));
+    }
+    Ok(Some((boundary, lines)))
+}
+
+/// Append the newline the outbox's last line is missing. `false` when it could
+/// not be written, or when something else was appended after `len` meanwhile.
+fn terminate_last_line(path: &Path, len: u64) -> bool {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+        .is_ok_and(|mut file| {
+            let is_len = |file: &fs::File, len| {
+                file.metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == len)
+            };
+            is_len(&file, len) && file.write_all(b"\n").is_ok() && is_len(&file, len + 1)
+        })
 }
