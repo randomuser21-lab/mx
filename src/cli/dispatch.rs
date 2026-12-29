@@ -45,6 +45,37 @@ fn answer_help(path: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Whether a command only reads or closes workers. Such a command must still
+/// answer when the project's folder was moved or deleted: its workers keep
+/// running. Everything else starts a worker or writes into the folder.
+fn needs_state_only(rest: &[String]) -> bool {
+    match rest.first().map(String::as_str) {
+        Some("doctor" | "log" | "logs" | "config") => true,
+        Some("worker" | "workers") => rest.get(1).is_none_or(|sub| {
+            sub.starts_with('-')
+                || matches!(
+                    surface::canonical_worker_sub(sub),
+                    Some(
+                        "list"
+                            | "children"
+                            | "open"
+                            | "send"
+                            | "capture"
+                            | "inbox"
+                            | "messages"
+                            | "status"
+                            | "wait"
+                            | "watch"
+                            | "deny"
+                            | "kill"
+                            | "prune"
+                    )
+                )
+        }),
+        _ => false,
+    }
+}
+
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     if args.first().is_some_and(|a| a == "help") {
         return answer_help(&args[1..]);
@@ -85,7 +116,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
         print!("{page}");
         return Ok(0);
     }
-    let root = resolve_root(root_arg.as_deref())?;
+    let root = resolve_root(root_arg.as_deref(), needs_state_only(&rest))?;
     // Every diagnostic below lands in the project's log. Done after
     // resolve_root so a bad root is not logged into the wrong project.
     log::init(&root);

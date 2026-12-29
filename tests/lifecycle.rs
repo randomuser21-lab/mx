@@ -3382,6 +3382,42 @@ fn restart_refuses_the_callers_own_session() {
     assert_eq!(p.logged(), before, "{}", p.logged());
 }
 
+/// A moved project keeps its workers in reach: they are listed and closed by the
+/// old path, `doctor` names it, and nothing starts there.
+#[test]
+fn a_project_whose_folder_is_gone_is_still_listed_and_closed() {
+    let p = Project::new("moved");
+    let old = p.dir.join("old");
+    fs::create_dir(&old).unwrap();
+    write_config(&p.dir);
+    let config = state_dir(&p.dir).join("config.toml");
+    let here = state_dir_in(&p.dir.join("state-home"), &old);
+    fs::create_dir_all(&here).unwrap();
+    fs::copy(config, here.join("config.toml")).unwrap();
+    let old_arg = old.canonicalize().unwrap().display().to_string();
+    let run = |args: &[&str]| p.run(&[&["--root", old_arg.as_str()], args].concat());
+    let (ok, _, err) = run(&["worker", "spawn", "--name", "w", "--task", "x"]);
+    assert!(ok, "{err}");
+    fs::rename(&old, p.dir.join("new")).unwrap();
+
+    let (_, out, err) = p.run(&["doctor"]);
+    assert!(
+        out.contains(&format!("{old_arg} no longer exists")),
+        "{out}{err}"
+    );
+    let (ok, out, err) = run(&["worker", "list"]);
+    assert!(ok, "{err}");
+    assert!(out.contains('w'), "{out}");
+    let (ok, _, err) = run(&["worker", "spawn", "--name", "v", "--task", "x"]);
+    assert!(!ok);
+    assert!(err.contains("cannot access"), "{err}");
+    let (ok, _, err) = run(&["worker", "kill", "w", "--forget"]);
+    assert!(ok, "{err}");
+    let (_, out, _) = p.run(&["doctor"]);
+    assert!(!out.contains("no longer exists"), "{out}");
+    assert!(!old.exists(), "the old folder came back");
+}
+
 /// `maybe_retry_turn_failure` is the state machine that ends a provider-down
 /// loop: a live worker whose pane keeps printing `turn failed` must, once its
 /// retry budget is spent, be persisted as `status = "error"` and leave an
