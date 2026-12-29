@@ -313,3 +313,48 @@ fn an_unreadable_instructions_file_is_left_alone() {
         "the file was overwritten"
     );
 }
+
+/// Only one begin line followed by one end line is a block mx may replace. Any
+/// other shape used to delete or duplicate the user's text.
+#[test]
+fn a_damaged_block_is_refused_and_the_file_kept() {
+    let (begin, end) = (INSTRUCTIONS_BEGIN, INSTRUCTIONS_END);
+    for text in [
+        format!("{begin}\nold\n\n# My rules\n"),
+        format!("# My rules\n{end}\n"),
+        format!("{end}\n# My rules\n{begin}\n"),
+        format!("{begin}\n{begin}\nold\n{end}\n# My rules\n"),
+    ] {
+        let root = crate::util::TempRoot::new("instr-damaged");
+        let path = root.join("AGENTS.md");
+        std::fs::write(&path, &text).unwrap();
+        let err = write_instructions(&root, "AGENTS.md").unwrap_err();
+        assert!(err.contains("mx block is damaged"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(!has_instructions_block(&root, "codex"));
+    }
+}
+
+#[test]
+fn prose_that_quotes_a_marker_is_not_a_marker() {
+    let root = crate::util::TempRoot::new("instr-quoted");
+    let path = root.join("AGENTS.md");
+    let prose = format!("Do not edit the `{INSTRUCTIONS_BEGIN}` block.\n\n# Rules\n");
+    std::fs::write(&path, format!("{prose}\n{}", instructions_text())).unwrap();
+    write_instructions(&root, "AGENTS.md").unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, format!("{prose}\n{}", instructions_text()));
+}
+
+/// `CLAUDE.md` -> `AGENTS.md` stays a link, and nothing else is left behind.
+#[test]
+fn a_symlinked_instructions_file_is_written_through() {
+    let root = crate::util::TempRoot::new("instr-link");
+    std::fs::write(root.join("AGENTS.md"), "# Rules\n").unwrap();
+    std::os::unix::fs::symlink("AGENTS.md", root.join("CLAUDE.md")).unwrap();
+    write_instructions(&root, "CLAUDE.md").unwrap();
+    assert!(root.join("CLAUDE.md").is_symlink());
+    let text = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+    assert!(text.starts_with("# Rules\n\n<!-- mx:begin -->"), "{text}");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+}

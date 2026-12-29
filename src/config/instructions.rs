@@ -9,9 +9,10 @@
 //! where the rule lives. `mx init`'s orchestrator notes are prose of their own:
 //! they are written once and never regenerated, so an install cannot keep them
 //! in step with this file.
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::util::{atomic_write, display_safe};
+use crate::util::{atomic_write, display_safe, ensure_dir, project_state_dir};
 
 /// Marker so re-installing updates our block instead of duplicating it.
 const INSTRUCTIONS_BEGIN: &str = "<!-- mx:begin -->";
@@ -158,7 +159,7 @@ pub(crate) fn instructions_file_for(harness: &str) -> &'static str {
 /// only reports it.
 pub(crate) fn has_instructions_block(root: &Path, harness: &str) -> bool {
     let path = root.join(instructions_file_for(harness));
-    std::fs::read_to_string(path).is_ok_and(|text| text.contains(INSTRUCTIONS_BEGIN))
+    std::fs::read_to_string(path).is_ok_and(|text| matches!(block_span(&text), Ok(Some(_))))
 }
 
 pub(crate) fn instructions_text() -> String {
@@ -210,56 +211,99 @@ fn read_or_empty(path: &Path) -> Result<String, String> {
     }
 }
 
-/// Advisory lock guarding one instructions file's read-merge-write. Returned as
-/// the held lock file: it releases on drop. The sidecar is a separate inode
-/// from the file, so the atomic rename that writes the instructions never swaps
-/// the locked file out from under a waiter.
-fn lock_instructions(path: &Path) -> Result<std::fs::File, String> {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(".lock");
-    let lock_path = PathBuf::from(name);
+/// Advisory lock serialising the project's instructions writes. Returned as the
+/// held lock file: it releases on drop. It lives in the state directory, not
+/// next to the file: a sidecar there would be left in the user's repository,
+/// and removing it after use is not safe against a waiter that already opened
+/// it.
+fn lock_instructions(root: &Path) -> Result<std::fs::File, String> {
+    let state = project_state_dir(root);
+    let lock_path = state.join("instructions.lock");
+    let failed = |action: &str, e: &std::io::Error| {
+        format!(
+            "cannot {action} {}: {}",
+            display_safe(&lock_path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    };
+    ensure_dir(&state).map_err(|e| failed("open", &e))?;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&lock_path)
-        .map_err(|e| {
-            format!(
-                "cannot open {}: {}",
-                display_safe(&lock_path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    crate::util::lock_file(&file).map_err(|e| {
-        format!(
-            "cannot lock {}: {}",
-            display_safe(&lock_path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
+        .map_err(|e| failed("open", &e))?;
+    crate::util::lock_file(&file).map_err(|e| failed("lock", &e))?;
     Ok(file)
 }
 
+/// Byte range of mx's block in `text`, both marker lines included, or `None`
+/// when the file has no marker.
+///
+/// Only a whole line is a marker: prose that quotes one is the user's text.
+/// Anything but one begin line followed by one end line is refused, because
+/// guessing where the block stops means deleting what the user wrote.
+fn block_span(text: &str) -> Result<Option<Range<usize>>, String> {
+    let (mut begins, mut ends) = (Vec::new(), Vec::new());
+    let mut offset = 0;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        match line.trim_end() {
+            INSTRUCTIONS_BEGIN => begins.push((index + 1, offset)),
+            INSTRUCTIONS_END => ends.push((index + 1, offset + line.len())),
+            _ => {}
+        }
+        offset += line.len();
+    }
+    match (begins.as_slice(), ends.as_slice()) {
+        ([], []) => Ok(None),
+        ([(_, start)], [(_, end)]) if start < end => Ok(Some(*start..*end)),
+        _ => {
+            let lines = |marks: &[(usize, usize)]| match marks {
+                [] => "missing".to_string(),
+                _ => marks
+                    .iter()
+                    .map(|(line, _)| format!("line {line}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            Err(format!(
+                "its mx block is damaged: expected one `{INSTRUCTIONS_BEGIN}` line ({}) followed by one `{INSTRUCTIONS_END}` line ({}). Nothing was written: fix or remove the markers, then run the install again",
+                lines(&begins),
+                lines(&ends)
+            ))
+        }
+    }
+}
+
 /// Write (or update in place) the `<!-- mx:begin -->` block of `file_name`
-/// under `root`, keeping whatever the project wrote outside it.
+/// under `root`, keeping whatever the project wrote outside it. Returns the
+/// file really written: a symlink (`CLAUDE.md` -> `AGENTS.md`) is followed, not
+/// replaced by a copy.
 pub(crate) fn write_instructions(root: &Path, file_name: &str) -> Result<PathBuf, String> {
-    let path = root.join(file_name);
-    // Hold the per-file lock across the read-merge-write so two concurrent
-    // installs cannot clobber each other's block.
-    let _lock = lock_instructions(&path)?;
+    let mut path = root.join(file_name);
+    if path.is_symlink() {
+        path = path.canonicalize().map_err(|e| {
+            format!(
+                "cannot follow the symlink {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+    }
+    // Hold the lock across the read-merge-write so two concurrent installs
+    // cannot clobber each other's block.
+    let _lock = lock_instructions(root)?;
     let existing = read_or_empty(&path)?;
     let block = instructions_text();
-    let body = if let (Some(start), Some(end)) = (
-        existing.find(INSTRUCTIONS_BEGIN),
-        existing.find(INSTRUCTIONS_END),
-    ) {
-        let end = end + INSTRUCTIONS_END.len();
+    let span = block_span(&existing)
+        .map_err(|e| format!("{}: {e}", display_safe(&path.display().to_string(), false)))?;
+    let body = if let Some(span) = span {
         // The block already ends with one newline; the remainder's leading
         // newlines are the old separator. Keeping them would add a blank line
         // on every run, so rebuild the separator from scratch.
-        let rest = existing[end..].trim_start_matches('\n');
+        let rest = existing[span.end..].trim_start_matches(['\r', '\n']);
         let separator = if rest.is_empty() { "" } else { "\n" };
-        format!("{}{}{}{}", &existing[..start], block, separator, rest)
+        format!("{}{}{}{}", &existing[..span.start], block, separator, rest)
     } else if existing.trim().is_empty() {
         block
     } else {

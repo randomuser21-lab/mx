@@ -111,7 +111,7 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "CLAUDE.md" && name != "CLAUDE.md.lock")
+            .filter(|name| name != "CLAUDE.md")
             .collect();
         assert!(
             written.is_empty(),
