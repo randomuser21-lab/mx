@@ -41,8 +41,9 @@ with one concern each, not one monolith.
 
 3. **Keep the fan-out shallow.** Prefer two or three "lead" workers who own a
    slice of the work over eight workers you talk to directly: you then supervise
-   a few agents, not a swarm, and your own context stays clean. A team is at most
-   12 members — split larger jobs into waves with `mx worker spawn-team`.
+   a few agents, not a swarm, and your own context stays clean. A
+   `mx worker spawn-team` spec takes up to 512 members, which is a limit, not a
+   target: every member is a real session.
 
 4. **Pick the harness deliberately.** A cheaper, faster harness suits admin and
    log triage; a stronger one suits planning and hard implementation.
@@ -51,7 +52,9 @@ with one concern each, not one monolith.
 5. **Wait, do not poll.** Use `mx worker wait` with explicit names, or the
    `--objective` / `--parent` selectors for a whole wave. The wait returns as
    soon as **one** selected worker is finished: read that result, then wait
-   again for the rest. Run it as a **background job** (a shell `&` or your
+   again with `--pending`, which leaves out the workers already finished. Without
+   it the next wait returns at once on the same worker. A crashed or paused
+   worker counts as finished too: check `statuses:` in the report. Run it as a **background job** (a shell `&` or your
    harness's background mode) so your own loop is not blocked while you wait.
    A scoped wait turns off the six-second idle rule on purpose: a quiet worker
    in a wave is usually thinking, not finished. Do not re-read
@@ -62,7 +65,7 @@ with one concern each, not one monolith.
    never exactly-once: the cursor is committed after delivery, so a line can
    arrive twice and a repeat is the same result, not a new one. Steer with
    `mx worker send NAME "..."`, broadcast to a wave with `mx worker broadcast`,
-   and reach a lead's children with `mx worker children --depth N`.
+   and reach a lead's children with `mx worker children LEAD --depth N`.
    Send a correction early — a worker ten minutes into the wrong task is more
    expensive than one interrupted after a minute.
 
@@ -74,12 +77,13 @@ with one concern each, not one monolith.
 
 8. **Escalate failures deliberately.** Retry a partial `mx worker spawn-team`
    failure for only the failed members. Restart a stuck worker with
-   `mx worker restart`. When a harness or capability is broken — not merely slow
+   `mx worker restart`: it resumes the conversation when the harness can, and
+   starts the task over when it cannot. When a harness or capability is broken — not merely slow
    — run `mx feedback report`: it is always available.
 
 9. **Clean up when finished.** After you have read a worker's result, close
    its session and delete its record: `mx worker kill NAME --forget` (or
-   `mx worker prune --done --forget` for a batch). An orchestrator owns the
+   `mx worker prune --done --yes` for a batch). An orchestrator owns the
    workers it spawned; do not leave finished sessions and records behind.
 
 ## Non-negotiables
@@ -98,8 +102,9 @@ with one concern each, not one monolith.
 | Need | Command |
 |---|---|
 | Start one worker | `mx worker spawn --name NAME --task "..."` |
-| Start a wave | `mx worker spawn-team --file SPEC.json` (max 12) |
+| Start a wave | `mx worker spawn-team --file SPEC.json` (max 512) |
 | Wait in a background job | `mx worker wait [NAME...]` (returns on the first finished worker) |
+| Wait for the rest | `mx worker wait --pending ...` with the same names or selector |
 | Clean up a finished worker | `mx worker kill NAME --forget` |
 | List with fresh status | `mx worker list --json` |
 | See terminal output | `mx worker capture NAME` |
@@ -107,7 +112,7 @@ with one concern each, not one monolith.
 | Read delivered messages | `mx worker messages NAME` |
 | Steer one worker | `mx worker send NAME "..."` |
 | Steer a wave | `mx worker broadcast` |
-| Reach a lead's children | `mx worker children --depth N` |
+| Reach a lead's children | `mx worker children LEAD --depth N` |
 | Report from inside a worker | `mx worker submit-result --summary "..."` |
 | Return to the orchestrator | `mx back` |
 

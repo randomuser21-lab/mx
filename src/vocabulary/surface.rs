@@ -3,9 +3,8 @@
 //! Before this table the same command was described in four places that could
 //! disagree: the usage blocks of `help.rs`, the alias matches in `dispatch.rs`,
 //! the post-command global-strip rule in `globals.rs`, and the command
-//! lists compiled into the brief and the harness instructions. Each audit in
-//! `sandbox/*` found a different copy that had drifted, so the fix is to keep
-//! one row per verb and render every surface from it:
+//! lists compiled into the brief and the harness instructions. One row per verb
+//! renders every surface:
 //!
 //! - the `Usage:` index of `mx help` and `mx worker --help` ([`index_lines`]),
 //! - the alias tables ([`canonical_worker_sub`], [`top_level_worker_alias`]),
@@ -482,7 +481,7 @@ pub(crate) const VERBS: &[Verb] = &[
     // ---- objective ------------------------------------------------------
     Verb {
         path: "objective list",
-        aliases: &["objectives list"],
+        aliases: &["objective ls", "objectives list", "objectives ls"],
         top_level_aliases: &[],
         flags: &[flag("--json", false)],
         takes_free_text: false,
@@ -495,7 +494,7 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "objective show",
-        aliases: &["objectives show"],
+        aliases: &["objective cat", "objectives show", "objectives cat"],
         top_level_aliases: &[],
         flags: &[],
         takes_free_text: false,
@@ -508,7 +507,13 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "objective write",
-        aliases: &["objectives write"],
+        aliases: &[
+            "objective new",
+            "objective set",
+            "objectives write",
+            "objectives new",
+            "objectives set",
+        ],
         top_level_aliases: &[],
         flags: &[flag("--stdin", false), flag("--force", false), flag("-f", false)],
         takes_free_text: true,
@@ -521,7 +526,13 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         path: "objective rm",
-        aliases: &["objectives rm"],
+        aliases: &[
+            "objective remove",
+            "objective delete",
+            "objectives rm",
+            "objectives remove",
+            "objectives delete",
+        ],
         top_level_aliases: &[],
         flags: &[],
         takes_free_text: false,

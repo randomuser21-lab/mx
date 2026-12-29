@@ -144,8 +144,7 @@ coordination.
 
 Before your first `mx worker spawn`, run `mx orchestrator-skill` and follow the
 supervision playbook; `mx orchestrator-skill --checklist` prints the full
-reference. It ships inside mx, so the same text works in every harness. OpenCode
-also advertises it as the `orchestrator-supervision` skill.
+reference. It ships inside mx, so the same text works in every harness.
 
 Create a worker:
 
@@ -167,7 +166,7 @@ Run `mx worker wait` in a background job (a shell `&` or your harness's
 background mode), so the agent loop is not blocked. The wait returns as soon
 as one selected worker is finished. When a worker is finished and its result
 is read, clean it up: `mx worker kill NAME --forget` closes the session and
-deletes the record, and `mx worker prune --done --forget` does it for a batch.
+deletes the record, and `mx worker prune --done --yes` does it for a batch.
 
 Configuration: run `mx config` for the project file in effect. It lives in
 the global per-project store, not <root>/.mx/config.toml.

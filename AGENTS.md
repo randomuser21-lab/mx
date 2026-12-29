@@ -23,7 +23,7 @@ harness.
   harness's background mode), so the main loop is not blocked;
   wait returns as soon as one selected worker is finished.
 - When a worker finishes and you have its result, clean it up:
-  `mx worker kill NAME --forget` (or `mx worker prune --done --forget`).
+  `mx worker kill NAME --forget` (or `mx worker prune --done --yes`).
 - mx documents itself: `mx worker spawn --help` and
   `mx worker --help` print the exact options, so read them before
   working around a missing feature.
@@ -41,8 +41,9 @@ harness.
 If you are the orchestrator (the session coordinating workers), run
 `mx orchestrator-skill` before your first `mx worker spawn` and follow it for
 every team; `mx orchestrator-skill --checklist` prints the full reference. The
-playbook is compiled into mx, so it is available in every harness. OpenCode also
-loads the same text as the `orchestrator-supervision` skill.
+playbook is compiled into mx, so it is available in every harness. Inside this
+repository, OpenCode also loads the same text as the `orchestrator-supervision`
+skill; `mx install` does not install that skill anywhere else.
 
 # mx
 
@@ -61,19 +62,20 @@ contract. Detail lives in `docs/`; read only the page your task names.
 
 Do not explore `target/`, `.git/`, `~/.codex`, `~/.claude`, the home directory or
 sibling checkouts unless the task is explicitly about global wiring. Source plus
-tests are ~62.6k lines (50.3k in `src/`, 12.3k in `tests/`): a targeted `rg` plus the
+tests are ~72k lines (57k in `src/`, 15k in `tests/`): a targeted `rg` plus the
 module map beats reading files end to end.
 
 ## Commands
 
-**Use `forge`, not `cargo` directly** — it is the project's build command now
-(a Cargo wrapper with the Forge backend and a shared crate store).
+**Use `forge` when it is installed** — it is the project's build command (a Cargo
+wrapper with the Forge backend and a shared crate store). It is optional: without
+it, every command below works as `cargo <cmd>`, without the `--fast` flag.
 
 ```sh
 forge check                                    # iterate here: no codegen, 3-5x faster than build
 forge build                                    # only when the binary itself is needed
 forge test --fast                              # full suite, parallel across all binaries (~45s)
-forge test --fast -p mx --lib                  # targeted unit tests
+forge test --fast -p mx --bins                 # targeted unit tests
 forge test --fast -p mx --test <name>          # one integration suite
 forge build --profile dist                     # shipped binary: thin LTO, cgu=1, stripped
 ```
@@ -84,8 +86,8 @@ them when the network must stay out of it.
 
 ## Compilation rules
 
-This machine (x86_64 Linux, shared by several agents) treats compilation as the
-bottleneck. Builds go through **Forge** (`~/.forge/bin/forge`, on `PATH`), a
+The development machine (x86_64 Linux, shared by several agents) treats
+compilation as the bottleneck. Builds go through **Forge** (`~/.forge/bin/forge`, on `PATH`), a
 Cargo wrapper that swaps LLVM for a Rust codegen backend and shares compiled
 crates through a content-addressed store in `~/.forge/store`. `Cargo.toml`,
 `Cargo.lock` and `build.rs` are unchanged. These rules apply to **every** forge
@@ -187,7 +189,7 @@ checkout, after merge, on purpose.
 | shared objective document and slug | `src/objective.rs` |
 | brief text and the `mx install` instructions block | `src/config/brief.rs`, `src/config/instructions.rs` |
 | slugs, hashing, atomic writes, shell quoting, sanitizing, widths | `src/util/` |
-| project diagnostics log (`.mx/mx.log`) and `mx log` | `src/log.rs` |
+| project diagnostics log (`mx.log` in the state directory) and `mx log` | `src/log.rs` |
 | the contract for argv and JSON | `tests/` |
 
 `docs/architecture.md` has the full module table, data flow, invariants and a
