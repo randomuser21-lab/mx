@@ -1,9 +1,9 @@
 use super::{
     build_brief, build_envs, check_name, depth_in, descendants_from, is_finished_status,
     launch_vars, plan_stream, ready_to_start, refresh_statuses_full, request_parent,
-    resolve_harness, resolve_objective, resolve_working_dir, session_name, session_slug,
-    socket_ref, spawn, tmux_for, MachineVars, SpawnRequest, Spawned, StreamBudget, StreamPlan,
-    TeamSpawned, MAX_TEAM,
+    reserved_error, reserved_sessions, resolve_harness, resolve_objective, resolve_working_dir,
+    session_name, session_slug, socket_ref, spawn_with_existing, tmux_for, MachineVars,
+    Reservation, SpawnRequest, Spawned, StreamBudget, StreamPlan, TeamSpawned, MAX_TEAM,
 };
 use crate::config::Config;
 use crate::registry::Listing;
@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 /// registry lock with a timeout, so an unbounded batch makes its own members
 /// fail on it.
 const MAX_LAUNCHES: usize = 8;
+
+/// How many pending members are recorded under one lock, and the pause between
+/// two such groups: see [`record_pending`].
+const PENDING_CHUNK: usize = 32;
+const PENDING_PAUSE: Duration = Duration::from_millis(60);
 
 /// The pause between two looks at the started members.
 const POLL: Duration = Duration::from_millis(250);
@@ -45,6 +50,8 @@ enum Usage {
 struct Started {
     index: usize,
     name: String,
+    /// A restart keeps it, and a new worker under the same name does not.
+    created: u64,
     /// The task never reached the pane, so no report will come.
     undelivered: bool,
     usage: Usage,
@@ -80,7 +87,10 @@ fn observe(
         crate::log::warning("team settle", &warning);
     }
     for member in started.iter_mut() {
-        let Some(worker) = workers.iter().find(|w| &*w.name == member.name.as_str()) else {
+        let Some(worker) = workers
+            .iter()
+            .find(|w| &*w.name == member.name.as_str() && w.created == member.created)
+        else {
             member.usage = Usage::Gone;
             continue;
         };
@@ -89,7 +99,10 @@ fn observe(
             by.iter()
                 .any(|((session, _), pane)| *session == *worker.session && pane.alive)
         });
-        member.usage = if !alive {
+        // Between the two sessions of a restart there is no process to see.
+        member.usage = if worker.is_starting() {
+            Usage::Running
+        } else if !alive {
             Usage::Gone
         } else if member.undelivered || is_finished_status(&worker.status) {
             Usage::Idle
@@ -145,7 +158,6 @@ fn check_member_launch(
     tmux: &Tmux,
     request: &SpawnRequest,
     session: &str,
-    depth: usize,
     machine: &MachineVars,
 ) -> Result<(), String> {
     let harness = resolve_harness(cfg, &request.harness, &request.model, root)?;
@@ -189,7 +201,8 @@ fn check_member_launch(
         orchestrator,
         root,
         &parent,
-        depth,
+        // A few digits, never the longest part of a launch.
+        0,
         &brief,
         &tmux.socket,
     );
@@ -269,12 +282,24 @@ pub(crate) fn spawn_team(
     let open_sessions = tmux
         .sessions_state()
         .map_err(|e| format!("cannot list the tmux sessions: {}", display_safe(&e, false)))?;
-    let existing = crate::registry::list(root)?;
     let sessions: Vec<String> = requests
         .iter()
         .map(|r| session_name(cfg, &session_slug(r.name.trim(), 36)))
         .collect();
+    let machine = MachineVars::new();
+    for (i, request) in requests.iter().enumerate() {
+        check_member_launch(root, cfg, tmux, request, &sessions[i], &machine)
+            .map_err(|e| format!("{}: {e}", member_label(i, request)))?;
+    }
+    // One transaction for the names of the whole team: from here to the drop of
+    // the lock, they are checked, then taken.
+    let lock = crate::registry::lock(root)?;
+    let existing = crate::registry::list(root)?;
+    let reserved = reserved_sessions(root);
     for (i, session) in sessions.iter().enumerate() {
+        if reserved.contains(session) {
+            return Err(reserved_error(requests[i].name.trim()));
+        }
         if let Some(occupant) = existing
             .iter()
             .find(|a| a.session.as_ref() == session.as_str())
@@ -315,8 +340,7 @@ pub(crate) fn spawn_team(
     // Each member is checked against its OWN parent: a direct caller of the
     // pub `spawn_team` may pass heterogeneous parents, and the pre-flight must
     // match what each member's spawn will enforce.
-    let machine = MachineVars::new();
-    for (i, request) in requests.iter().enumerate() {
+    for request in &requests {
         let parent = request.parent.clone().unwrap_or_default();
         let depth = if parent.is_empty() {
             0
@@ -330,10 +354,14 @@ pub(crate) fn spawn_team(
                 cfg.general.max_depth
             ));
         }
-        check_member_launch(root, cfg, tmux, request, &sessions[i], depth, &machine)
-            .map_err(|e| format!("{}: {e}", member_label(i, request)))?;
     }
     let mut launch = TeamSpawned::default();
+    let mut reservation = Reservation::new(root, sessions)?;
+    drop(lock);
+    if requests.iter().all(|request| request.pending) {
+        record_pending(root, cfg, tmux, &requests, &mut reservation, &mut launch);
+        return Ok(launch);
+    }
     // The plan is arithmetic over the requests, so it is decided before the
     // first session exists and cannot drift mid-batch.
     let declared: Vec<Option<u64>> = requests.iter().map(|r| r.memory_mb).collect();
@@ -347,6 +375,7 @@ pub(crate) fn spawn_team(
             &plan,
             settle_timeout(budget.settle_secs),
             budget.close_done,
+            &mut reservation,
             &mut launch,
         );
     } else {
@@ -363,6 +392,42 @@ pub(crate) fn spawn_team(
         }
     }
     Ok(launch)
+}
+
+/// Record a team that waits for approval. Nothing is launched, so a thread per
+/// member would only queue for the registry lock: a few members share one lock
+/// and one listing instead. The pause after them is longer than the interval at
+/// which a waiting process tries the lock again, so that a large team does not
+/// keep everybody else out until they give up.
+fn record_pending(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    requests: &[SpawnRequest],
+    reservation: &mut Reservation,
+    out: &mut TeamSpawned,
+) {
+    for (at, some) in requests.chunks(PENDING_CHUNK).enumerate() {
+        if at > 0 {
+            std::thread::sleep(PENDING_PAUSE);
+        }
+        let held =
+            crate::registry::lock(root).and_then(|lock| Ok((lock, crate::registry::list(root)?)));
+        for request in some {
+            let recorded = held
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|(_, existing)| {
+                    let lock = crate::registry::lock(root)?;
+                    spawn_with_existing(root, cfg, tmux, request, existing, lock)
+                });
+            match recorded {
+                Ok(spawned) => out.created.push(spawned),
+                Err(e) => out.failed.push((request.name.trim().to_string(), e)),
+            }
+        }
+        reservation.release(root, some.len());
+    }
 }
 
 /// How long a stream may take in all, from its first launch to its last. It is
@@ -415,9 +480,13 @@ fn run_bounded<T: Send, R: Send>(items: Vec<T>, job: impl Fn(T) -> R + Sync) -> 
 }
 
 /// Start one wave of members, a few at a time, and return their results in
-/// input order. Each spawn takes its own registry lock and drops it before
-/// `tmux new-session`, so the slow part runs in parallel while the
-/// check-then-record sequence stays serialised.
+/// input order. Each spawn takes its own registry lock, checks the records again
+/// and drops the lock before `tmux new-session`, so the slow part runs in
+/// parallel while the check-then-record sequence stays serialised.
+///
+/// The registry lock is not fair and its wait is limited: with 8 threads on it,
+/// one could lose every round until it failed. Only one of them asks for it at
+/// a time, and the others wait for their turn without a limit.
 fn spawn_batch(
     root: &Path,
     cfg: &Config,
@@ -428,7 +497,17 @@ fn spawn_batch(
         .iter()
         .map(|(index, request)| (*index, request.name.trim().to_string()))
         .collect();
-    let results = run_bounded(batch, |(_, request)| spawn(root, cfg, tmux, &request));
+    let turn = std::sync::Mutex::new(());
+    let results = run_bounded(batch, |(_, request)| {
+        let lock = {
+            let _turn = turn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::registry::lock(root)?
+        };
+        let existing = crate::registry::list(root)?;
+        spawn_with_existing(root, cfg, tmux, &request, &existing, lock)
+    });
     members
         .into_iter()
         .zip(results)
@@ -454,6 +533,7 @@ fn launch_streaming(
     plan: &StreamPlan,
     timeout: Duration,
     close_done: bool,
+    reservation: &mut Reservation,
     out: &mut TeamSpawned,
 ) {
     let deadline = Instant::now() + timeout;
@@ -521,6 +601,7 @@ fn launch_streaming(
                     started.push(Started {
                         index,
                         name,
+                        created: spawned.agent.created,
                         undelivered,
                         usage: if undelivered {
                             Usage::Idle
@@ -534,6 +615,7 @@ fn launch_streaming(
                 Err(e) => out.failed.push((name, e)),
             }
         }
+        reservation.release(root, ready.len());
     }
     out.deferred
         .extend(waiting.map(|(_, request)| request.name.trim().to_string()));

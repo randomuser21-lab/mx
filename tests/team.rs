@@ -1026,3 +1026,47 @@ fn close_done_makes_room_for_the_next_member() {
         "{json}"
     );
 }
+
+/// A member that waits for its turn has no record, which would look like a dead
+/// worker, but its name is taken: nobody else gets it, and `restore` does not
+/// launch it.
+#[test]
+fn the_names_of_waiting_members_are_reserved() {
+    let p = Project::new("team-reserved");
+    write_config(&p.dir);
+    let spec = write_members(&p, 2, "");
+    let child = start_team(
+        &p,
+        &spec,
+        &["--max-in-flight", "1", "--stream-timeout", "30"],
+    );
+    wait_in_log(&p, "m1", "list-panes -a");
+    let (ok, _, err) = p.run(&["worker", "spawn", "--name", "m2", "--task", "x"]);
+    assert!(!ok && err.contains("reserved by a team"), "{err}");
+    let other = p.dir.join("other.json");
+    fs::write(&other, r#"{"workers": [{"name": "m2", "task": "x"}]}"#).unwrap();
+    let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", other.to_str().unwrap()]);
+    assert!(!ok && err.contains("reserved by a team"), "{err}");
+    let (ok, _, err) = p.run(&["restore"]);
+    assert!(ok, "{err}");
+    assert_eq!(open_sessions(&p), ["mx-m1"]);
+    // A member that is gone makes room for the next one.
+    let (ok, _, err) = p.run(&["worker", "kill", "m1", "--forget"]);
+    assert!(ok, "{err}");
+    let output = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "{out}");
+    assert_eq!(open_sessions(&p), ["mx-m2"]);
+}
+
+/// More pending members than one group: every one of them is recorded.
+#[test]
+fn a_large_team_waits_for_approval_as_a_whole() {
+    let p = Project::new("team-large-pending");
+    write_config(&p.dir);
+    let spec = write_members(&p, 40, "");
+    let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", &spec, "--approve"]);
+    assert!(ok, "{err}\n{out}");
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert_eq!(json.matches("\"status\":\"pending\"").count(), 40, "{json}");
+}
