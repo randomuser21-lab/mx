@@ -2855,7 +2855,7 @@ fn status_channel_cannot_revive_a_terminal_worker_or_set_killed() {
 
 /// LC-01 (SPEC-01 §4 Direct column): a status write may not revive a
 /// settled/absorbing worker or move a `pending` one. `done`/`error`/
-/// `paused` revive only through an explicit restart, `denied`/`killed`
+/// `paused` revive only through a direct send or a restart, `denied`/`killed`
 /// through nothing, and `pending` only through approve/deny/sweep - the
 /// CLI `worker status` surface must refuse `-> running` from every one of
 /// those sources and leave the record untouched. An identity write on a
