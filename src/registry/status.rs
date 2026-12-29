@@ -215,7 +215,7 @@ pub(crate) fn merge_status_channels_into(
     complete: bool,
 ) -> usize {
     let dir = project_state_dir(root).join("status");
-    // Crashed writers' `atomic_write` temps (`<stem>.tmp.<pid>.<rand>`) are
+    // Crashed writers' `atomic_write` temps (`<file>.tmp.<pid>.<rand>`) are
     // swept by the one rule `ensure_state` uses for the record directories,
     // not by a second copy of it: two copies of "old enough" drift apart and
     // one of them stops removing anything.
@@ -228,7 +228,7 @@ pub(crate) fn merge_status_channels_into(
     // file is collected only when it is too old for a live merge to own:
     // a concurrent merger may still be mid-pass on a fresh one, and
     // stealing it would make that pass read a vanished path. Crashed
-    // writers' `atomic_write` temps (`<stem>.tmp.<pid>.<rand>`) are swept
+    // writers' `atomic_write` temps (`<file>.tmp.<pid>.<rand>`) are swept
     // past the same one-hour bar the record temps use.
     let mut sources: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {

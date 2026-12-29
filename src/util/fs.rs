@@ -88,7 +88,10 @@ fn sweep_stale_temps(path: &Path) {
     use std::time::{Duration, SystemTime};
     static LAST_DIR_SWEEP: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, u64>>> =
         OnceLock::new();
-    let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+    let (Some(dir), Some(prefix)) = (path.parent(), temp_prefix(path)) else {
+        return;
+    };
+    let Some(prefix) = prefix.to_str() else {
         return;
     };
     // Every record/status/cursor write used to scan the whole directory for
@@ -105,7 +108,6 @@ fn sweep_stale_temps(path: &Path) {
         }
         guard.insert(dir.to_path_buf(), now_secs);
     }
-    let prefix = format!("{base}.tmp.");
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -115,7 +117,16 @@ fn sweep_stale_temps(path: &Path) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with(&prefix) {
+        if !name.starts_with(prefix) {
+/// The start of every temp name `atomic_write` creates beside `path`:
+/// `<file name>.tmp.`, followed by `<pid>.<random>`. The writer and the sweep
+/// share it, so the sweep finds exactly what the writer leaves.
+fn temp_prefix(path: &Path) -> Option<std::ffi::OsString> {
+    let mut name = path.file_name()?.to_owned();
+    name.push(".tmp.");
+    Some(name)
+}
+
             continue;
         }
         let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
@@ -153,7 +164,9 @@ pub(crate) fn atomic_write_durable(
     let mode = fs::metadata(path).ok().map(|m| m.permissions());
     let mut last_exists: Option<std::io::Error> = None;
     for _attempt in 0..MAX_ATTEMPTS {
-        let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), random_id()));
+        let mut tmp_name = prefix.clone();
+        tmp_name.push(format!("{}.{}", std::process::id(), random_id()));
+        let tmp = path.with_file_name(tmp_name);
         // Create the temp with the target's mode up front, so the common case
         // needs no follow-up `set_permissions` (the umask can still clear bits,
         // handled below only when the result actually differs).
@@ -193,6 +206,9 @@ pub(crate) fn atomic_write_durable(
         result?;
         // A crash between create and rename leaves a `.tmp.<pid>.<id>` sibling
         // behind for ever. The record store sweeps its own directory, but
+    let prefix = temp_prefix(path).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+    })?;
         // objectives/, approvals/ and locks/<name>/ are written through this
         // same primitive and nothing ever looked at them (audit state §2.5):
         // sweeping where the write happens covers every directory at once.
