@@ -12,7 +12,7 @@
 //! whose worker record is gone.
 
 use crate::registry::{self, Json, Worker};
-use crate::util::{atomic_write_durable, display_safe};
+use crate::util::{atomic_write_durable, display_safe, lock_path, remove_idle_lock};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -300,19 +300,7 @@ pub(super) struct CursorLockGuard {
 pub(super) fn lock_cursor(root: &Path, cursor_file: &Path) -> Result<CursorLockGuard, String> {
     registry::ensure_state(root)?;
     let path = cursor_lock_path(cursor_file);
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| {
-            format!(
-                "cannot open {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    crate::util::lock_file(&file).map_err(|e| {
+    let file = lock_path(&path).map_err(|e| {
         format!(
             "cannot lock {}: {}",
             display_safe(&path.display().to_string(), false),
@@ -422,20 +410,19 @@ fn cursor_is_stale(path: &Path) -> bool {
 }
 /// The emitting worker's file stem a channel file name belongs to, for the
 /// orphan sweep: `<stem>.inbox.cursor` and `<stem>.inbox.<reader>.cursor`
-/// (plus `.lock` companions) all belong to `<stem>`, likewise for
+/// all belong to `<stem>`, likewise for
 /// `.messages.`, and so do the message log and its rotated tail
 /// (`<stem>.messages.jsonl` / `<stem>.messages.jsonl.1`). File stems contain
 /// no `.` (slug, dash, hex hash), so the first `.inbox.` / `.messages.`
 /// separator is unambiguous.
 fn channel_file_stem(file_name: &str) -> Option<&str> {
-    let base = file_name.strip_suffix(".lock").unwrap_or(file_name);
     // The log and its rotated tail first: they share the `.messages.`
     // separator with the cursors below, so the whole suffix is stripped
     // instead of searching for the separator. `.1` is tried first, else the
     // live log's shorter suffix would match it and leave a trailing ".1".
-    if let Some(stem) = base
+    if let Some(stem) = file_name
         .strip_suffix(".messages.jsonl.1")
-        .or_else(|| base.strip_suffix(".messages.jsonl"))
+        .or_else(|| file_name.strip_suffix(".messages.jsonl"))
     {
         return Some(stem);
     }
@@ -449,20 +436,21 @@ fn channel_file_stem(file_name: &str) -> Option<&str> {
     // seed files are a few dozen bytes each and a reused name overwrites them;
     // `kill --forget` and `Cursor::forget_incarnation` remove them when the
     // outbox goes away.
-    if let Some(stem) = base.strip_suffix(".messages.cursor") {
+    if let Some(stem) = file_name.strip_suffix(".messages.cursor") {
         return Some(stem);
     }
-    if let Some(pos) = base.find(".messages.") {
-        if base.ends_with(".cursor") {
-            return Some(&base[..pos]);
+    if let Some(pos) = file_name.find(".messages.") {
+        if file_name.ends_with(".cursor") {
+            return Some(&file_name[..pos]);
         }
     }
     None
 }
 
 /// Drop the message-channel files whose stem has no matching record: the
-/// `.messages.cursor` (legacy and per-reader variants, `.lock` companions) and
-/// the message log with its rotated tail. A crash between `kill --forget` and
+/// `.messages.cursor` (legacy and per-reader variants) and the message log with
+/// its rotated tail, plus idle lock files (cursor `.lock` companions and pane
+/// send locks). A crash between `kill --forget` and
 /// the file removal (or a record removed by an older version) otherwise leaves
 /// host state no reader will ever consult -- a forgotten worker's log costs up
 /// to 8 MiB live plus 8 MiB in `.1`. The live stems come from one listing;
@@ -481,35 +469,58 @@ pub(crate) fn gc_cursors(root: &Path) {
     if CURSORS_GC.swap(true, Ordering::Relaxed) {
         return;
     }
+    // A transient failure must not disable the sweep for the rest of the
+    // process: clear the once-flag so the next pass tries again.
+    if !sweep_orphans(root) {
+        CURSORS_GC.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The sweep behind [`gc_cursors`]; `false` when a directory did not list.
+fn sweep_orphans(root: &Path) -> bool {
     let Ok(live) = registry::list(root).map(|workers| {
         workers
             .iter()
             .map(|w| registry::file_stem(&w.name))
             .collect::<std::collections::HashSet<String>>()
     }) else {
-        // A registry that will not list must not have its cursors reaped: clear
-        // the once-flag so the next pass tries again instead of never sweeping.
-        CURSORS_GC.store(false, Ordering::Relaxed);
-        return;
+        // A registry that will not list must not have its cursors reaped.
+        return false;
     };
     let dir = registry::workers_dir(root);
     let Ok(entries) = fs::read_dir(&dir) else {
-        // Same reasoning: a transient read_dir failure must not disable the
-        // sweep for the rest of the process.
-        CURSORS_GC.store(false, Ordering::Relaxed);
-        return;
+        return false;
     };
     let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     for path in &paths {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if let Some(stem) = channel_file_stem(name) {
-            if !live.contains(stem) && cursor_is_stale(path) {
-                let _ = fs::remove_file(path);
+        // A record that is on disk but will not parse is not in the listing;
+        // its worker's log must outlive the repair.
+        let is_orphan = |stem: &str| {
+            !live.contains(stem) && !registry::may_have_record(&dir, stem) && cursor_is_stale(path)
+        };
+        if name.ends_with(".cursor.lock") {
+            // Unlike an inbox cursor, its lock file bounds nothing.
+            if name.split('.').next().is_some_and(is_orphan) {
+                remove_idle_lock(path);
             }
+        } else if channel_file_stem(name).is_some_and(is_orphan) {
+            let _ = fs::remove_file(path);
         }
     }
+    // One pane send lock file per session that was ever typed into. The next
+    // send creates it again, so an old idle one is only residue.
+    let Ok(entries) = fs::read_dir(crate::util::project_state_dir(root).join("send-locks")) else {
+        return true;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        if cursor_is_stale(&path) {
+            remove_idle_lock(&path);
+        }
+    }
+    true
 }
 
 /// Most bytes a persisted cursor file may occupy. `save_cursor` writes a
@@ -859,10 +870,6 @@ mod tests {
     fn the_sweep_reaps_a_dead_stems_message_logs_and_keeps_a_live_one() {
         let root = TempRoot::new("inbox-gc-log");
         fs::create_dir_all(registry::workers_dir(&root)).unwrap();
-        // `gc_cursors` runs at most once per process; other inbox tests may
-        // already have spent that turn in this binary.
-        CURSORS_GC.store(false, Ordering::Relaxed);
-
         // A live worker: its record exists, so its channel files are not
         // orphans however old they are.
         save(&root, &worker(&root, "live")).unwrap();
@@ -899,8 +906,27 @@ mod tests {
         fs::write(&seed, "{\n  \"byte_offset\": 12,\n  \"last_line\": 1\n}\n").unwrap();
         backdate(&seed);
 
-        gc_cursors(&root);
+        // A record that does not parse is not listed, but its worker is not gone.
+        let broken_log = log_path(&root, "broken");
+        fs::write(&broken_log, "{\"text\":\"kept\"}\n").unwrap();
+        backdate(&broken_log);
+        let broken = format!("{}.json", registry::file_stem("broken"));
+        fs::write(registry::workers_dir(&root).join(broken), "{").unwrap();
+        // Lock files: idle and old, for a forgotten reader and an old pane.
+        let cursor_lock = cursor_lock_path(&seed);
+        let pane_lock =
+            crate::util::project_state_dir(&root).join("send-locks/default%09mx-gone.lock");
+        fs::create_dir_all(pane_lock.parent().unwrap()).unwrap();
+        for lock in [&cursor_lock, &pane_lock] {
+            fs::write(lock, "").unwrap();
+            backdate(lock);
+        }
 
+        // Not `gc_cursors`: that one runs at most once per process.
+        assert!(sweep_orphans(&root));
+
+        assert!(broken_log.is_file(), "an unreadable record keeps its log");
+        assert!(!cursor_lock.exists() && !pane_lock.exists());
         assert!(live_log.is_file(), "a live worker keeps its log");
         assert!(
             rotated(&live_log).is_file(),

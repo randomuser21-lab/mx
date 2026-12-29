@@ -171,25 +171,13 @@ pub(crate) fn acquire_pane_send_lock(
         "{}.lock",
         pane_lock_name(&format!("{socket}\t{session}"))
     ));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| {
-            format!(
-                "cannot lock the pane send lock for session `{shown}` (cannot open {}: {}); message not sent",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    crate::util::lock_file(&file).map_err(|e| {
+    crate::util::lock_path(&path).map_err(|e| {
         format!(
-            "cannot lock the pane send lock for session `{shown}`: {}; message not sent",
+            "cannot lock the pane send lock for session `{shown}` ({}: {}); message not sent",
+            display_safe(&path.display().to_string(), false),
             display_safe(&e.to_string(), false)
         )
-    })?;
-    Ok(file)
+    })
 }
 
 /// Send a prompt to a worker and mark it running, as one locked sequence.
