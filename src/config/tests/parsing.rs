@@ -121,9 +121,46 @@ fn a_disabled_default_harness_is_refused() {
     assert!(err.ends_with("mine)"), "{err}");
 }
 
+/// Uncomment every `# key = value` line of a generated config.
+fn uncommented(text: &str) -> String {
+    text.lines()
+        .map(|line| match line.strip_prefix("# ") {
+            Some(rest)
+                if rest.split_once(" = ").is_some_and(|(key, _)| {
+                    key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                }) =>
+            {
+                rest
+            }
+            _ => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A project fresh from `mx init` follows the global config: the generated file
+/// shows every default and sets none.
+#[test]
+fn generated_config_leaves_the_global_values_alone() {
+    let mut cfg = Config::default();
+    cfg.apply(
+        parse(
+            "[general]\ndefault_approve = true\nmax_depth = 1\n\n[notifications]\non_worker_finish = \"true\"\n\n[harnesses.codex]\ncommand = \"/opt/codex\"\nargs = [\"--mine\"]\n",
+        )
+        .unwrap(),
+    );
+    cfg.apply(parse(&crate::config::default_config_text()).unwrap());
+    cfg.normalize().unwrap();
+    assert!(cfg.general.default_approve);
+    assert_eq!(cfg.general.max_depth, 1);
+    assert_eq!(cfg.notifications.on_worker_finish, "true");
+    let codex = cfg.harness("codex").unwrap();
+    assert_eq!(codex.command, "/opt/codex");
+    assert_eq!(codex.args, vec!["--mine"]);
+}
 #[test]
 fn generated_config_round_trips_through_the_parser() {
-    let layer = parse(&crate::config::default_config_text()).unwrap();
+    let layer = parse(&uncommented(&crate::config::default_config_text())).unwrap();
     let mut cfg = Config::default();
     cfg.apply(layer);
     cfg.normalize().unwrap();
