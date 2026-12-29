@@ -37,7 +37,6 @@
 //! current selection: a spawn closes and selects only from the form it was
 //! sent from, and a failed send stops only the typing mode it belongs to.
 
-use super::refresh_statuses;
 use crate::config::Config;
 use crate::log;
 use crate::registry::{self, Worker};
@@ -1105,7 +1104,7 @@ fn handle_action(
 fn refreshed_list(root: &Path, cfg: &Config) -> Result<RefreshedList, String> {
     match registry::list(root) {
         Ok(mut list) => {
-            let warning = refresh_statuses(root, Some(cfg), &mut list, true);
+            let warning = worker::refresh_statuses_once(root, Some(cfg), &mut list, true);
             Ok(RefreshedList {
                 workers: list,
                 warning,

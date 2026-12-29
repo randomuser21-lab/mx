@@ -1,6 +1,6 @@
 use super::{
-    approval_deadline, is_idle, maybe_retry_turn_failure, set_approval_deadline, set_health,
-    socket_ref, sweep_approvals, Health, Pane,
+    approval_deadline, is_idle, keep_observed, maybe_retry_turn_failure, set_approval_deadline,
+    set_health, socket_ref, sweep_approvals, take_observed, Health, ObservedMap, Pane, PaneCheck,
 };
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
@@ -120,6 +120,10 @@ fn absorb_clock_jump(root: &Path, cfg: &Config, workers: &[Worker]) {
 /// Prime daemon roster. The CLI, the dashboard and the feed all call this, so
 /// the same record does not read "running" on one surface and "exited" on
 /// another.
+///
+/// This one is for a caller that refreshes again and again on one thread: it
+/// also looks for turns that keep failing ([`PaneCheck::Turns`]). A command
+/// that refreshes once uses [`refresh_statuses_once`].
 pub(crate) fn refresh_statuses(
     root: &Path,
     cfg: Option<&Config>,
@@ -130,6 +134,16 @@ pub(crate) fn refresh_statuses(
     warning
 }
 
+/// [`refresh_statuses`] for a caller that looks once.
+pub(crate) fn refresh_statuses_once(
+    root: &Path,
+    cfg: Option<&Config>,
+    workers: &mut [Worker],
+    complete: bool,
+) -> Option<String> {
+    refresh_statuses_checking(root, cfg, workers, complete, &|_| PaneCheck::Quiet).0
+}
+
 /// Like [`refresh_statuses`], but also hands back the per-socket pane snapshot
 /// it already built. A caller that needs liveness (the `wait` loop) reuses it
 /// instead of forking a second `list-panes -a` per socket.
@@ -138,6 +152,18 @@ pub(crate) fn refresh_statuses_full(
     cfg: Option<&Config>,
     workers: &mut [Worker],
     complete: bool,
+) -> RefreshFull {
+    refresh_statuses_checking(root, cfg, workers, complete, &|_| PaneCheck::Turns)
+}
+
+/// Like [`refresh_statuses_full`], but `check` says for each worker how much of
+/// its pane is worth reading.
+pub(crate) fn refresh_statuses_checking(
+    root: &Path,
+    cfg: Option<&Config>,
+    workers: &mut [Worker],
+    complete: bool,
+    check: &dyn Fn(&Worker) -> PaneCheck,
 ) -> RefreshFull {
     use std::collections::{HashMap, HashSet};
     // A worker may report through a writable status channel when its record
@@ -203,18 +229,23 @@ pub(crate) fn refresh_statuses_full(
     // Session-name index over the pane snapshot: workers do not carry a
     // pane id, and scanning every pane of the socket per worker was
     // O(workers * panes) on each refresh tick. Keep the freshest pane when
-    // two rows share a session name (defensive, as before).
-    let pane_index: HashMap<String, HashMap<&str, &Pane>> = panes
+    // two rows share a session name (defensive, as before), and whether it is
+    // the only one.
+    let pane_index: HashMap<String, HashMap<&str, (&str, &Pane, bool)>> = panes
         .iter()
         .map(|(socket, by)| {
-            let mut by_session: HashMap<&str, &Pane> = HashMap::with_capacity(by.len());
-            for ((session, _), pane) in by {
-                match by_session.get(session.as_str()) {
-                    Some(prev) if prev.activity >= pane.activity => {}
-                    _ => {
-                        by_session.insert(session.as_str(), pane);
-                    }
-                }
+            let mut by_session: HashMap<&str, (&str, &Pane, bool)> =
+                HashMap::with_capacity(by.len());
+            for ((session, id), pane) in by {
+                by_session
+                    .entry(session.as_str())
+                    .and_modify(|(shown, freshest, alone)| {
+                        *alone = false;
+                        if pane.activity > freshest.activity {
+                            (*shown, *freshest) = (id, pane);
+                        }
+                    })
+                    .or_insert((id, pane, true));
             }
             (socket.clone(), by_session)
         })
@@ -224,15 +255,21 @@ pub(crate) fn refresh_statuses_full(
     // The workers whose state this pass could judge, with the status it found
     // them in, for the event log.
     let mut seen: Vec<(usize, std::sync::Arc<str>)> = Vec::with_capacity(workers.len());
+    // Only what this pass visits is kept, so a worker that is gone is forgotten.
+    let mut before = take_observed();
+    let mut kept = ObservedMap::with_capacity(before.len());
     for (at, worker) in workers.iter_mut().enumerate() {
         let previous_status = worker.status.clone();
         let socket = socket_ref(worker);
         // Lookup stays by session: a worker's record does not carry a pane
         // id. Session names are unique per server, so one row matches in
         // practice; the index kept the freshest activity stamp if not.
-        let pane = pane_index
+        let (pane_id, pane, alone) = pane_index
             .get(socket)
-            .and_then(|by| by.get(worker.session.as_ref()).copied());
+            .and_then(|by| by.get(worker.session.as_ref()))
+            .map_or(("", None, false), |(id, pane, alone)| {
+                (*id, Some(*pane), *alone)
+            });
         if unavailable.contains(socket) {
             // An unreachable tmux server is unknown, not exited.
             worker.health = Health::Unknown;
@@ -256,11 +293,17 @@ pub(crate) fn refresh_statuses_full(
             worker.last_output_secs = None;
             continue;
         }
+        // A worker without a live pane is not in `kept`: a relaunch may bring
+        // the same incarnation back.
+        let check = check(worker);
+        let key = worker.incarnation_key();
+        let mut observed = before.remove(&key).unwrap_or_default();
+        observed.begin(pane_id, pane, alone);
         if !session_present {
             if can_transition(&worker.status, "exited", TransitionVia::Refresh) {
                 worker.status = "exited".into();
             }
-            set_health(worker, pane, now);
+            set_health(worker, &mut observed, pane, check, now);
             seen.push((at, previous_status));
             continue;
         }
@@ -280,12 +323,18 @@ pub(crate) fn refresh_statuses_full(
                 _ => "waiting".into(),
             };
         }
-        set_health(worker, pane, now);
+        set_health(worker, &mut observed, pane, check, now);
         // After the health pass (so a terminal verdict is not overwritten),
         // give a wedged turn a bounded retry before declaring it failed.
-        maybe_retry_turn_failure(root, worker, pane, now, cfg);
+        if check == PaneCheck::Turns {
+            maybe_retry_turn_failure(root, worker, &mut observed, pane, now, cfg);
+        }
+        if pane_live {
+            kept.insert(key, observed);
+        }
         seen.push((at, previous_status));
     }
+    keep_observed(kept);
     crate::registry::events::observe(root, workers, &seen, cfg);
     // Derive the idle visibility signal last, so it sees the activity clock
     // `set_health` just refreshed. Nothing here is persisted: `status` stays
