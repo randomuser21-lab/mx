@@ -58,6 +58,9 @@ thread_local! {
         RefCell::new(HashMap::new());
     #[cfg(test)]
     static CORRUPT_WARNINGS: Cell<u64> = const { Cell::new(0) };
+    /// How many record files this thread's passes have parsed.
+    #[cfg(test)]
+    pub(crate) static PARSES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The stable per-thread id of one registry root, assigned on first sight.
@@ -151,9 +154,8 @@ thread_local! {
     /// project it is 192 kB (96 bytes per record); the `HashMap` it replaced
     /// was 577 kB.
     ///
-    /// That buys a steady-state pass that parses nothing: without it, the
-    /// same project re-reads all 2000 files every refresh, which costs a
-    /// hundred-odd milliseconds of CPU per pass.
+    /// That buys a steady-state pass that opens no record file: without it,
+    /// every refresh reads and parses all of them.
     pub(crate) static RECORD_STAMPS: RefCell<Memo> = RefCell::new(Memo::default());
     /// Bumped once per pass. A record whose `seen` is behind is gone, and the
     /// memo drops it; that costs one integer per record instead of the
@@ -186,11 +188,12 @@ pub(crate) struct Remembered {
     /// a parsed record carries its capacity along.
     pub(crate) name: Box<str>,
     canonical: bool,
-    /// The generation (`PASS_GEN`) of the pass that read and decoded this file.
-    /// A record may only be reused when the caller's list was produced by a
-    /// pass at least this recent: a list older than the parse would put the
-    /// stale value back a pass later, and a status that never changed on disk
-    /// would oscillate forever.
+    /// The generation (`PASS_GEN`) of the first pass that saw this `stamp`. A
+    /// record may only be reused when the caller's list was produced by a pass
+    /// at least this recent: an older list holds what the file said before, and
+    /// moving that across would make a status that never changed on disk
+    /// oscillate forever. Reading the same content again does not move it: the
+    /// dashboard's list is always a pass old, so nothing would ever be reused.
     parsed: u32,
     seen: u32,
 }
@@ -215,6 +218,11 @@ impl Remembered {
 pub(crate) struct Memo {
     pub(crate) entries: Vec<Remembered>,
     pub(crate) fresh: Vec<Remembered>,
+    /// A copy of each record whose file was new or changed in the last pass, by
+    /// root and file name. The dashboard still draws that pass's list during
+    /// the next one and hands back the list before it, so without the copy
+    /// every change would be parsed twice.
+    recent: HashMap<(u32, Box<str>), Worker>,
 }
 
 impl Memo {
@@ -265,7 +273,7 @@ pub(crate) struct Listing {
 }
 
 pub(crate) fn list(root: &Path) -> Result<Vec<Worker>, String> {
-    Ok(list_snapshot(root, None)?.workers)
+    Ok(scan(root, None, false)?.workers)
 }
 
 /// List the registry, moving unchanged records out of `previous` instead of
@@ -279,9 +287,14 @@ pub(crate) fn list(root: &Path) -> Result<Vec<Worker>, String> {
 /// put a stale value back on screen a pass later. That bounce is what made a
 /// status oscillate between two words without anything changing on disk.
 pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Listing, String> {
-    // A list produced by an older pass than the memo's parse is not a reuse
-    // candidate: only a record the memo parsed no later than the caller's last
-    // pass can be moved across unchanged.
+    scan(root, previous, true)
+}
+
+/// `keep_copies` is for a caller that comes back: see [`Memo::recent`].
+fn scan(root: &Path, previous: Option<Listing>, keep_copies: bool) -> Result<Listing, String> {
+    // A list older than the content of a file is not a reuse candidate for it:
+    // only a record that has not changed since the caller's list was made can
+    // be moved across.
     let (previous_pass, previous_workers) = match previous {
         Some(listing) => (listing.pass, listing.workers),
         None => (0, Vec::new()),
@@ -312,6 +325,7 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
         p.set(next);
         next
     });
+    let mut recent = RECORD_STAMPS.with(|memo| std::mem::take(&mut memo.borrow_mut().recent));
     let dirs = [workers_dir(root)];
     // Deterministic precedence: the canonical filename wins, then the most
     // recently updated copy. Ranked records are deduplicated by name below,
@@ -365,6 +379,8 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
             // decoding it again. Only a changed file costs a parse.
             let mut found: Option<usize> = None;
             let mut canonical = false;
+            // The pass that first saw this content, when an earlier one did.
+            let mut known_since: Option<u32> = None;
             RECORD_STAMPS.with(|memo| {
                 let mut memo = memo.borrow_mut();
                 let Some(at) = memo.find(root_id, disk, file) else {
@@ -374,15 +390,26 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
                 // Still here this pass: it must not be dropped as stale.
                 entry.seen = pass;
                 canonical = entry.canonical;
-                if entry.stamp == stamp && stamp.modified != 0 && previous_pass >= entry.parsed {
-                    found = reuse.get(&*entry.name).copied();
+                if entry.stamp == stamp && stamp.modified != 0 {
+                    known_since = Some(entry.parsed);
+                    if previous_pass >= entry.parsed {
+                        found = reuse.get(&*entry.name).copied();
+                    }
                 }
             });
             // The record is unchanged and the caller still holds it: its slot
             // is taken after the scan, not here, so the reuse key above keeps
             // pointing at a filled slot.
             let mut chosen = found;
+            if chosen.is_none() && known_since.is_some() && !recent.is_empty() {
+                if let Some(copy) = recent.remove(&(root_id, file.into())) {
+                    chosen = Some(frozen + parsed_new.len());
+                    parsed_new.push(Some(copy));
+                }
+            }
             if chosen.is_none() {
+                #[cfg(test)]
+                PARSES.with(|count| count.set(count.get() + 1));
                 let Ok(parsed) = read_worker(&path) else {
                     // A file that will not parse has nothing worth memoising,
                     // and a changed file has already had its entry overwritten
@@ -408,11 +435,14 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
                     stamp,
                     name: parsed.name.clone(),
                     canonical,
-                    parsed: pass,
+                    parsed: known_since.unwrap_or(pass),
                     seen: pass,
                 };
                 RECORD_STAMPS.with(|memo| {
                     let mut memo = memo.borrow_mut();
+                    if keep_copies && known_since.is_none() {
+                        memo.recent.insert((root_id, file.into()), parsed.clone());
+                    }
                     match memo.find(root_id, disk, file) {
                         // The key did not move, so overwriting in place keeps
                         // the table sorted.
