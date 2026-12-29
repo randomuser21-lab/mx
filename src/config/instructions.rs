@@ -90,15 +90,9 @@ fn wrap_words(sentence: &str, width: usize) -> Vec<String> {
 pub(crate) fn capability_cli_lines() -> Vec<String> {
     // The spellings come from the command table, so this text cannot name a
     // verb or a flag the parser does not accept.
-    let example = |path: &str| {
-        crate::vocabulary::surface::verb(path)
-            .map(|v| v.example)
-            .unwrap_or_default()
-    };
+    let example = |path: &str| crate::vocabulary::surface::verb(path).map_or_default(|v| v.example);
     let command = |path: &str| {
-        crate::vocabulary::surface::verb(path)
-            .map(|v| format!("mx {}", v.path))
-            .unwrap_or_default()
+        crate::vocabulary::surface::verb(path).map_or_default(|v| format!("mx {}", v.path))
     };
     let mut lines = vec![
         "- Start one with:".to_string(),
@@ -164,9 +158,7 @@ pub(crate) fn instructions_file_for(harness: &str) -> &'static str {
 /// only reports it.
 pub(crate) fn has_instructions_block(root: &Path, harness: &str) -> bool {
     let path = root.join(instructions_file_for(harness));
-    std::fs::read_to_string(path)
-        .map(|text| text.contains(INSTRUCTIONS_BEGIN))
-        .unwrap_or(false)
+    std::fs::read_to_string(path).is_ok_and(|text| text.contains(INSTRUCTIONS_BEGIN))
 }
 
 pub(crate) fn instructions_text() -> String {

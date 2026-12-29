@@ -88,14 +88,14 @@ fn every_advertised_verb_refuses_an_unknown_flag() {
         argv.push("--not-a-flag-mx-knows");
         let (ok, out, err) = p.run(&argv);
         if ok {
-            accepted.push(format!("mx {} accepted it: {out}", verb));
+            accepted.push(format!("mx {verb} accepted it: {out}"));
             continue;
         }
         let named = err.contains("not-a-flag-mx-knows");
         if !named {
             // A verb can refuse earlier for another reason (a missing name, no
             // tty); say so rather than pretending the flag was the problem.
-            accepted.push(format!("mx {} failed without naming the flag: {err}", verb));
+            accepted.push(format!("mx {verb} failed without naming the flag: {err}"));
         }
     }
     assert!(

@@ -8,7 +8,7 @@ use std::path::Path;
 /// `O_NOFOLLOW`: refuse to follow a symlink planted at a path mx owns.
 ///
 /// The crate stays zero-dependency (no `libc`), so the flag is spelled here —
-/// and it is **not** one number: x86 and x86_64 use `00400000`, while the
+/// and it is **not** one number: x86 and `x86_64` use `00400000`, while the
 /// asm-generic architectures (aarch64, arm, powerpc, riscv, s390x,
 /// loongarch64) use `00100000`, where `00400000` means `O_DIRECTORY` instead.
 /// This used to be copied per module, and the copies that kept the x86 literal
@@ -55,14 +55,14 @@ pub(crate) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
 fn sweep_stale_temps(path: &Path) {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, SystemTime};
+    static LAST_DIR_SWEEP: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, u64>>> =
+        OnceLock::new();
     let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         return;
     };
     // Every record/status/cursor write used to scan the whole directory for
     // stale temps. Sweep each directory at most once per interval instead;
     // the first write still cleans residue from a crashed writer.
-    static LAST_DIR_SWEEP: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, u64>>> =
-        OnceLock::new();
     let now_secs = crate::util::now_secs();
     let map = LAST_DIR_SWEEP.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     if let Ok(mut guard) = map.lock() {

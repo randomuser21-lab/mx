@@ -147,20 +147,19 @@ impl Tmux {
     /// report "no tmux" for the life of the handle. `None` after a failed
     /// probe, so the next call re-probes.
     fn version_string(&self) -> Option<String> {
-        match self.version.get() {
-            Some(cached) => cached.clone(),
-            None => {
-                let probed = self
-                    .run(["-V"])
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .filter(|v| !v.is_empty());
-                if let Some(v) = &probed {
-                    let _ = self.version.set(Some(v.clone()));
-                }
-                probed
+        if let Some(cached) = self.version.get() {
+            cached.clone()
+        } else {
+            let probed = self
+                .run(["-V"])
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|v| !v.is_empty());
+            if let Some(v) = &probed {
+                let _ = self.version.set(Some(v.clone()));
             }
+            probed
         }
     }
 

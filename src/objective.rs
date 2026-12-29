@@ -122,6 +122,7 @@ pub(crate) fn write(root: &Path, slug: &str, text: &str) -> Result<PathBuf, Stri
 /// does not exist, which is not an error: a parent may name an objective it
 /// has not written down yet, and the worker still belongs to that objective.
 pub(crate) fn read(root: &Path, slug: &str) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     if slug.trim().is_empty() {
         return None;
     }
@@ -138,7 +139,6 @@ pub(crate) fn read(root: &Path, slug: &str) -> Option<String> {
     // descriptor is then the only thing judged — regular file, bounded read —
     // so there is no window left. `O_NONBLOCK` keeps a FIFO swapped in at the
     // path from blocking the spawn that reads it.
-    use std::os::unix::fs::OpenOptionsExt as _;
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)

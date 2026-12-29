@@ -101,7 +101,7 @@ pub(crate) struct General {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Notifications {
     /// Shell command run when a worker reaches a finished status. Receives
-    /// MX_WORKER_NAME, MX_WORKER_STATUS, MX_WORKER_DIR and MX_WORKER_REPORT.
+    /// `MX_WORKER_NAME`, `MX_WORKER_STATUS`, `MX_WORKER_DIR` and `MX_WORKER_REPORT`.
     pub on_worker_finish: String,
 }
 

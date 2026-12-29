@@ -71,16 +71,15 @@ fn unescape(s: &str) -> String {
             // digits stays literal, as before.
             Some('u') => {
                 let digits: String = chars.by_ref().take(4).collect();
-                match u32::from_str_radix(&digits, 16)
+                if let Some(c) = u32::from_str_radix(&digits, 16)
                     .ok()
                     .and_then(char::from_u32)
                     .filter(|_| digits.len() == 4)
                 {
-                    Some(c) => out.push(c),
-                    None => {
-                        out.push_str("\\u");
-                        out.push_str(&digits);
-                    }
+                    out.push(c);
+                } else {
+                    out.push_str("\\u");
+                    out.push_str(&digits);
                 }
             }
             Some(other) => {

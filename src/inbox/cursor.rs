@@ -227,7 +227,7 @@ impl Cursor {
         save_cursor_after_generation_reset_with_generation(
             root,
             &cursor_path(root, name),
-            cursor.clone(),
+            cursor,
             generation,
         )?;
         let prefix = format!("{}.inbox.", registry::file_stem(name));
@@ -243,7 +243,7 @@ impl Cursor {
                 save_cursor_after_generation_reset_with_generation(
                     root,
                     &entry.path(),
-                    cursor.clone(),
+                    cursor,
                     generation,
                 )?;
             }

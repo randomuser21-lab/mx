@@ -210,7 +210,7 @@ Writes config.toml and ORCHESTRATOR.md into the project state directory
 parses, mx saves a config.toml.invalid backup and writes a fresh one.
 ";
 
-pub(crate) const INSTALL_HELP: &str = r#"mx install — write the project's mx instructions block
+pub(crate) const INSTALL_HELP: &str = r"mx install — write the project's mx instructions block
 
 Usage:
   mx install [HARNESS]
@@ -235,7 +235,7 @@ The read-modify-write of the file is serialised by a `AGENTS.md.lock` sidecar
 next to it (`CLAUDE.md.lock` for Claude Code), so two installs running at once
 cannot lose each other's block. It is a lock file, not state: it stays behind
 empty, and deleting it is safe.
-"#;
+";
 
 pub(crate) const DOCTOR_HELP: &str = r"mx doctor — check tmux, harness binaries, login state, host memory and worker state
 
@@ -1051,6 +1051,7 @@ pub(crate) fn index() -> &'static str {
 /// The alias paragraph: every accepted spelling, grouped by canonical verb.
 /// One list, so changing a spelling edits one table row.
 fn alias_block() -> String {
+    use std::fmt::Write as _;
     let mut out = String::from(
         "Aliases work from the top level (`mx <word>`) and inside `mx worker <word>`:\n",
     );
@@ -1072,7 +1073,7 @@ fn alias_block() -> String {
                 shown.push(text);
             }
         }
-        out.push_str(&format!("  mx {:<22} {}\n", verb.path, shown.join(", ")));
+        let _ = writeln!(out, "  mx {:<22} {}", verb.path, shown.join(", "));
     }
     for group in crate::vocabulary::surface::GROUPS {
         if group.aliases.is_empty() {
@@ -1083,7 +1084,7 @@ fn alias_block() -> String {
             .iter()
             .map(|alias| format!("`mx {alias}`"))
             .collect();
-        out.push_str(&format!("  mx {:<22} {}\n", group.path, shown.join(", ")));
+        let _ = writeln!(out, "  mx {:<22} {}", group.path, shown.join(", "));
     }
     out.push_str(
         "\nA bare `mx worker` is `mx worker list`. A verb mx does not know falls back to\nan executable `mx-<verb>` on PATH, so `mx foo` runs `mx-foo`.",
@@ -1122,9 +1123,11 @@ fn expand_page(page: &'static str) -> &'static str {
     /// text would be the same page.
     static RENDERED: std::sync::Mutex<Vec<(&'static str, &'static str)>> =
         std::sync::Mutex::new(Vec::new());
-    let mut rendered = RENDERED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rendered = RENDERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((_, text)) = rendered.iter().find(|(source, _)| *source == page) {
-        return *text;
+        return text;
     }
     let text: &'static str = Box::leak(expand_harnesses(page).into_owned().into_boxed_str());
     rendered.push((page, text));
@@ -1252,12 +1255,12 @@ pub(crate) fn flag_page(args: &[String]) -> Result<Option<&'static str>, String>
         return Ok(None);
     }
     let Some(verb) = crate::vocabulary::surface::verb(first) else {
-        return Ok(args
+        return args
             .iter()
             .position(|a| a == "--help" || a == "-h")
             .filter(|pos| *pos <= 2)
             .map(|pos| page_for(&args[..pos]))
-            .transpose()?);
+            .transpose();
     };
     Ok(crate::vocabulary::surface::help_query(verb, &args[1..])
         .and_then(|_| page_for(&args[..1]).ok()))
@@ -1347,6 +1350,24 @@ fn brief_text() -> String {
         objective_text: "",
     };
     crate::config::brief(&vars)
+}
+
+/// Explain the subcommands agents expect from the broader mx specification.
+/// Answering "unknown subcommand" alone reads like a typo; naming the feature
+/// as not-yet-implemented is what stops a source dive.
+pub(crate) fn unimplemented_worker_hint(sub: &str) -> &'static str {
+    match sub {
+        "purge" | "rm-files" => "\n\n  not implemented; mx worker kill only closes the session",
+        // Plausible inventions from the tool vocabulary: name the verb that
+        // does the job instead of leaving the reader with a typo.
+        "stop" => "\n\n  to close a worker use `mx worker kill NAME`",
+        "logs" => "\n\n  to read a terminal use `mx worker capture NAME`",
+        "result" => {
+            "\n\n  a result is read with `mx worker inbox NAME` and written with `mx worker submit-result`"
+        }
+        "show" | "info" => "\n\n  use `mx worker status NAME` to read one worker",
+        _ => "",
+    }
 }
 
 #[cfg(test)]
@@ -1444,7 +1465,7 @@ mod tests {
             "the install page does not name the one file that differs:\n{install}"
         );
         assert!(
-            !install.contains(&piped),
+            !install.contains(piped),
             "the install page still pastes the harness list:\n{install}"
         );
 
@@ -1978,8 +1999,7 @@ mod tests {
             });
             for part in token.split(['|', '/']) {
                 let name = part.split('=').next().unwrap_or(part);
-                if name.starts_with("--")
-                    && name.chars().nth(2).is_some_and(|c| c.is_alphanumeric())
+                if name.starts_with("--") && name.chars().nth(2).is_some_and(char::is_alphanumeric)
                 {
                     out.push(name.to_string());
                 }
@@ -2081,23 +2101,5 @@ mod tests {
         assert!(text_problems("t", "  mx worker list --json").is_empty());
         assert!(text_problems("t", "  mx worker prune --parent NAME").is_empty());
         assert!(text_problems("t", "  mx worker list --json --help").is_empty());
-    }
-}
-
-/// Explain the subcommands agents expect from the broader mx specification.
-/// Answering "unknown subcommand" alone reads like a typo; naming the feature
-/// as not-yet-implemented is what stops a source dive.
-pub(crate) fn unimplemented_worker_hint(sub: &str) -> &'static str {
-    match sub {
-        "purge" | "rm-files" => "\n\n  not implemented; mx worker kill only closes the session",
-        // Plausible inventions from the tool vocabulary: name the verb that
-        // does the job instead of leaving the reader with a typo.
-        "stop" => "\n\n  to close a worker use `mx worker kill NAME`",
-        "logs" => "\n\n  to read a terminal use `mx worker capture NAME`",
-        "result" => {
-            "\n\n  a result is read with `mx worker inbox NAME` and written with `mx worker submit-result`"
-        }
-        "show" | "info" => "\n\n  use `mx worker status NAME` to read one worker",
-        _ => "",
     }
 }

@@ -150,8 +150,9 @@ fn generated_config_round_trips_through_the_parser() {
     assert_eq!(omp.models_json_key, "selector");
     assert!(omp.enabled);
     // A general key the file writes is the value that comes back.
-    assert!(
-        cfg.general.default_approve == crate::config::Config::default().general.default_approve
+    assert_eq!(
+        cfg.general.default_approve,
+        crate::config::Config::default().general.default_approve
     );
     assert_eq!(
         cfg.general.max_depth,

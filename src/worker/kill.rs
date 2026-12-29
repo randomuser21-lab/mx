@@ -176,7 +176,7 @@ fn kill_impl(
 ) -> Result<(), String> {
     // The read-check-write sequence must be atomic with respect to a spawn of
     // the same name (and with respect to another kill or status change).
-    let _lock = crate::registry::lock(root)?;
+    let lock = crate::registry::lock(root)?;
     // One fresh snapshot, taken under the lock, for both the target lookup
     // and the descendant walk (LC-06): a descendant spawned after any
     // caller-side snapshot is seen, and a target restarted since is closed
@@ -271,7 +271,7 @@ fn kill_impl(
     // for the closes and retaken for the writes; every record write
     // re-validates the incarnation it was judged on, so a concurrent
     // spawn/restart in the unlocked window is seen, never clobbered.
-    drop(_lock);
+    drop(lock);
     for worker in &subtree {
         close_worker_session(worker)?;
     }

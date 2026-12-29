@@ -91,7 +91,7 @@ impl Tmux {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(spawn_error)?;
+            .map_err(|e| spawn_error(&e))?;
         run::drive(child)
     }
 }
@@ -100,7 +100,7 @@ impl Tmux {
 /// used to format it twice, drifting). `send.rs` keeps a module-level twin
 /// (its `load-buffer` child carries a piped stdin the shared `run` cannot
 /// express); the message shape is pinned by both definitions.
-fn spawn_error(e: std::io::Error) -> String {
+fn spawn_error(e: &std::io::Error) -> String {
     format!(
         "cannot run tmux: {}",
         crate::util::display_safe(&e.to_string(), false)

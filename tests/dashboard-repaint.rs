@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{mx, scrub_worker_env, shell_quote, state_dir, Project};
+use common::{mx, scrub_worker_env, shell_quote, write_record, Project};
 use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
@@ -21,17 +21,17 @@ fn returning_from_a_worker_repaints_every_row() {
         sessions
     });
 
-    let workers = state_dir(&p.dir).join("workers");
-    fs::create_dir_all(&workers).unwrap();
     for (i, name) in names.iter().enumerate() {
-        fs::write(
-            workers.join(format!("{name}-{i:016x}.json")),
-            format!(
-                r#"{{"name":"{name}","harness":"omp","task":"task for {name}","dir":"{}","session":"mx-{name}","created":0,"updated":0,"status":"running","orchestrator":"","parent":"","depth":0,"socket":"","objective":""}}"#,
-                p.dir.display()
-            ),
-        )
-        .unwrap();
+        write_record(
+            &p.dir,
+            &format!("{name}-{i:016x}.json"),
+            name,
+            &format!("mx-{name}"),
+            "omp",
+            "running",
+            &format!("task for {name}"),
+            "",
+        );
         // An unread badge on every worker: opening the selected one clears
         // exactly its badge, so the stale frame differs in one row only.
         let outbox = p.dir.join("sandbox").join(name);

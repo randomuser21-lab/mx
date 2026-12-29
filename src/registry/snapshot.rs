@@ -312,7 +312,7 @@ pub(crate) fn list_snapshot(root: &Path, previous: Option<Listing>) -> Result<Li
         p.set(next);
         next
     });
-    let dirs = vec![workers_dir(root)];
+    let dirs = [workers_dir(root)];
     // Deterministic precedence: the canonical filename wins, then the most
     // recently updated copy. Ranked records are deduplicated by name below,
     // which keeps the previous copy of a name only when the copy just ranked

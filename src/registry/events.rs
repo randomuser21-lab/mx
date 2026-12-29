@@ -58,8 +58,7 @@ fn read_log_text(root: &Path) -> String {
     }
     if meta.len() <= MAX_LOG_BYTES {
         return fs::read(&path)
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default();
+            .map_or_default(|bytes| String::from_utf8_lossy(&bytes).into_owned());
     }
     let Ok(mut file) = fs::File::open(&path) else {
         return String::new();
@@ -145,6 +144,7 @@ fn incarnation_key(worker: &Worker) -> String {
 }
 
 fn latest_report(worker: &Worker) -> String {
+    const CAP: u64 = 1 << 20;
     let path = outbox_path_into(&worker.name, &worker.dir);
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return String::new();
@@ -152,16 +152,13 @@ fn latest_report(worker: &Worker) -> String {
     if !meta.file_type().is_file() {
         return String::new();
     }
-    const CAP: u64 = 1 << 20;
     let Ok(mut file) = fs::File::open(&path) else {
         return String::new();
     };
     let len = meta.len();
     let mut bytes = Vec::new();
-    if len > CAP {
-        if file.seek(SeekFrom::Start(len - CAP)).is_err() {
-            return String::new();
-        }
+    if len > CAP && file.seek(SeekFrom::Start(len - CAP)).is_err() {
+        return String::new();
     }
     if file.take(CAP).read_to_end(&mut bytes).is_err() {
         return String::new();
@@ -281,7 +278,7 @@ pub(crate) fn record_transition(
         if last.is_some_and(|e| e.status == *worker.status) {
             return Ok(None);
         }
-        let effective_prev = last.map(|e| e.status.as_str()).unwrap_or(prev_status);
+        let effective_prev = last.map_or(prev_status, |e| e.status.as_str());
         let finished = crate::registry::is_finished_status(&worker.status);
         let kind = if finished {
             "worker.finished"

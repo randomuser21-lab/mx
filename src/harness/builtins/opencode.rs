@@ -79,7 +79,7 @@ impl HarnessDriver for Driver {
 
 /// `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`.
 ///
-/// The directory OpenCode keeps its own `auth.json` in, which is the whole use
+/// The directory `OpenCode` keeps its own `auth.json` in, which is the whole use
 /// of this path: `mx install opencode` writes no config any more, so only the
 /// doctor login check reads it.
 pub(crate) fn opencode_config_home() -> PathBuf {

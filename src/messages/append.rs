@@ -13,6 +13,13 @@ use std::path::{Path, PathBuf};
 /// later worker reusing the name starts from a clean slate instead of
 /// inheriting a foreign conversation. Called by `mx worker kill --forget`.
 pub(crate) fn forget(root: &Path, name: &str) -> Result<(), String> {
+    fn take(first: &mut Option<String>, result: Result<(), String>) {
+        if first.is_none() {
+            if let Err(e) = result {
+                *first = Some(e);
+            }
+        }
+    }
     let ignore_missing = |path: &Path, what: &str| -> Result<(), String> {
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -30,13 +37,6 @@ pub(crate) fn forget(root: &Path, name: &str) -> Result<(), String> {
     // with nothing left to retry from. The first real error is reported at the
     // end, so the caller still sees that the purge was incomplete.
     let mut first_error: Option<String> = None;
-    fn take(first: &mut Option<String>, result: Result<(), String>) {
-        if first.is_none() {
-            if let Err(e) = result {
-                *first = Some(e);
-            }
-        }
-    }
     take(
         &mut first_error,
         ignore_missing(&cursor_path(root, name), "messages cursor"),

@@ -626,6 +626,15 @@ impl Project {
         Project { dir, logs }
     }
 
+    /// Put a do-nothing executable called `name` first on the test `PATH`.
+    /// The spawn preflight looks the harness binary up, so a test that
+    /// launches a built-in harness must not depend on it being installed.
+    pub(crate) fn fake_bin(&self, name: &str) {
+        let bin = self.dir.join(name);
+        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     pub(crate) fn run(&self, args: &[&str]) -> (bool, String, String) {
         self.run_env(args, &[])
     }
@@ -1134,9 +1143,10 @@ pub(crate) fn assert_json_wellformed(what: &str, text: &str) {
         panic!("{what}: not well-formed JSON at byte {i}: {e}\n---\n{text}\n---");
     }
     skip_ws(bytes, &mut i);
-    if i != bytes.len() {
-        panic!("{what}: trailing bytes after the JSON value at {i}\n---\n{text}\n---");
-    }
+    assert!(
+        i == bytes.len(),
+        "{what}: trailing bytes after the JSON value at {i}\n---\n{text}\n---"
+    );
 }
 
 fn skip_ws(bytes: &[u8], i: &mut usize) {
@@ -1207,7 +1217,7 @@ fn json_value(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
         Some(b't') => literal(bytes, i, "true"),
         Some(b'f') => literal(bytes, i, "false"),
         Some(b'n') => literal(bytes, i, "null"),
-        Some(c) if matches!(c, b'-' | b'0'..=b'9') => json_number(bytes, i),
+        Some(b'-' | b'0'..=b'9') => json_number(bytes, i),
         Some(c) => Err(format!("unexpected byte {:?}", *c as char)),
     }
 }

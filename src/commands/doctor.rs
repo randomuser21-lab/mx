@@ -148,8 +148,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
     // command that fixes it, not a failure.
     if !crate::config::instructions::has_instructions_block(root, &cfg.general.default_harness) {
         println!(
-            "warning     install   no {} block for the default harness; run `mx install {}`",
-            "<!-- mx:begin -->",
+            "warning     install   no <!-- mx:begin --> block for the default harness; run `mx install {}`",
             util::display_safe(&cfg.general.default_harness, false)
         );
     }

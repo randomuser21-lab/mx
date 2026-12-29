@@ -4698,13 +4698,12 @@ fn a_record_less_forget_seeds_the_cursor_instead_of_dropping_it() {
     let offset = saved
         .split("\"byte_offset\":")
         .nth(1)
-        .map(|rest| {
+        .map_or_default(|rest| {
             rest.trim_start()
                 .chars()
                 .take_while(char::is_ascii_digit)
                 .collect::<String>()
-        })
-        .unwrap_or_default();
+        });
     assert_eq!(
         offset,
         lines.len().to_string(),

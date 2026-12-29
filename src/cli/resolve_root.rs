@@ -202,9 +202,9 @@ mod tests {
         ));
     }
 
-    /// MX_PROJECT must win over a cwd that no longer exists. The assertion
+    /// `MX_PROJECT` must win over a cwd that no longer exists. The assertion
     /// runs in a child test process: changing this process's cwd would race
-    /// every other unit test. Paths come from TempRoot, never a machine path.
+    /// every other unit test. Paths come from `TempRoot`, never a machine path.
     #[test]
     fn deleted_cwd_still_resolves_mx_project() {
         const CHILD: &str = "MX_TEST_DELETED_CWD_CHILD";

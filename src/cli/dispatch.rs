@@ -18,7 +18,7 @@ use crate::vocabulary::help::unimplemented_worker_hint;
 use crate::vocabulary::help::{flag_page, page_for, ORCHESTRATOR_SKILL_HELP};
 use crate::vocabulary::surface;
 use crate::{log, skill, util};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Refuse a tail on a command that takes no argument, with the same
 /// `unexpected argument` wording the strict parsers (`objective show`,
@@ -89,11 +89,11 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     // Every diagnostic below lands in the project's log. Done after
     // resolve_root so a bad root is not logged into the wrong project.
     log::init(&root);
-    if let Some(code) = dispatch_before_config(&root, &socket_arg, &rest)? {
+    if let Some(code) = dispatch_before_config(&root, socket_arg.as_deref(), &rest)? {
         return Ok(code);
     }
     let cfg = Config::load(&root)?;
-    dispatch_after_config(root, cfg, socket_arg, &rest)
+    dispatch_after_config(&root, &cfg, socket_arg, &rest)
 }
 
 /// Commands that answer even when the config is broken: they repair or
@@ -101,7 +101,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
 /// guidance. `Ok(None)` means the verb needs a loaded config.
 fn dispatch_before_config(
     root: &Path,
-    socket_arg: &Option<String>,
+    socket_arg: Option<&str>,
     rest: &[String],
 ) -> Result<Option<i32>, String> {
     let Some(command) = rest.first() else {
@@ -112,7 +112,7 @@ fn dispatch_before_config(
             // Strict tail: `mx doctor extra` used to run the probe and drop
             // the extra token, so a mistyped check looked done.
             reject_extra_args(&rest[1..], "mx doctor")?;
-            Ok(Some(cmd_doctor(root, socket_arg.clone())?))
+            Ok(Some(cmd_doctor(root, socket_arg.map(str::to_string))?))
         }
         "init" => {
             reject_extra_args(&rest[1..], "mx init")?;
@@ -187,67 +187,67 @@ fn dispatch_before_config(
 
 /// The main verb table, reached only after the config loads.
 fn dispatch_after_config(
-    root: PathBuf,
-    cfg: Config,
+    root: &Path,
+    cfg: &Config,
     socket_arg: Option<String>,
     rest: &[String],
 ) -> Result<i32, String> {
-    let socket = socket_for(&cfg, &root, socket_arg);
+    let socket = socket_for(cfg, root, socket_arg);
     let tmux = Tmux::new(&socket);
     let Some(command) = rest.first() else {
-        return run_tui(&root, &cfg, &tmux);
+        return run_tui(root, cfg, &tmux);
     };
     let command = command.as_str();
     let tail = &rest[1..];
     match command {
         "tui" | "dashboard" => {
             reject_extra_args(tail, "mx tui")?;
-            run_tui(&root, &cfg, &tmux)
+            run_tui(root, cfg, &tmux)
         }
         "restore" => {
             reject_extra_args(tail, "mx restore")?;
-            cmd_restore(&root, &cfg)
+            cmd_restore(root, cfg)
         }
-        "models" => cmd_models(&cfg, tail),
+        "models" => cmd_models(cfg, tail),
         // The objective document is shared state behind plain CLI verbs.
         // There is no gate: the orchestrator and every worker share it.
-        "objective" | "objectives" => cmd_objective(&root, tail),
+        "objective" | "objectives" => cmd_objective(root, tail),
         "worker" | "workers" => {
             // Help was already answered above: mx worker --help prints the
             // worker overview and mx worker spawn --help prints that
             // command's own options.
             let Some(sub) = tail.first() else {
-                return cmd_list(&root, &cfg, &[]);
+                return cmd_list(root, cfg, &[]);
             };
             // `mx worker --json` is the bare form with a flag: the index
             // promises `mx worker` is `mx worker list`, and a leading option
             // carries no subcommand word to resolve, so it belongs to `list`.
             if sub.starts_with('-') {
-                return cmd_list(&root, &cfg, tail);
+                return cmd_list(root, cfg, tail);
             }
             let sub_args = &tail[1..];
             // Canonicalise the spelling: every alias runs the same verb.
             let canonical = surface::canonical_worker_sub(sub);
             match canonical {
-                Some("list") => cmd_list(&root, &cfg, sub_args),
-                Some("children") => cmd_children(&root, &cfg, sub_args),
-                Some("spawn") => cmd_spawn(&root, &cfg, &tmux, sub_args),
-                Some("spawn-team") => cmd_spawn_team(&root, &cfg, &tmux, sub_args),
-                Some("approve") => cmd_approve(&root, &cfg, &tmux, sub_args),
-                Some("deny") => cmd_deny(&root, sub_args),
-                Some("open") => cmd_open(&root, &tmux, sub_args),
-                Some("send") => cmd_send(&root, sub_args),
-                Some("capture") => cmd_capture(&root, &tmux, sub_args),
-                Some("inbox") => cmd_inbox(&root, sub_args),
-                Some("messages") => cmd_messages(&root, sub_args),
-                Some("broadcast") => cmd_broadcast(&root, sub_args),
-                Some("status") => cmd_status(&root, sub_args),
-                Some("submit-result") => cmd_submit_result(&root, sub_args),
-                Some("restart") => cmd_restart(&root, &cfg, sub_args),
-                Some("wait") => cmd_wait(&root, sub_args),
-                Some("watch") => cmd_watch(&root, &cfg, sub_args),
-                Some("kill") => cmd_kill(&root, &tmux, sub_args),
-                Some("prune") => cmd_prune(&root, &tmux, sub_args),
+                Some("list") => cmd_list(root, cfg, sub_args),
+                Some("children") => cmd_children(root, cfg, sub_args),
+                Some("spawn") => cmd_spawn(root, cfg, &tmux, sub_args),
+                Some("spawn-team") => cmd_spawn_team(root, cfg, &tmux, sub_args),
+                Some("approve") => cmd_approve(root, cfg, &tmux, sub_args),
+                Some("deny") => cmd_deny(root, sub_args),
+                Some("open") => cmd_open(root, &tmux, sub_args),
+                Some("send") => cmd_send(root, sub_args),
+                Some("capture") => cmd_capture(root, &tmux, sub_args),
+                Some("inbox") => cmd_inbox(root, sub_args),
+                Some("messages") => cmd_messages(root, sub_args),
+                Some("broadcast") => cmd_broadcast(root, sub_args),
+                Some("status") => cmd_status(root, sub_args),
+                Some("submit-result") => cmd_submit_result(root, sub_args),
+                Some("restart") => cmd_restart(root, cfg, sub_args),
+                Some("wait") => cmd_wait(root, sub_args),
+                Some("watch") => cmd_watch(root, cfg, sub_args),
+                Some("kill") => cmd_kill(root, &tmux, sub_args),
+                Some("prune") => cmd_prune(root, &tmux, sub_args),
                 // Legacy top-level spellings were canonicalised above; the
                 // only way here is a spelling this table does not know.
                 _ => {
@@ -272,7 +272,7 @@ fn dispatch_after_config(
             // is no capability gate in front of it: the `--mx-tools` barrier
             // that once held a `navigate` permission is gone, and this verb has
             // no other guard.
-            cmd_back(&cfg, &tmux, tail)
+            cmd_back(cfg, &tmux, tail)
         }
         "orchestrator-prompt" | "prompt" => {
             reject_extra_args(tail, "mx orchestrator-prompt")?;

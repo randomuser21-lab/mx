@@ -322,7 +322,7 @@ fn feedback_path_refuses_an_extra_positional() {
 
 /// The index promises "a bare `mx worker` is `mx worker list`". A flag in the
 /// subcommand slot is the bare form too: it used to be read as a subcommand
-/// name and refused as `unknown worker subcommand `--json``.
+/// name and refused as `unknown worker subcommand --json`.
 #[test]
 fn a_bare_worker_with_a_flag_is_the_list_command() {
     let p = Project::new("cli-parsing-bare-worker-flag");

@@ -102,8 +102,7 @@ fn print_event_human<W: Write>(out: &mut W, event: &Event) -> std::io::Result<()
     };
     let exit = event
         .exit_code
-        .map(|code| format!(" exit={code}"))
-        .unwrap_or_default();
+        .map_or_default(|code| format!(" exit={code}"));
     writeln!(
         out,
         "{} {} {} {}{}{}",

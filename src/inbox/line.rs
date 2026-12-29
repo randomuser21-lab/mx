@@ -64,20 +64,19 @@ impl InboxLine {
         use std::fmt::Write as _;
         // `write!` into a `String` is infallible.
         let _ = write!(out, "{{\"line\":{},\"json\":", self.number);
-        match &self.parsed {
+        if let Some(value) = &self.parsed {
             // The compact form is streamed straight into `out`: for a line that
             // was already compact this reproduces `text` byte for byte, and for a
             // foreign one it normalizes, so no `to_json` `String` is allocated
             // just to compare against `text`.
-            Some(value) => value.write_into(out),
-            None => {
-                // `json:null` alone is indistinguishable from a literal `null`
-                // payload and threw the text away, while the human output and
-                // docs/agent-tools.md both promise `invalid JSON: <text>`. The
-                // raw line travels with it instead of being dropped.
-                out.push_str("null,\"text\":");
-                crate::registry::json_string_into(out, &self.text);
-            }
+            value.write_into(out);
+        } else {
+            // `json:null` alone is indistinguishable from a literal `null`
+            // payload and threw the text away, while the human output and
+            // docs/agent-tools.md both promise `invalid JSON: <text>`. The
+            // raw line travels with it instead of being dropped.
+            out.push_str("null,\"text\":");
+            crate::registry::json_string_into(out, &self.text);
         }
         out.push('}');
     }

@@ -324,25 +324,21 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
                 // this tool wrote.
                 let after = offset + buffer.len() as u64;
                 let skipped = skip_to_newline(&mut file);
-                match skipped {
-                    Some(bytes) => {
-                        offset = after + bytes;
-                        oversized += 1;
-                        continue;
-                    }
-                    None => {
-                        // EOF inside a line longer than the cap: it can never
-                        // be parsed. Skipping it to the end is the only way the
-                        // queue ever shrinks -- leaving `offset` and
-                        // `read_tail` alone copied the same 4 MiB back into the
-                        // requeue file on every pass, for ever, with no count
-                        // and no warning.
-                        offset = size;
-                        oversized += 1;
-                        read_tail = false;
-                        break;
-                    }
+                if let Some(bytes) = skipped {
+                    offset = after + bytes;
+                    oversized += 1;
+                    continue;
                 }
+                // EOF inside a line longer than the cap: it can never
+                // be parsed. Skipping it to the end is the only way the
+                // queue ever shrinks -- leaving `offset` and
+                // `read_tail` alone copied the same 4 MiB back into the
+                // requeue file on every pass, for ever, with no count
+                // and no warning.
+                offset = size;
+                oversized += 1;
+                read_tail = false;
+                break;
             }
             for raw in buffer[..complete].split_inclusive(|b| *b == b'\n') {
                 if !requeued {
@@ -532,6 +528,7 @@ thread_local! {
 /// directory (it publishes a claim back) only costs one more walk on the next
 /// pass - harmless - while a claim created after the stamp is always seen.
 fn reclaim_when_dir_changed(root: &Path, dir: &Path) {
+    const SEEN_MAX: usize = 1024;
     use std::os::unix::fs::MetadataExt as _;
     let Ok(meta) = fs::symlink_metadata(dir) else {
         // No sandbox directory, so no claim can live there. Nothing is
@@ -552,7 +549,6 @@ fn reclaim_when_dir_changed(root: &Path, dir: &Path) {
         // Bound the memo like `LOSS_WARNED`: a long-lived dashboard over many
         // workers must not grow it forever. Clearing wholesale only costs one
         // extra walk per live directory.
-        const SEEN_MAX: usize = 1024;
         if seen.len() >= SEEN_MAX {
             seen.clear();
         }

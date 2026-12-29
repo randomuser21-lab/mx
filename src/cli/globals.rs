@@ -209,7 +209,7 @@ mod strip_tests {
     #[test]
     fn every_strip_safe_command_has_a_page() {
         for verb in surface::VERBS {
-            if !surface::strip_safe_command(&verb.path) {
+            if !surface::strip_safe_command(verb.path) {
                 continue;
             }
             let path: Vec<String> = verb.path.split(' ').map(String::from).collect();
@@ -488,7 +488,8 @@ mod value_flag_tests {
     /// not open the free tail, and a real `--` still does.
     #[test]
     fn value_flag_edges_keep_the_tail_verbatim() {
-        for rest in [&["feedback", "report", "--feedback"][..]] {
+        {
+            let rest = &["feedback", "report", "--feedback"][..];
             let (root, socket, kept) = strip_root_socket(&strings(rest));
             assert_eq!(root, None, "{rest:?}");
             assert_eq!(socket, None, "{rest:?}");

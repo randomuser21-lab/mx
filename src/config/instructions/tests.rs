@@ -26,7 +26,7 @@ fn the_harness_list_in_the_brief_comes_from_the_registry() {
         .chain(
             lines[start + 1..]
                 .iter()
-                .map(|l| l.as_str())
+                .map(std::string::String::as_str)
                 .take_while(|l| !l.starts_with("- ")),
         )
         .collect();
@@ -203,7 +203,7 @@ fn no_surface_advertises_a_tool_control_surface() {
     ];
     let mut surfaces: Vec<(String, String)> = vec![
         ("brief".to_string(), crate::config::brief(&vars())),
-        ("project block".to_string(), instructions_body().to_string()),
+        ("project block".to_string(), instructions_body().clone()),
         (
             "orchestrator notes".to_string(),
             crate::config::orchestrator_instructions(),

@@ -170,9 +170,7 @@ impl Tmux {
         command: &str,
         envs: &[(String, String)],
     ) -> Result<(), String> {
-        if let Err(e) = Self::checked_session_name(name) {
-            return Err(e);
-        }
+        Self::checked_session_name(name)?;
         // The scrollback cap must land before the first pane exists: tmux
         // reads `history-limit` when a pane is created, so a later call leaves
         // that pane at the server default (50000 lines, or whatever the
@@ -338,7 +336,7 @@ impl Tmux {
         ]) {
             Err(e) => crate::log::warning("tmux", &e),
             Ok(out) if !out.status.success() => {
-                crate::log::warning("tmux", &tmux_error("set-option", &out))
+                crate::log::warning("tmux", &tmux_error("set-option", &out));
             }
             Ok(_) => {}
         }

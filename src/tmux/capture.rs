@@ -193,7 +193,7 @@ impl Tmux {
     /// when a tmux does not answer it). Parsing is positional and defensive:
     /// a missing trailing column degrades to its default, and the pane id
     /// keys the caller's per-incarnation bookkeeping. Names and commands
-    /// come from tmux and can carry anything, so the pane_id and the
+    /// come from tmux and can carry anything, so the `pane_id` and the
     /// command are sanitized here, at the source.
     pub(crate) fn panes_state(&self) -> Result<Vec<(String, PaneInfo)>, String> {
         let format = "#{session_name}\t#{pane_dead}\t#{pane_current_command}\t#{window_activity}\t#{pane_id}";

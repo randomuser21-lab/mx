@@ -5,7 +5,7 @@ use super::Tmux;
 
 /// The one shared message for every tmux spawn failure (`mod.rs` and the
 /// `load-buffer` child here used to format it twice, drifting).
-fn spawn_error(e: std::io::Error) -> String {
+fn spawn_error(e: &std::io::Error) -> String {
     format!(
         "cannot run tmux: {}",
         crate::util::display_safe(&e.to_string(), false)
@@ -167,7 +167,7 @@ impl Tmux {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(spawn_error)?;
+            .map_err(|e| spawn_error(&e))?;
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
             if let Err(e) = stdin.write_all(text.as_bytes()) {

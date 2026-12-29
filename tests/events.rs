@@ -1,13 +1,15 @@
-//! Worker lifecycle events, `mx worker watch`, and the on_worker_finish hook.
+//! Worker lifecycle events, `mx worker watch`, and the `on_worker_finish` hook.
 
 mod common;
 
 use common::*;
+use std::fmt::Write as _;
 use std::fs;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn add_finish_hook(p: &Project) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
     let log = p.dir.join("hook.log");
     let script = p.dir.join("hook.sh");
     fs::write(
@@ -18,16 +20,16 @@ fn add_finish_hook(p: &Project) -> std::path::PathBuf {
         ),
     )
     .unwrap();
-    use std::os::unix::fs::PermissionsExt;
     let mut perms = fs::metadata(&script).unwrap().permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&script, perms).unwrap();
     let config = state_dir(&p.dir).join("config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
-    text.push_str(&format!(
-        "\n[notifications]\non_worker_finish = {}\n",
+    let _ = writeln!(
+        text,
+        "\n[notifications]\non_worker_finish = {}",
         toml_escape_lit(&script.display().to_string())
-    ));
+    );
     fs::write(&config, text).unwrap();
     log
 }
@@ -187,19 +189,16 @@ fn watch_since_replays_events_from_an_earlier_cursor() {
     let mut lines: Vec<String> = Vec::new();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
-            Ok(line) => {
-                let done = line.contains("\"event\":\"worker.finished\"");
-                lines.push(line);
-                if done {
-                    break;
-                }
+        if let Ok(line) = rx.recv_timeout(left) {
+            let done = line.contains("\"event\":\"worker.finished\"");
+            lines.push(line);
+            if done {
+                break;
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("watch did not replay a finished event in time");
-            }
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("watch did not replay a finished event in time");
         }
     }
     let _ = child.kill();

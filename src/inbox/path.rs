@@ -61,6 +61,7 @@ pub(super) fn outbox_path_into_for(name: &str, dir: &Path) -> PathBuf {
 /// [`outbox_eof`] from a name and a directory.
 pub(super) fn outbox_eof_at(name: &str, dir: &Path) -> Result<Option<(u64, u64)>, String> {
     use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     let path = outbox_path_into_for(name, dir);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
@@ -84,7 +85,6 @@ pub(super) fn outbox_eof_at(name: &str, dir: &Path) -> Result<Option<(u64, u64)>
     // with `ELOOP` instead of following a swapped-in link, and `O_NONBLOCK`
     // (`00004000`) keeps a swapped-in FIFO from blocking before the inode
     // check below can refuse it.
-    use std::os::unix::fs::OpenOptionsExt as _;
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(0o400_000 | 0o4_000)

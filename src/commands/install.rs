@@ -52,7 +52,7 @@ pub(crate) fn cmd_install(root: &Path, args: &[String]) -> Result<i32, String> {
         ),
         None => println!(
             "  {} is what every harness but Claude Code reads; `mx install claude` writes CLAUDE.md",
-            util::display_safe(&file, false)
+            util::display_safe(file, false)
         ),
     }
     Ok(0)

@@ -551,10 +551,7 @@ fn scan_complete_lines(file: &mut fs::File, path: &Path, start: Cursor) -> Resul
     // caller cannot tell a full read from a capped one -- the JSON has no field
     // for it, so the warning is the only honest signal.
     if complete as u64 == CHANNEL_READ_CAP {
-        let len = file
-            .metadata()
-            .map(|m| m.len())
-            .unwrap_or(start.byte_offset);
+        let len = file.metadata().map_or(start.byte_offset, |m| m.len());
         if len > start.byte_offset.saturating_add(complete as u64) {
             warnings.push(format!(
                 "{}: read capped at {} bytes; the remaining lines wait for the next read",

@@ -32,7 +32,7 @@ pub(crate) fn instructions_file(harness: Option<&str>) -> Result<&'static str, S
         None => Ok("AGENTS.md"),
         Some(name) => {
             let builtin = from_name(name);
-            if std::ptr::eq(builtin, &builtins::CUSTOM) {
+            if std::ptr::eq(builtin, &raw const builtins::CUSTOM) {
                 return Err(format!(
                     "`mx install {}` is not supported yet ({} only)",
                     crate::util::display_safe(&name.to_ascii_lowercase(), false),

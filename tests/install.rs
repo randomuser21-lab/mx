@@ -333,6 +333,7 @@ fn a_task_that_cannot_be_typed_is_reported_and_logged() {
 #[test]
 fn opencode_spawn_passes_the_task_in_argv_and_writes_no_config() {
     let p = Project::new("opencode-spawn");
+    p.fake_bin("opencode");
     let task = "repair the parser";
     let (ok, _, err) = p.run(&[
         "worker",
@@ -393,6 +394,7 @@ fn opencode_spawn_passes_the_task_in_argv_and_writes_no_config() {
 #[test]
 fn opencode_worker_in_another_directory_writes_no_config() {
     let p = Project::new("opencode-dir");
+    p.fake_bin("opencode");
     let other = p.dir.join("elsewhere");
     fs::create_dir_all(&other).unwrap();
     let dir = other.to_str().unwrap();
@@ -442,6 +444,7 @@ fn install_help_states_the_file_only_contract() {
 #[test]
 fn unharnessed_spawn_resumes_its_session() {
     let p = Project::new("unharnessed-spawn");
+    p.fake_bin("unharnessed");
     // The brief is multi-line and rides in argv for this harness; the fake
     // tmux logs a command per line, so the brief is disabled here to keep the
     // task on the same logged line. The default config is otherwise used.
