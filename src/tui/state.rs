@@ -64,7 +64,18 @@ pub(crate) fn absorb_feed(app: &mut App, feed: &[crate::feed::Feed]) {
     }
     for entry in feed {
         match app.feed.get_mut(&*entry.name) {
-            Some(lines) => *lines = entry.lines,
+            Some(lines) => {
+                // The count only shrinks when a channel rotated, and the append
+                // that rotated it is unread. Keep what was unread before, or the
+                // badge stays at zero until the new file outgrows the old one.
+                if entry.lines < *lines {
+                    if let Some(seen) = app.seen.get_mut(&*entry.name) {
+                        let unread = lines.saturating_sub(*seen).max(1);
+                        *seen = entry.lines.saturating_sub(unread);
+                    }
+                }
+                *lines = entry.lines;
+            }
             None => {
                 app.feed.insert(entry.name.to_string(), entry.lines);
             }

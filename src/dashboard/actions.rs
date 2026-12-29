@@ -712,12 +712,6 @@ fn handle_action(
             let target = worker
                 .as_ref()
                 .map_or_else(|| tmux.clone(), crate::worker::tmux_for);
-            // The preview is gone: attaching is now the moment a worker counts
-            // as read, so its unread badge clears here (keyed by record name,
-            // which is what the feed and `seen` use).
-            if let Some(worker) = worker.as_ref() {
-                tui::mark_viewed(app, &worker.name);
-            }
             if !target.session_live(&session) {
                 app.toast = Some((
                     format!("{session} is not running - press r to restart it"),
@@ -745,6 +739,11 @@ fn handle_action(
             if let Err(e) = attached {
                 log::error("dashboard attach", &e);
                 app.toast = Some((format!("attach: {e}"), now_secs()));
+            } else if let Some(worker) = worker.as_ref() {
+                // The preview is gone: attaching is the moment a worker counts
+                // as read, so its unread badge clears here (keyed by record
+                // name, which is what the feed and `seen` use).
+                tui::mark_viewed(app, &worker.name);
             }
             ActionFlow::Continue
         }
