@@ -10,6 +10,7 @@
 mod common;
 
 use common::*;
+use std::fs;
 
 /// A live worker's `open` reaches tmux, addressed to its session.
 #[test]
@@ -78,6 +79,41 @@ fn back_attaches_and_reports_a_failure() {
     let (ok, _, err) = p.run_env(&["back", "main"], &[("MX_FAKE_ATTACH_SESSION_FAIL", "1")]);
     assert!(!ok);
     assert!(err.contains("attach-session failed"), "{err}");
+}
+
+/// `switch-client` only works on the server that holds the terminal. From the
+/// user's own tmux it failed with "no current client", or moved whoever was
+/// attached to the project (P1-01).
+#[test]
+fn open_attaches_from_another_tmux_server_and_switches_on_its_own() {
+    let p = Project::new("attach-server");
+    write_config(&p.dir);
+    spawn_one(&p, "target");
+    let own = client_of(&p, "target");
+    for (client, switches) in [("/tmp/tmux-1/default,1,0", false), (own.as_str(), true)] {
+        fs::remove_file(&p.logs).unwrap();
+        let env = [("TMUX_TMPDIR", ""), ("TMUX", client)];
+        let (ok, _, err) = p.run_env(&["worker", "open", "target"], &env);
+        assert!(ok, "{err}");
+        let log = p.logged();
+        assert_eq!(log.contains("switch-client"), switches, "{client}: {log}");
+        assert_eq!(log.contains("attach-session"), !switches, "{client}: {log}");
+    }
+}
+
+/// The orchestrator is the user's own session, on the user's own server.
+#[test]
+fn back_finds_an_orchestrator_on_the_users_server() {
+    let p = Project::new("attach-back-default");
+    write_config(&p.dir);
+    fs::write(p.dir.join("sessions"), "main\n").unwrap();
+    let (ok, _, err) = p.run(&["back", "main"]);
+    assert!(ok, "{err}");
+    assert!(
+        p.timeline().contains("tmux -L default attach-session"),
+        "{}",
+        p.timeline()
+    );
 }
 
 /// `spawn --open` starts the worker and enters it in one command.

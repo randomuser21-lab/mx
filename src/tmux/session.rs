@@ -486,14 +486,14 @@ impl Tmux {
         // session on the server. The binding is therefore identical everywhere
         // and reads the pressing session's own `@mx_return` (see
         // `return_key_argv`); each session's target is set separately.
-        // Recording the target on *this* session is best-effort: without an
-        // attached client tmux answers `#S` with the last session on the
-        // server, so a dashboard started from outside tmux records nothing
-        // (the None arm) and a shared server can pick a neighbour session -
-        // the prefix jump then keeps its previous target until the next
-        // successful recording.
-        if let Some(current) = self.current_session() {
-            self.set_return_target(&current, orchestrator);
+        // Recording the target on *this* session is best-effort, and only done
+        // from a client of this server: without one tmux answers `#S` with an
+        // arbitrary session. The prefix jump then keeps its previous target
+        // until the next successful recording.
+        if self.holds_client() {
+            if let Some(current) = self.current_session() {
+                self.set_return_target(&current, orchestrator);
+            }
         }
         let out = self.run(Self::return_key_argv(key))?;
         if out.status.success() {
@@ -525,6 +525,10 @@ impl Tmux {
         // and the old form dropped it, leaving a bare exit code.
         let out = self
             .base()
+            // tmux refuses to attach from inside another tmux while `TMUX` is
+            // set. Callers attach only to a server that is not the client's
+            // (see `holds_client`), where nesting is what the user asked for.
+            .env_remove("TMUX")
             .args(["attach-session", "-t", &target])
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
