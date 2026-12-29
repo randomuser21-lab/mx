@@ -5,6 +5,12 @@ pub(super) fn parse_string(value: &str) -> Result<String, String> {
     if v.is_empty() {
         return Ok(String::new());
     }
+    if v.starts_with('[') {
+        return Err(format!(
+            "expected a string, got the array `{}`",
+            display_safe(v, false)
+        ));
+    }
     unquote(v)
 }
 
@@ -67,18 +73,21 @@ fn unescape(s: &str) -> String {
             Some(escaped @ ('"' | '\\')) => out.push(escaped),
             // `toml_string` writes every other control character as `\uXXXX`;
             // without this arm a config `mx init` wrote read back with a
-            // literal backslash-u sequence. Anything that is not four hex
-            // digits stays literal, as before.
-            Some('u') => {
-                let digits: String = chars.by_ref().take(4).collect();
+            // literal backslash-u sequence. TOML also has the eight-digit
+            // `\UXXXXXXXX`. Anything that is not exactly that many hex digits
+            // stays literal.
+            Some(kind @ ('u' | 'U')) => {
+                let len = if kind == 'u' { 4 } else { 8 };
+                let digits: String = chars.by_ref().take(len).collect();
                 if let Some(c) = u32::from_str_radix(&digits, 16)
                     .ok()
                     .and_then(char::from_u32)
-                    .filter(|_| digits.len() == 4)
+                    .filter(|_| digits.len() == len)
                 {
                     out.push(c);
                 } else {
-                    out.push_str("\\u");
+                    out.push('\\');
+                    out.push(kind);
                     out.push_str(&digits);
                 }
             }
