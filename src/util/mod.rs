@@ -52,12 +52,51 @@ pub(crate) use width::boundary_at;
 pub(crate) use width::char_width;
 pub(crate) use width::{boundary_at_with_width, clip, cluster_len, display_width, push_display};
 
+/// Whether the suite runs as root, which no permission bit stops. A test that
+/// needs a refused write calls this, and skips what it cannot show.
+#[cfg(test)]
+pub(crate) fn running_as_root(skipped: &str) -> bool {
+    let root = uid() == 0;
+    if root {
+        eprintln!("SKIPPED: {skipped}: root ignores permission bits");
+    }
+    root
+}
+
+/// Run the test `path` (`module::tests::name`) again, alone in a child process,
+/// and check that it passed there. True in that child, where the body runs.
+///
+/// The environment and the working directory belong to the whole process, and
+/// `cargo test` runs the tests as threads of one: a test that changes them would
+/// change them under every other test that reads them.
+#[cfg(test)]
+pub(crate) fn in_own_process(path: &str) -> bool {
+    const CHILD: &str = "MX_TEST_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", path, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .expect("run the test in a child process");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        // A path that names no test runs none, and that is a success too.
+        out.status.success() && text.contains("1 passed"),
+        "{path}:\n{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
 /// A temp directory that removes itself when it is dropped.
 ///
 /// Unit tests run on every `forge test`, so a test that leaks a directory per
 /// run fills `/tmp` with megabytes within a week. The drop guard removes the
 /// directory on every exit path, a panicking assertion included — a cleanup
-/// call at the end of the test body does not.
+/// call at the end of the test body does not. The state directory that mx keeps
+/// for the directory as a project goes with it.
 #[cfg(test)]
 pub(crate) struct TempRoot(std::path::PathBuf);
 
@@ -84,6 +123,8 @@ impl TempRoot {
 #[cfg(test)]
 impl Drop for TempRoot {
     fn drop(&mut self) {
+        // First: its name is a hash of the canonical path, which must exist.
+        let _ = std::fs::remove_dir_all(project_state_dir(&self.0));
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }

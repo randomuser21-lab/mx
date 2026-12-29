@@ -231,28 +231,17 @@ mod tests {
     /// every other unit test. Paths come from `TempRoot`, never a machine path.
     #[test]
     fn deleted_cwd_still_resolves_mx_project() {
-        const CHILD: &str = "MX_TEST_DELETED_CWD_CHILD";
-        if env::var_os(CHILD).is_some() {
-            let root = TempRoot::new("resolve-root-deleted-cwd");
-            let project = mkdirs(&root, "project").canonicalize().unwrap();
-            let gone = mkdirs(&root, "gone");
-            env::set_current_dir(&gone).unwrap();
-            fs::remove_dir(&gone).unwrap();
-            env::set_var("MX_PROJECT", &project);
-            assert_eq!(resolve_root(None, false).unwrap(), project);
+        let path = "cli::resolve_root::tests::deleted_cwd_still_resolves_mx_project";
+        if !crate::util::in_own_process(path) {
             return;
         }
-        let out = std::process::Command::new(env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("cli::resolve_root::tests::deleted_cwd_still_resolves_mx_project")
-            .env(CHILD, "1")
-            .output()
-            .expect("run the deleted-cwd test in a child process");
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let root = TempRoot::new("resolve-root-deleted-cwd");
+        let project = mkdirs(&root, "project").canonicalize().unwrap();
+        let gone = mkdirs(&root, "gone");
+        env::set_current_dir(&gone).unwrap();
+        fs::remove_dir(&gone).unwrap();
+        env::set_var("MX_PROJECT", &project);
+        assert_eq!(resolve_root(None, false).unwrap(), project);
     }
 
     #[test]
