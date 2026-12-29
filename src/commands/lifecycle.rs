@@ -5,6 +5,7 @@
 use super::caller::caller_name;
 use super::named_in;
 use crate::config::Config;
+use crate::log;
 use crate::registry::{self, Worker};
 use crate::tmux::Tmux;
 use crate::util;
@@ -158,6 +159,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut objective = String::new();
     let mut parent = None;
     let mut idle_settle = None;
+    let mut pending_only = false;
     // The structured verdict `worker::wait` already carries, for a script:
     // the text report is the human contract, and a caller that wants to branch
     // on "timed out" or "disappeared" had to parse it.
@@ -196,13 +198,17 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
                 idle_settle = Some(false);
                 i += 1;
             }
+            "--pending" => {
+                pending_only = true;
+                i += 1;
+            }
             "--json" => {
                 json = true;
                 i += 1;
             }
             other if other.starts_with('-') && !named_in(&mut listed, root, &args[i]) => {
                 return Err(format!(
-                    "unknown wait option `{}`\n\n  usage: mx worker wait [NAME...] [--objective NAME] [--parent NAME]\n     [--idle|--no-idle] [--json] [--timeout SEC]",
+                    "unknown wait option `{}`\n\n  usage: mx worker wait [NAME...] [--objective NAME] [--parent NAME]\n     [--pending] [--idle|--no-idle] [--json] [--timeout SEC]",
                     util::display_safe(other, false)
                 ));
             }
@@ -226,6 +232,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
             objective,
             parent,
             idle_settle,
+            pending_only,
             timeout_secs: timeout,
         },
     )?;
@@ -311,6 +318,7 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<
         }
     }
     let name = name.ok_or("mx worker restart needs a worker name")?;
+    worker::check_self_restart(root, &name)?;
     let options = worker::RestartOptions { fresh, model };
     let agent = worker::restart_with(root, cfg, &name, options)?;
     println!(
@@ -351,8 +359,8 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
     // first argument blindly made `--forget` the worker name, so the command
     // printed success while removing nothing.
     let forget = args.iter().any(|a| a == "--forget");
-    // A worker that closes its own session dies before it can report, so the
-    // kill is refused unless the caller insists. See `worker::check_self_kill`.
+    // Only for a worker that means to close its own session; see
+    // `check_kill_rights` in `worker::kill`.
     let force = args.iter().any(|a| a == "--force");
     // Skip only the flags themselves: a worker name may legally start with
     // a single dash, and rejecting it was a regression. Strict beyond the
@@ -405,8 +413,11 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
 /// set -- still living, or outside the `--parent` scope -- is excluded and
 /// named in the output (in the dry-run preview too, under its own heading),
 /// while a selected descendant is removed by its own step. The final
-/// counter is the number of records actually removed.
-pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32, String> {
+/// counter is the number of records actually removed. A worker that cannot be
+/// removed is reported and the others still go; the command then fails.
+///
+/// Run by a worker, prune only sees the workers below it.
+pub(crate) fn cmd_prune(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut done = false;
     let mut failed = false;
     let mut dry_run = false;
@@ -451,14 +462,27 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
     }
     // Default scope is done only; --failed widens it to the error workers.
     let want_done = done || !failed;
-    let eligible = |w: &Worker| {
-        parent.as_ref().is_none_or(|p| &*w.parent == p.as_str())
-            && ((want_done && &*w.status == "done") || (failed && &*w.status == "error"))
-    };
+    let caller = worker::caller_identity(root);
+    if let Some(caller) = &caller {
+        log::warning(
+            "prune",
+            &format!(
+                "run by worker `{}`: only its own descendants are considered",
+                util::display_safe(caller, false)
+            ),
+        );
+    }
     // The candidate listing. It decides who prune *attempts*; each attempt
     // revalidates under the lock (see `kill_for_prune`), so a stale entry
     // here can only cost a skipped line, never a wrongful removal.
     let all = registry::list(root)?;
+    let eligible = |w: &Worker| {
+        parent.as_ref().is_none_or(|p| worker::is_child(&all, w, p))
+            && ((want_done && &*w.status == "done") || (failed && &*w.status == "error"))
+            && caller
+                .as_ref()
+                .is_none_or(|c| worker::is_descendant(&all, c, &w.name))
+    };
     let selected: Vec<String> = all
         .iter()
         .filter(|w| eligible(w))
@@ -509,19 +533,33 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
         return Ok(0);
     }
     let mut removed = 0;
+    let mut failures = 0;
     let mut skipped_seen: HashSet<String> = HashSet::new();
     let mut skipped_report: Vec<(String, String)> = Vec::new();
     let selected_names: HashSet<String> = selected.iter().cloned().collect();
-    for name in &selected {
-        let outcome = worker::kill_for_prune(
+    // The listing puts parents first. Children go first here: with its parent's
+    // record gone, a worker is no longer below the calling worker.
+    for name in selected.iter().rev() {
+        let outcome = match worker::kill_for_prune(
             root,
-            tmux,
+            caller.as_deref(),
             name,
             want_done,
             failed,
             parent.as_deref(),
             &selected_names,
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                println!(
+                    "failed {}: {}",
+                    util::display_safe(name, false),
+                    util::display_safe(&e, false)
+                );
+                failures += 1;
+                continue;
+            }
+        };
         for (dname, dstatus) in outcome.excluded_descendants {
             if skipped_seen.insert(dname.clone()) {
                 skipped_report.push((dname, dstatus));
@@ -546,6 +584,9 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
         );
     }
     println!("pruned {removed} worker(s)");
+    if failures > 0 {
+        return Err(format!("{failures} worker(s) could not be pruned"));
+    }
     Ok(0)
 }
 pub(crate) fn find_agent(root: &Path, name: &str) -> Result<Worker, String> {

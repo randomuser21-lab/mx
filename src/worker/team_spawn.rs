@@ -336,8 +336,12 @@ pub(crate) fn launch_streaming(
             for (index, name, result) in spawn_batch(root, cfg, tmux, batch) {
                 match result {
                     Ok(spawned) => {
+                        // A member without its task will never settle, so
+                        // it must not hold a slot.
+                        if spawned.undelivered.is_none() {
+                            running.push((index, name));
+                        }
                         out.created.push(spawned);
-                        running.push((index, name));
                     }
                     Err(e) => out.failed.push((name, e)),
                 }

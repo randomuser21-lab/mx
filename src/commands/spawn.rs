@@ -181,7 +181,9 @@ pub(crate) fn cmd_spawn(
     if open {
         enter_agent(&spawned.agent, cfg, tmux)?;
     }
-    Ok(0)
+    // The worker exists but has nothing to do: the reason and the way to
+    // resend the task were just printed with the warnings.
+    Ok(i32::from(spawned.undelivered.is_some()))
 }
 
 /// `mx worker approve NAME`: launch a worker recorded by `spawn --approve`.
@@ -227,7 +229,7 @@ pub(crate) fn cmd_approve(
         util::display_safe(&spawned.agent.name, false),
         util::display_safe(&spawned.agent.harness, false)
     );
-    Ok(0)
+    Ok(i32::from(spawned.undelivered.is_some()))
 }
 
 /// `mx worker deny NAME [REASON]`: refuse a pending worker. The record stays
@@ -462,10 +464,14 @@ pub(crate) fn cmd_spawn_team(
         );
     }
     // A batch where nothing started, one the budget stopped early, or one with
-    // a member that failed after pre-flight is a failure even though the report
-    // was produced: an orchestrator parsing the exit code must not read a
-    // partial team as success.
-    if team.created.is_empty() || !team.deferred.is_empty() || !team.failed.is_empty() {
+    // a member that failed after pre-flight or never got its task is a failure
+    // even though the report was produced: an orchestrator parsing the exit
+    // code must not read a partial team as success.
+    if team.created.is_empty()
+        || !team.deferred.is_empty()
+        || !team.failed.is_empty()
+        || team.created.iter().any(|s| s.undelivered.is_some())
+    {
         return Ok(1);
     }
     Ok(0)

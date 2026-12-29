@@ -1,8 +1,7 @@
 //! Terminal control: raw mode, alternate screen, non-blocking input and frame
-//! drawing. The byte-level plumbing lives in [`sys`], stray-byte handling in
-//! [`flush`], and the key model in [`key`].
+//! drawing. The byte-level plumbing lives in [`sys`] and the key model in
+//! [`key`].
 
-mod flush;
 mod key;
 mod sys;
 
@@ -11,7 +10,6 @@ pub(crate) use key::{Key, KeyParser};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 
-use flush::{strip_private_modes, FLUSH_PENDING_MAX};
 use sys::{
     capture_termios, drain_ready, install_panic_hook, install_signal_handlers, poll_any_readable,
     poll_hung_up, poll_readable, register_restore_state, stty, stty_save, suspend_restore_state,
@@ -43,6 +41,9 @@ pub(crate) struct Terminal {
     /// be complete instead of a diff against that frame.
     screen_reset: bool,
 }
+
+/// Upper bound on what [`Terminal::flush_pending`] throws away in one call.
+const FLUSH_PENDING_MAX: usize = 8 * 1024;
 
 /// Bracketed paste, so the terminal marks pasted text (ESC[200~ … ESC[201~)
 /// instead of delivering it as individual keystrokes. Without it, pasting a
@@ -111,6 +112,9 @@ impl Terminal {
             screen_reset: false,
         };
         term.enter_screen();
+        // Until the drop, `tmux attach` included: tmux owns the screen then,
+        // and a line on stderr would spoil its picture as well.
+        crate::log::set_screen_taken(true);
         term.enter_raw();
         Ok(term)
     }
@@ -270,24 +274,14 @@ impl Terminal {
         self.output.flush()
     }
 
-    /// Echo back stray bytes sitting in the tty buffer — a mouse report
-    /// (`\x1b[?1000`), a wheel sequence or a pasted escape delivered while we
-    /// were away, e.g. across a `tmux attach` in [`Terminal::resume`]. Left
-    /// there they would be parsed as key presses and look like commands firing
-    /// by themselves. Reads at most 8 KiB, then stops. DEC private mode
-    /// toggles (`ESC[?...h/l`) are stripped first: echoing one back would
-    /// reactivate a mouse or paste mode the dashboard turned off.
-    pub(crate) fn flush_pending(&mut self) -> io::Result<()> {
-        let pending = drain_ready(&self.input, FLUSH_PENDING_MAX);
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let filtered = strip_private_modes(&pending);
-        if filtered.is_empty() {
-            return Ok(());
-        }
-        self.output.write_all(&filtered)?;
-        self.output.flush()
+    /// Throw away stray bytes sitting in the tty buffer — a mouse report, a
+    /// wheel sequence or a terminal reply delivered while we were away, e.g.
+    /// across a `tmux attach` in [`Terminal::resume`]. Left there they would
+    /// be parsed as key presses and look like commands firing by themselves.
+    /// They are input, so nothing is written back: the terminal would run
+    /// them. Reads at most 8 KiB, then stops.
+    pub(crate) fn flush_pending(&mut self) {
+        let _ = drain_ready(&self.input, FLUSH_PENDING_MAX);
     }
 
     /// One non-blocking read. An empty result is *not* proof of EOF:
@@ -365,6 +359,7 @@ impl Drop for Terminal {
         if self.alt {
             self.leave_screen();
         }
+        crate::log::set_screen_taken(false);
         // The normal restore is done; forget the signal/panic restore
         // target so nothing can write to this fd number after reuse.
         // (In the `panic = "abort"` profile this `Drop` never runs —

@@ -171,7 +171,7 @@ fn external_strings_cannot_inject_escape_sequences() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
-        launch: Default::default(),
+        launch: crate::registry::Launch::default(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
         last_output_secs: None,
@@ -197,7 +197,7 @@ fn external_strings_cannot_inject_escape_sequences() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
-        launch: Default::default(),
+        launch: crate::registry::Launch::default(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
         last_output_secs: None,
@@ -232,7 +232,7 @@ fn task_is_visible_at_common_heights() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
-        launch: Default::default(),
+        launch: crate::registry::Launch::default(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
         last_output_secs: None,
@@ -267,7 +267,7 @@ fn the_list_header_counts_objectives() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
-        launch: Default::default(),
+        launch: crate::registry::Launch::default(),
         objective: "de-risk-mx".into(),
         health: crate::worker::Health::Unknown,
         last_output_secs: None,
@@ -375,7 +375,7 @@ fn a_result_summary_cannot_inject_escape_sequences() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
-        launch: Default::default(),
+        launch: crate::registry::Launch::default(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
         last_output_secs: None,
@@ -405,4 +405,16 @@ fn a_result_summary_cannot_inject_escape_sequences() {
     assert!(plain.contains("ARTMARK"), "artifact missing: {plain:?}");
     assert!(!plain.contains('\u{9b}'), "C1 survived");
     assert!(!plain.contains('\x07'), "BEL survived");
+}
+
+#[test]
+fn no_color_keeps_everything_but_the_palette() {
+    let mut app = filter_app(vec![worker_named("able", "running")]);
+    app.screen = Screen::New(NewAgentForm::new(&Config::default()));
+    let painted = frame_text(&app, 100, 30, false);
+    let mut plain = painted.clone();
+    strip_colors(&mut plain);
+    assert!(painted.contains("8;5;") && !plain.contains("8;5;"));
+    assert!(plain.contains(BOLD) && plain.contains("\x1b[7m"));
+    assert_eq!(strip_escapes(&plain), strip_escapes(&painted));
 }

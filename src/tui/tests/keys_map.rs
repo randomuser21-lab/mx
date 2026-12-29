@@ -103,9 +103,19 @@ fn every_key_in_the_help_table_is_bound_in_browse() {
     for (keys, meaning) in HELP_ROWS {
         for token in key_tokens(keys) {
             let mut app = browse_app();
-            let before = (app.selected, app.filtering, app.input, screen_id(&app));
+            let before = (
+                app.selected,
+                app.filtering,
+                app.input.is_some(),
+                screen_id(&app),
+            );
             let action = handle_key(&mut app, key_for(&token));
-            let after = (app.selected, app.filtering, app.input, screen_id(&app));
+            let after = (
+                app.selected,
+                app.filtering,
+                app.input.is_some(),
+                screen_id(&app),
+            );
             assert!(
                 action.is_some_and(|action| action != Action::None) || before != after,
                 "HELP_ROWS promises {token:?} ({meaning:?}), but Browse ignores it"
@@ -202,4 +212,28 @@ fn x_is_described_with_one_verb_in_every_copy() {
         canonical,
         "DASHBOARD_HELP's verb for x is not the table's"
     );
+}
+
+/// At 80 columns the bar must still show the way to the help, and never the
+/// key that destroys a record without naming what it does.
+#[test]
+fn the_80_column_footer_keeps_help_and_names_delete() {
+    let app = app_with(Screen::Browse);
+    for width in [80, 54, 48] {
+        let bar = footer_keys(&app, width);
+        assert!(display_width(bar) + 2 <= width, "{bar:?} is cut at {width}");
+        assert!(bar.contains('?'), "{bar:?}");
+        assert!(bar.contains("X delete"), "{bar:?}");
+    }
+}
+
+/// Enter is a new line in the task field, so the hints there name ctrl-s.
+#[test]
+fn the_task_field_says_how_to_create() {
+    let mut form = NewAgentForm::new(&Config::default());
+    form.focus = 3;
+    let app = app_with(Screen::New(form));
+    let text = strip_escapes(&frame_text(&app, 100, 30, false));
+    assert_eq!(text.matches("ctrl-s create").count(), 2, "{text}");
+    assert!(!text.contains("enter create"), "{text}");
 }

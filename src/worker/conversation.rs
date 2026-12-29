@@ -3,7 +3,7 @@
 
 use super::SpawnRequest;
 use crate::config::Harness;
-use crate::harness::{Builtin, HarnessCtx, Saved};
+use crate::harness::{HarnessCtx, Saved};
 use crate::registry::{new_conversation_id, Worker};
 use crate::util::display_safe;
 use std::path::Path;
@@ -52,7 +52,6 @@ impl Opening {
 /// relaunch replaces, `existing` every record of the project.
 pub(crate) fn opening(
     root: &Path,
-    kind: &'static Builtin,
     harness: &Harness,
     dir: &Path,
     session: &str,
@@ -60,6 +59,7 @@ pub(crate) fn opening(
     previous: Option<&Worker>,
     existing: &[Worker],
 ) -> Opening {
+    let kind = crate::harness::from_name(&harness.name);
     let task = request.task.trim();
     let Some(previous) = previous.filter(|_| request.resume && !request.fresh) else {
         return Opening::new_conversation(task, None);

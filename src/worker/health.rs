@@ -1,4 +1,4 @@
-use super::{tmux_for, turn_failure_reason};
+use super::{signature_lines, tmux_for, turn_failure_reason};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 // `Health` used to be defined here; the record field owns it now
@@ -95,7 +95,7 @@ pub(crate) fn failing_tail(tmux: &Tmux, session: &str, command: &str) -> Option<
 /// it is matched and before any of it is quoted back. `command` is the
 /// harness command line, quoted back for the "not installed" case.
 pub(crate) fn diagnose_tail(text: &str, command: &str) -> Option<String> {
-    let tail = crate::util::sanitize_terminal_text(text);
+    let tail = signature_lines(&crate::util::sanitize_terminal_text(text));
     let lower = tail.to_lowercase();
     // A turn the provider failed is the loop that used to leave a worker
     // "running" for hours; surface it here so a quiet stuck pane reads as an
@@ -116,7 +116,7 @@ pub(crate) fn diagnose_tail(text: &str, command: &str) -> Option<String> {
     if lower.contains("erofs") || lower.contains("read-only file system") {
         return Some("the harness tried to write to a read-only file system".to_string());
     }
-    if lower.contains("429") || lower.contains("daily usage limit exceeded") {
+    if lower.lines().any(is_rate_limit_line) || lower.contains("daily usage limit exceeded") {
         return Some(match retry_after_secs(&lower) {
             Some(secs) => format!("provider quota exhausted; retry after {secs}s"),
             None => "provider quota exhausted".to_string(),
@@ -133,6 +133,38 @@ pub(crate) fn diagnose_tail(text: &str, command: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether an already lowercased line reports an HTTP 429. The number has to
+/// stand alone and be named as a status: `1429 passed`, `429 tests` and
+/// `http.rs:429` are ordinary output.
+fn is_rate_limit_line(line: &str) -> bool {
+    const CONTEXT: &[&str] = &[
+        "too many requests",
+        "rate limit",
+        "rate-limit",
+        "rate_limit",
+        "quota",
+        "usage limit",
+        "retry-after",
+    ];
+    let named = CONTEXT.iter().any(|words| line.contains(words));
+    let mut previous = "";
+    for word in line
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '/' | '_' | '-'))
+        .map(|word| word.trim_end_matches('.'))
+        .filter(|word| !word.is_empty())
+    {
+        if word == "429"
+            && (named
+                || matches!(previous, "status" | "code" | "error")
+                || previous.starts_with("http"))
+        {
+            return true;
+        }
+        previous = word;
+    }
+    false
 }
 
 /// The seconds a quota tail's `retry-after` carries, when it carries one.
@@ -171,6 +203,13 @@ pub(crate) fn health_note(worker: &Worker) -> String {
     }
 }
 
+/// Whether the pane names a cause the harness will not recover from. A turn
+/// failure still inside its retry budget is not one: the refresh pass settles
+/// it, as recovered or as `error`.
+pub(crate) fn is_wedged(worker: &Worker) -> bool {
+    matches!(worker.health, Health::Error(_)) && worker.turn_failures == 0
+}
+
 /// The worker's activity age in seconds for the idle clock: the pane's last
 /// write when tmux reported one, otherwise the record's last update.
 pub(crate) fn activity_age_secs(worker: &Worker, now: u64) -> u64 {
@@ -207,7 +246,7 @@ mod tests {
             depth: usize::from(!parent.is_empty()),
             socket: "".into(),
             model: "".into(),
-            launch: Default::default(),
+            launch: crate::registry::Launch::default(),
             objective: crate::objective::slug(objective).into(),
             health: Health::Unknown,
             last_output_secs: None,
@@ -215,6 +254,32 @@ mod tests {
             turn_retry_at: None,
             idle: false,
         }
+    }
+
+    #[test]
+    fn only_a_reported_429_is_a_quota_error() {
+        for line in [
+            "1429 passed",
+            "429 passed, 0 failed",
+            "src/http.rs:429: status is unused",
+            "took 429ms",
+        ] {
+            assert_eq!(diagnose_tail(line, "omp"), None, "{line}");
+        }
+        for line in [
+            "error 429",
+            "HTTP/1.1 429",
+            "{\"status\":429}",
+            "API Error: 429 {\"type\":\"rate_limit_error\"}",
+        ] {
+            assert!(diagnose_tail(line, "omp").is_some(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_signature_far_above_the_bottom_is_transcript() {
+        let old = format!("connection refused\n{}", "more output\n\n".repeat(8));
+        assert_eq!(diagnose_tail(&old, "omp"), None);
     }
 
     #[test]

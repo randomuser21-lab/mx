@@ -2,6 +2,7 @@ mod common;
 
 use common::*;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 /// The orchestrator reads each complete line exactly once: the first call
 /// returns everything appended so far, the second returns nothing.
 #[test]
@@ -621,4 +622,51 @@ fn list_is_project_wide_where_children_is_scoped() {
         err.contains("subtree") || err.contains("out of range"),
         "{err}"
     );
+}
+
+/// One unreadable outbox costs its own entry, not the report: the cursors of the
+/// workers before it are saved by then.
+#[test]
+fn inbox_all_json_survives_an_unreadable_outbox() {
+    let p = Project::new("inbox-unreadable");
+    write_config(&p.dir);
+    for name in ["a", "b", "c"] {
+        spawn_one(&p, name);
+        outbox_append(&p, name, "{\"n\":1}\n");
+    }
+    let locked = p.dir.join("sandbox/b/OUTBOX.jsonl");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let (ok, out, err) = p.run(&["worker", "inbox", "--all", "--json"]);
+    assert!(!ok, "{out}");
+    assert_eq!(out.matches("\"line\":").count(), 2, "{out}");
+    assert!(out.contains("\"b\":{\"cursor\":null"), "{out}");
+    assert!(out.contains("\"error\":"), "{out}");
+    assert!(out.trim_end().ends_with("}}"), "{out}");
+    assert!(err.contains("1 worker(s) could not be read"), "{err}");
+}
+
+/// A worker of another project has no name here. What it reads stays unread for
+/// the orchestrator, whose cursor the default one is.
+#[test]
+fn inbox_from_a_pane_without_a_record_leaves_the_cursor_alone() {
+    let p = Project::new("inbox-nameless");
+    write_config(&p.dir);
+    spawn_one(&p, "writer");
+    outbox_append(&p, "writer", "{\"n\":1}\n");
+    let root = p.dir.display().to_string();
+    let read = [
+        "--root",
+        root.as_str(),
+        "worker",
+        "inbox",
+        "--all",
+        "--json",
+    ];
+    let foreign = [("MX_WORKER", "stranger"), ("MX_PROJECT", "/")];
+    let (ok, out, err) = p.run_env(&read, &foreign);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
+    let (ok, out, err) = p.run(&read);
+    assert!(ok, "{err}");
+    assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
 }

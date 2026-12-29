@@ -11,7 +11,9 @@ use crate::util;
 use std::env;
 use std::path::{Component, Path, PathBuf};
 
-pub(super) fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
+/// `state_only` says that the command needs mx's state for the project but not
+/// the project's folder, so a root that was moved or deleted still resolves.
+pub(super) fn resolve_root(explicit: Option<&str>, state_only: bool) -> Result<PathBuf, String> {
     if explicit.is_none() {
         // MX_PROJECT is the project that owns this agent session. It must win
         // over cwd: a harness may run a command from a subdirectory or from
@@ -21,7 +23,7 @@ pub(super) fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
         if let Ok(project) = env::var("MX_PROJECT") {
             if !project.trim().is_empty() {
                 let path = PathBuf::from(project.trim());
-                return path.canonicalize().map_err(|e| {
+                return canonical_root(&path, state_only).map_err(|e| {
                     format!(
                         "invalid MX_PROJECT `{}`: {}",
                         util::display_safe(&path.display().to_string(), false),
@@ -35,7 +37,7 @@ pub(super) fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
         Some(p) => PathBuf::from(p),
         None => env::current_dir().map_err(|e| format!("cannot read current directory: {e}"))?,
     };
-    let start = start.canonicalize().map_err(|e| {
+    let start = canonical_root(&start, state_only).map_err(|e| {
         format!(
             "cannot access {}: {}",
             util::display_safe(&start.display().to_string(), false),
@@ -55,6 +57,28 @@ pub(super) fn resolve_root(explicit: Option<&str>) -> Result<PathBuf, String> {
         }
     }
     Ok(start)
+}
+
+/// `path` in canonical form, which is what the state directory is keyed by. With
+/// `state_only`, an absolute path to a folder that is gone resolves too, when mx
+/// holds state for it: its workers may still run.
+fn canonical_root(path: &Path, state_only: bool) -> std::io::Result<PathBuf> {
+    path.canonicalize().or_else(|e| {
+        if !state_only || !path.is_absolute() || e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e);
+        }
+        let gone = normalized_path(path);
+        // The folder may have been reached through a symlink that still exists.
+        let resolved = match (gone.parent().map(Path::canonicalize), gone.file_name()) {
+            (Some(Ok(parent)), Some(name)) => Some(parent.join(name)),
+            _ => None,
+        };
+        resolved
+            .into_iter()
+            .chain([gone])
+            .find(|root| util::has_project_state(root))
+            .ok_or(e)
+    })
 }
 
 /// Whether `dir` carries a project marker. `.git` always counts (a file
@@ -215,7 +239,7 @@ mod tests {
             env::set_current_dir(&gone).unwrap();
             fs::remove_dir(&gone).unwrap();
             env::set_var("MX_PROJECT", &project);
-            assert_eq!(resolve_root(None).unwrap(), project);
+            assert_eq!(resolve_root(None, false).unwrap(), project);
             return;
         }
         let out = std::process::Command::new(env::current_exe().unwrap())

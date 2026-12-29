@@ -143,9 +143,7 @@ pub(crate) fn launch(
     // classifier as the built-in name; an exact match skipped identity
     // tracking and resume for every alias.
     let kind = crate::harness::from_name(&harness.name);
-    let opening = opening(
-        root, kind, harness, &dir, &session, request, previous, existing,
-    );
+    let opening = opening(root, harness, &dir, &session, request, previous, existing);
     let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, request, name, existing)?;
     let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
     // A missing objective document is not a spawn failure (the brief says
@@ -223,7 +221,11 @@ pub(crate) fn launch(
         agent.status = "pending".into();
         crate::registry::save(root, &agent)?;
         drop(lock);
-        return Ok(Spawned { agent, warnings });
+        return Ok(Spawned {
+            agent,
+            warnings,
+            undelivered: None,
+        });
     }
 
     let plan = kind.driver.spawn_plan(&crate::harness::HarnessCtx {
@@ -341,7 +343,7 @@ pub(crate) fn launch(
         ),
         None => e,
     })?;
-    warnings.extend(post_session_warnings(
+    let (notes, undelivered) = post_session_warnings(
         root,
         cfg,
         tmux,
@@ -354,6 +356,11 @@ pub(crate) fn launch(
         &brief_text,
         &harness.name,
         &agent.name,
-    ));
-    Ok(Spawned { agent, warnings })
+    );
+    warnings.extend(notes);
+    Ok(Spawned {
+        agent,
+        warnings,
+        undelivered,
+    })
 }

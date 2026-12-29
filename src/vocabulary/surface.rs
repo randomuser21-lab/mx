@@ -358,6 +358,7 @@ pub(crate) const VERBS: &[Verb] = &[
             flag("--objective", true),
             flag("-O", true),
             flag("--parent", true),
+            flag("--pending", false),
             flag("--idle", false),
             flag("--no-idle", false),
             flag("--json", false),
@@ -374,7 +375,8 @@ pub(crate) const VERBS: &[Verb] = &[
         example: "mx worker wait --objective de-risk --timeout 110",
         usage: &[
             "worker wait [NAME...] [--objective NAME] [--parent NAME]",
-            "             [--idle|--no-idle] [--timeout SECS]  wait until a worker finishes",
+            "             [--pending] [--idle|--no-idle] [--timeout SECS]",
+            "             wait until a worker finishes",
         ],
         page: WORKER_WAIT_HELP,
         in_index: true,

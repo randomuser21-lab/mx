@@ -340,12 +340,18 @@ fn restart_kill_and_restore_after_the_server_died() {
     assert_eq!(lab.sessions(), "mx-a\n");
     assert_eq!(lab.status("b"), "absent");
 
+    // From here on this harness can resume, so the task is not sent again.
+    assert_eq!(lab.read("a", "task"), "x");
+    let config = state_dir_in(&lab.base.join("state"), &lab.project).join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text + "resume_args = [\"--continue\"]\n").unwrap();
     let server = lab.server();
     assert!(lab.tmux(&server, &["kill-server"]).0);
     while lab.tmux(&server, &["list-sessions"]).0 {}
     let said = lab.mx(&["restore"]);
     assert!(said.contains("restored"), "{said}");
     lab.wait_for("a", "starts", |text| text.lines().count() == 3);
+    assert_eq!(lab.read("a", "task"), "--continue");
     assert_eq!(lab.sessions(), "mx-a\n");
 }
 
@@ -432,6 +438,18 @@ fn a_worker_is_itself_and_never_a_namesake() {
         2,
         "{listed}"
     );
+
+    // Its child is its own to close, the user's other worker is not.
+    lab.spawn("beside", "x");
+    let said = lab.run_in(
+        "tests",
+        &format!("{bare} {bin} worker kill beside --forget --force"),
+    );
+    assert!(said.contains("only close its own descendants"), "{said}");
+    let said = lab.run_in("tests", &format!("{bare} {bin} worker kill kid --forget"));
+    assert!(said.contains("rc=0"), "{said}");
+    assert!(lab.sessions().contains("mx-beside\n"));
+    assert!(!lab.sessions().contains("mx-kid\n"));
 
     // P1-26: the other project has no `tests`, and this one must survive.
     let elsewhere = format!("{bin} --root {} worker", other.display());

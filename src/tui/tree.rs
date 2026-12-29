@@ -288,7 +288,7 @@ mod tests {
             depth: 0,
             socket: "".into(),
             model: "".into(),
-            launch: Default::default(),
+            launch: crate::registry::Launch::default(),
             objective: objective.into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
@@ -316,7 +316,7 @@ mod tests {
             feed: std::collections::HashMap::new(),
             seen: std::collections::HashMap::new(),
             results: std::collections::HashMap::new(),
-            input: false,
+            input: None,
             tree: TreeIndex::default(),
             objective_count: 0,
         }

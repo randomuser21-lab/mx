@@ -129,6 +129,9 @@ pub(super) fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> 
     out.clear();
     tui::paint(&frame, tick.painted.as_ref(), out);
     if !out.is_empty() {
+        if tick.no_color {
+            tui::strip_colors(out);
+        }
         terminal
             .draw(out)
             .map_err(|e| format!("cannot draw: {e}"))?;
@@ -253,7 +256,7 @@ mod tests {
             feed: std::collections::HashMap::new(),
             seen: std::collections::HashMap::new(),
             results: std::collections::HashMap::new(),
-            input: false,
+            input: None,
             tree: crate::tui::TreeIndex::default(),
             objective_count: 0,
         }

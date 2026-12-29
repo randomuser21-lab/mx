@@ -35,6 +35,28 @@ pub(crate) fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
     }
 }
 
+/// Drop the colours from painted output, for `NO_COLOR`. Every colour of the
+/// palette is a `38;5` or `48;5` sequence of its own; bold, reverse video and
+/// the cursor moves stay, so the selection and the text cursor still show.
+pub(crate) fn strip_colors(out: &mut String) {
+    let mut plain = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(at) = rest.find("\x1b[") {
+        let (text, sequence) = rest.split_at(at);
+        plain.push_str(text);
+        let coloured = sequence.starts_with("\x1b[38;5;") || sequence.starts_with("\x1b[48;5;");
+        let end = if coloured { sequence.find('m') } else { None };
+        if let Some(end) = end {
+            rest = &sequence[end + 1..];
+        } else {
+            plain.push_str("\x1b[");
+            rest = &sequence[2..];
+        }
+    }
+    plain.push_str(rest);
+    *out = plain;
+}
+
 /// Build the screen one row at a time, leaving no row empty: a composed frame
 /// always overwrites the previous one, so nothing can linger from a past view.
 /// The one-shot composition the tests and the first frame use; the dashboard
@@ -104,8 +126,10 @@ pub(crate) fn compose_into(app: &App, width: usize, height: usize, frame: &mut F
         Screen::ConfirmRestart(name) => {
             forms::draw_restart_confirm(frame, name, width, height);
         }
-        Screen::ConfirmKill(name) => forms::draw_confirm(frame, name, width, height),
-        Screen::ConfirmDelete(name) => forms::draw_delete_confirm(frame, name, width, height),
+        Screen::ConfirmKill(name) => forms::draw_confirm(frame, app, name, width, height),
+        Screen::ConfirmDelete(name) => {
+            forms::draw_delete_confirm(frame, app, name, width, height);
+        }
         Screen::Help { scroll } => overlays::draw_help(frame, width, height, *scroll),
         Screen::Log => overlays::draw_log(frame, app, width, height),
     }
@@ -166,7 +190,11 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
         Screen::Browse => {
             // `enter` attaches to the session (and `o` does the same), so the
             // bar must not call it a jump: nothing here scrolls a view.
-            "j/k move  enter attach  / filter  ? help  n new  r restart  d done  P pause  x close  X delete  q quit"
+            "j/k move  enter attach  i type  / filter  ? help  n new  r restart  d done  P pause  x close  X delete  L log  q quit"
+        }
+        // In the task field Enter is a new line, so only ctrl-s creates.
+        Screen::New(form) if form.focus == 3 => {
+            "tab field  enter new line  ctrl-s create  esc cancel"
         }
         Screen::New(_) => "tab field  h/l harness  enter create  esc cancel",
         Screen::ConfirmRestart(_) => "y restart  esc cancel",
@@ -182,9 +210,15 @@ pub(super) fn footer_keys(app: &App, width: usize) -> &'static str {
         return full;
     }
     match &app.screen {
-        Screen::Browse if width >= 40 => "j/k  enter  n  x  X  q",
-        Screen::Browse if width >= 24 => "j/k  enter  n  q",
-        Screen::Browse => "j/k n q",
+        Screen::Browse if app.filtering => "enter  esc",
+        // `X` destroys a record: no bar shows it without saying so.
+        Screen::Browse if width >= 72 => {
+            "j/k  enter attach  i type  n new  x close  X delete  ? help  q quit"
+        }
+        Screen::Browse if width >= 40 => "j/k  enter  i  n  x  X delete  ?  q",
+        Screen::Browse if width >= 24 => "j/k  enter  n  ?  q",
+        Screen::Browse => "j/k n ? q",
+        Screen::New(form) if width >= 24 && form.focus == 3 => "tab  ctrl-s  esc",
         Screen::New(_) if width >= 24 => "tab  enter  esc",
         Screen::New(_) => "enter esc",
         Screen::ConfirmRestart(_) | Screen::ConfirmKill(_) | Screen::ConfirmDelete(_) => "y  esc",
@@ -203,12 +237,15 @@ fn draw_footer(frame: &mut Frame, app: &App, width: usize, height: usize) {
     } else {
         width
     };
-    let keys = footer_keys(app, reserved);
     // One `Line` for the whole bar: the toast takes whatever the key run left
     // over. Measuring the two pieces separately and concatenating their styled
     // strings is what let this row grow past `width` and wrap the screen.
     let mut line = Line::new(width);
-    line.push(&[BG_BAR], &format!(" {keys}"));
+    if app.input.is_some() {
+        line.append(&typing_banner(app, reserved.min(width)));
+    } else {
+        line.push(&[BG_BAR], &format!(" {}", footer_keys(app, reserved)));
+    }
     if let Some((msg, _)) = &app.toast {
         let rest = width.saturating_sub(line.used);
         if rest >= 6 {
@@ -219,6 +256,25 @@ fn draw_footer(frame: &mut Frame, app: &App, width: usize, height: usize) {
         }
     }
     frame.put(height - 1, line.finish(BG_BAR));
+}
+
+/// The bar while typing mode is on, in place of the keys: none of them is a
+/// command then, and the reader must see where the text goes.
+fn typing_banner(app: &App, width: usize) -> Line {
+    let mut line = Line::new(width);
+    if let Some(worker) = app.typing_target() {
+        let hint = "  esc stops ";
+        line.push(&[BG_BAR, ACCENT, BOLD], " TYPING → ");
+        // The name gives way first: the way out must stay on screen.
+        let mut name = Line::new(width.saturating_sub(line.used + hint.len()));
+        name.push_data(&[BG_BAR, ACCENT, BOLD], &worker.name);
+        line.append(&name);
+        line.push(&[RESET, BG_BAR], hint);
+    } else {
+        line.push(&[BG_BAR, RED, BOLD], " TYPING STOPPED");
+        line.push(&[RESET, BG_BAR], "  esc leaves ");
+    }
+    line
 }
 
 /// One terminal row that tracks the visible width of styled text. Text that is

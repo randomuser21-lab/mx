@@ -44,6 +44,7 @@ const KNOWN_RECORD_KEYS: &[&str] = &[
     "starting",
     "conversation",
     "version",
+    "turn_failures",
 ];
 
 /// Unknown `(key, value)` pairs of records parsed in this process, keyed by
@@ -191,6 +192,7 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
     let mut model = None;
     let mut starting = None;
     let mut conversation = None;
+    let mut turn_failures = None;
     // Schema version: absent means a legacy v0 record, which is tolerated
     // and upgraded to version 1 on rewrite. The value is not kept: this
     // build only ever writes version 1, and a higher version's unknown
@@ -242,6 +244,7 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
             "model" if model.is_none() => model = Some(scan.string()?),
             "starting" if starting.is_none() => starting = scan.u64()?,
             "conversation" if conversation.is_none() => conversation = Some(scan.string()?),
+            "turn_failures" if turn_failures.is_none() => turn_failures = scan.u64()?,
             "version" if !version_seen => {
                 version_seen = true;
                 // Tolerate any version value (number, string, ...): the
@@ -316,10 +319,11 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
             starting,
             conversation: conversation.unwrap_or_default().into(),
         },
+        // Present only on an error mx inferred.
+        turn_failures: turn_failures.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
         // Not in the record: a parsed worker has not been judged yet.
         health: crate::registry::Health::Unknown,
         last_output_secs: None,
-        turn_failures: 0,
         turn_retry_at: None,
         idle: false,
     };

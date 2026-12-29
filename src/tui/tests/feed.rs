@@ -114,3 +114,15 @@ fn a_new_record_does_not_clear_a_cleared_badge() {
     assert_eq!(unread_for(&app, "alpha"), 0, "alpha's figure was re-read");
     assert_eq!(unread_for(&app, "beta"), 2, "a new record is unread");
 }
+
+#[test]
+fn a_rotated_channel_does_not_freeze_the_badge() {
+    let mut app = filter_app(vec![worker_named("alpha", "running")]);
+    absorb_feed(&mut app, &[feed_of("alpha", 5000)]);
+    mark_viewed(&mut app, "alpha");
+    // The message log rotated: the append that did it is the only new line.
+    absorb_feed(&mut app, &[feed_of("alpha", 11)]);
+    assert_eq!(unread_for(&app, "alpha"), 1);
+    absorb_feed(&mut app, &[feed_of("alpha", 13)]);
+    assert_eq!(unread_for(&app, "alpha"), 3);
+}

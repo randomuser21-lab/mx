@@ -33,7 +33,8 @@ pub(crate) use lock::{ensure_state, lock, workers_dir, RegistryLock};
 pub(crate) use lock::{reset_workers_dir_calls, workers_dir_calls};
 pub(crate) use record::{
     can_transition, is_finished_status, is_terminal_status, new_conversation_id,
-    new_incarnation_token, TransitionVia, Worker, KNOWN_STATUSES, SETTABLE_STATUSES,
+    new_incarnation_token, Launch, TransitionVia, TurnRecheck, Worker, KNOWN_STATUSES,
+    SETTABLE_STATUSES,
 };
 // Re-exported so every existing `registry::file_stem` call site keeps its
 // spelling; the derivation itself lives in `util` (`src/util/file_stem.rs`).
@@ -67,6 +68,8 @@ mod escaping_tests;
 mod status_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::sample;
 #[cfg(test)]
 mod tests_record;
 #[cfg(test)]

@@ -8,7 +8,7 @@ fn typing_mode_forwards_every_key_but_escape() {
     one_worker(&mut app);
     // `i` is a dashboard key until a worker is selected.
     assert_eq!(handle_key(&mut app, Key::Char('i')), None);
-    assert!(app.input);
+    assert!(app.input.is_some());
     assert_eq!(
         handle_key(&mut app, Key::Char('q')),
         Some(Action::Input(Key::Char('q')))
@@ -23,7 +23,7 @@ fn typing_mode_forwards_every_key_but_escape() {
     );
     // Esc is the way out and never reaches the session.
     assert_eq!(handle_key(&mut app, Key::Esc), None);
-    assert!(!app.input);
+    assert!(app.input.is_none());
     assert_eq!(handle_key(&mut app, Key::Char('q')), Some(Action::Quit));
 }
 
@@ -31,7 +31,7 @@ fn typing_mode_forwards_every_key_but_escape() {
 fn no_worker_means_no_typing_mode() {
     let mut app = app_with(Screen::Browse);
     assert_eq!(handle_key(&mut app, Key::Char('i')), None);
-    assert!(!app.input);
+    assert!(app.input.is_none());
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn delete_shortcut_asks_for_confirmation() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
-        launch: Default::default(),
+        launch: crate::registry::Launch::default(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
         last_output_secs: None,
@@ -102,7 +102,7 @@ fn restart_shortcut_asks_for_confirmation() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
-        launch: Default::default(),
+        launch: crate::registry::Launch::default(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
         last_output_secs: None,
@@ -270,7 +270,7 @@ fn paste_on_the_browse_screen_is_dropped_whole() {
         None
     );
     assert!(matches!(app.screen, Screen::Browse));
-    assert!(!app.quit && !app.input);
+    assert!(!app.quit && app.input.is_none());
 }
 
 #[test]
@@ -292,14 +292,14 @@ fn paste_in_typing_mode_is_forwarded_whole() {
     let mut app = app_with(Screen::Browse);
     one_worker(&mut app);
     assert_eq!(handle_key(&mut app, Key::Char('i')), None);
-    assert!(app.input);
+    assert!(app.input.is_some());
     assert_eq!(
         handle_key(&mut app, Key::Paste("do x\nthen q".to_string())),
         Some(Action::InputPaste("do x\nthen q".to_string()))
     );
-    assert!(app.input, "a paste must not leave typing mode");
+    assert!(app.input.is_some(), "a paste must not leave typing mode");
     assert_eq!(handle_key(&mut app, Key::Esc), None);
-    assert!(!app.input);
+    assert!(app.input.is_none());
 }
 
 #[test]
@@ -368,4 +368,93 @@ fn the_new_form_only_offers_harnesses_installed_on_this_machine() {
         .collect();
     assert!(names.contains(&"claude"), "{names:?}");
     assert!(!names.contains(&"codex"), "{names:?}");
+}
+
+/// The keys follow the worker typing mode was opened on, not the row number.
+#[test]
+fn typing_stays_on_its_worker_when_the_list_moves() {
+    let mut app = filter_app(vec![worker_named("able", "running")]);
+    handle_key(&mut app, Key::Char('i'));
+    app.workers.insert(0, worker_named("aaa", "running"));
+    assert_eq!(app.selected, 0, "the selection now names another worker");
+    assert_eq!(app.typing_target().map(|w| &*w.name), Some("able"));
+    let bar = strip_escapes(compose(&app, 80, 24).row(23));
+    assert!(bar.contains("TYPING → able"), "no typing banner: {bar:?}");
+}
+
+#[test]
+fn typing_drops_keys_until_escape_once_its_worker_is_gone() {
+    let mut app = filter_app(vec![worker_named("able", "running")]);
+    handle_key(&mut app, Key::Char('i'));
+    // Same name, another incarnation: not the worker the user was typing to.
+    app.workers[0].incarnation = "0123".into();
+    for key in [Key::Char('d'), Key::Char('q'), Key::Enter, Key::CtrlC] {
+        assert_eq!(handle_key(&mut app, key.clone()), None, "{key:?} acted");
+    }
+    assert!(!app.quit && matches!(app.screen, Screen::Browse));
+    let bar = strip_escapes(compose(&app, 80, 24).row(23));
+    assert!(bar.contains("TYPING STOPPED"), "{bar:?}");
+    handle_key(&mut app, Key::Esc);
+    assert!(app.input.is_none());
+}
+
+#[test]
+fn alt_and_a_key_is_forwarded_when_typing_and_ignored_in_browse() {
+    let alt = Key::Alt(Box::new(Key::Char('d')));
+    let mut app = filter_app(vec![worker_named("able", "running")]);
+    assert_eq!(handle_key(&mut app, alt.clone()), None);
+    handle_key(&mut app, Key::Char('i'));
+    assert_eq!(handle_key(&mut app, alt.clone()), Some(Action::Input(alt)));
+    assert!(app.input.is_some());
+}
+
+#[test]
+fn a_shrunk_window_does_not_turn_typed_text_into_a_quit() {
+    let mut app = filter_app(vec![worker_named("able", "running")]);
+    handle_key(&mut app, Key::Char('i'));
+    app.size = (40, 10);
+    assert_eq!(handle_key(&mut app, Key::Char('q')), None);
+    assert!(app.input.is_some());
+    assert_eq!(handle_key(&mut app, Key::Esc), None);
+    assert!(app.input.is_none());
+    assert_eq!(handle_key(&mut app, Key::Char('q')), Some(Action::Quit));
+}
+
+/// Closing a lead closes its team: the dialogs say so, and only `y` does it.
+#[test]
+fn closing_a_lead_names_its_descendants_and_needs_a_y() {
+    let mut kids: Vec<_> = ["a", "b", "c", "d"]
+        .map(|name| crate::registry::Worker {
+            parent: "lead".into(),
+            ..worker_named(name, "running")
+        })
+        .into();
+    kids[3].parent = "c".into();
+    let mut app = filter_app(vec![worker_named("lead", "running")]);
+    app.workers.append(&mut kids);
+    for (screen, verb) in [
+        (Screen::ConfirmKill("lead".into()), "closes"),
+        (Screen::ConfirmDelete("lead".into()), "deletes"),
+    ] {
+        app.screen = screen;
+        let text = strip_escapes(&frame_text(&app, 100, 30, false));
+        assert!(
+            text.contains(&format!("Also {verb} its 4 descendants: a, b, ")),
+            "{text}"
+        );
+        assert_rows_exact(&app, "descendants", 48, 12);
+        assert_eq!(handle_key(&mut app, Key::Enter), None);
+        assert!(!matches!(app.screen, Screen::Browse), "Enter confirmed");
+    }
+    app.screen = Screen::ConfirmKill("lead".into());
+    assert_eq!(
+        handle_key(&mut app, Key::Char('y')),
+        Some(Action::Kill("lead".into()))
+    );
+    app.screen = Screen::ConfirmKill("d".into());
+    assert_eq!(
+        handle_key(&mut app, Key::Enter),
+        Some(Action::Kill("d".into())),
+        "a worker without descendants still closes on Enter"
+    );
 }

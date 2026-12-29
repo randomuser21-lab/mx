@@ -37,9 +37,12 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - A harness that stays alive while its model endpoint fails (a 404 model, an
   unreachable provider, an exhausted quota) keeps status `running`/`waiting`:
   `health` is what tells it apart. It is derived from the pane
-  (`#{window_activity}` plus, past three quiet minutes, the sanitized tail), it
-  never writes `status`, and `mx worker wait` reports such a worker under
-  `errors:` rather than blocking until the timeout.
+  (`#{window_activity}` plus, past three quiet minutes, the last lines), it
+  does not write `status`, and `mx worker wait` reports such a worker under
+  `errors:` rather than blocking until the timeout. The one exception is a
+  provider turn failure: when it stays on an unchanged screen for the whole
+  `turn_retry_max` budget, mx writes `error`. That error is marked as inferred
+  (`turn_failures` in the record), so the worker's own report still replaces it.
 - The feedback box is one machine-wide file, and any worker can `mx feedback
   report` into it. Reading it back carries
   the opposite gate (SEC-02): `mx feedback list`/`ls`, `path` and `prune` refuse a
@@ -79,14 +82,17 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - The dashboard refresh thread is watched: a pass still in flight after 10 s is
   declared wedged, logged, and relaunched at once instead of freezing the list, and
   a dead helper thread is respawned at most once every 5 s, logged once per incident
-  (`dashboard/refresh.rs`). A slow pass therefore degrades to a stale list plus a
-  log line, never to a silently stuck dashboard.
+  (`dashboard/refresh.rs`). The respawn only exists in builds that unwind: `dist` is
+  built with `panic = "abort"`, so there a panic in any thread ends mx. A slow pass
+  therefore degrades to a stale list plus a log line, never to a silently stuck
+  dashboard.
 - `mx worker kill` closes the whole descendant subtree, deepest first; records stay as
   killed until `--forget`.
-- `mx worker kill` refuses a target whose subtree contains the caller: a worker that
-  closes its own session (or an ancestor's) dies before it can report, and its parent
-  waits out the timeout with no result. The caller is resolved from the tmux pane, so
-  unsetting `MX_WORKER` does not lift the guard; `--force` is the explicit override.
+- `mx worker kill` and `prune` let a worker close its own descendants only, never a
+  sibling, an ancestor or any other worker, also with `--force`. Its own session is the
+  one thing `--force` unlocks: a worker that closes it dies before it can report, and
+  its parent waits out the timeout with no result. The caller is resolved from the tmux
+  pane, so unsetting `MX_WORKER` does not lift the rule.
 - The tmux socket recorded on the worker is the lifecycle target, not the socket
   the current command resolved. An empty recorded socket means the shared
   `default` server, so pre-migration workers stay killable and restartable.

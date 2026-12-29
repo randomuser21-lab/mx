@@ -32,7 +32,7 @@ fn worker(root: &Path, name: &str) -> Worker {
         depth: 0,
         socket: "".into(),
         model: "".into(),
-        launch: Default::default(),
+        launch: crate::registry::Launch::default(),
         objective: "".into(),
         health: Health::Unknown,
         last_output_secs: None,

@@ -32,7 +32,7 @@ fn every_box_row_keeps_its_sides() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
-        launch: Default::default(),
+        launch: crate::registry::Launch::default(),
         objective: "".into(),
         health: crate::worker::Health::Unknown,
         last_output_secs: None,
@@ -324,5 +324,24 @@ fn the_new_form_asks_for_four_fields() {
             );
         }
         assert_rows_exact(&app, "new form", width, height);
+    }
+}
+
+/// The selected row takes two lines. With the selection near the end, that
+/// second line used to push the last workers out of the pane for good.
+#[test]
+fn the_end_of_a_long_list_stays_visible() {
+    let mut app = filter_app(
+        (0..40)
+            .map(|n| worker_named(&format!("w{n:02}"), "running"))
+            .collect(),
+    );
+    for selected in [30, 37, 38, 39] {
+        app.selected = selected;
+        let text = strip_escapes(&frame_text(&app, 80, 24, false));
+        assert!(text.contains(&format!("w{selected} ")), "{text}");
+        if selected > 36 {
+            assert!(text.contains("w39 "), "w39 hidden at {selected}: {text}");
+        }
     }
 }

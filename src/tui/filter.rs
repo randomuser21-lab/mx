@@ -14,16 +14,16 @@ pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 }
 
 /// Case-insensitive substring test over the fields a user would search by:
-/// name, harness, status and task text. `needle` is already case-folded once by
-/// the caller. The identifier fields are ASCII, so they use the allocation-free
-/// windowed search; `task` is free text and needs full Unicode folding, so it
+/// name, harness, status (the word the row shows) and task text. `needle` is
+/// already case-folded once by the caller. The first three are ASCII, so they
+/// use the allocation-free windowed search; `task` is free text and needs full Unicode folding, so it
 /// pays one `to_lowercase()` per worker — only on the filtered path, never on
 /// the unfiltered 1000-worker one.
 pub(crate) fn matches_filter(worker: &Worker, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    [&*worker.name, &*worker.harness, &*worker.status]
+    [&*worker.name, &*worker.harness, worker.status_label()]
         .iter()
         .any(|field| contains_ignore_ascii_case(field, needle))
         || worker.task.to_lowercase().contains(needle)
@@ -50,8 +50,8 @@ pub(crate) fn shown_indices(app: &App) -> Option<Vec<usize>> {
 
 /// Keep `selected` on the same record while it stays visible; once it does
 /// not, snap to the nearest visible worker after it, then before it. An
-/// empty visible set leaves `selected` alone — the list shows the no-match
-/// hint instead of a worker.
+/// empty visible set leaves `selected` alone, on a hidden worker: a key that
+/// acts on one goes through [`selected_worker`].
 pub(crate) fn snap_into(selected: &mut usize, workers_len: usize, shown: &[usize]) {
     if shown.is_empty() {
         *selected = (*selected).min(workers_len.saturating_sub(1));
@@ -66,6 +66,15 @@ pub(crate) fn snap_into(selected: &mut usize, workers_len: usize, shown: &[usize
         .or_else(|| shown.iter().rev().find(|&&i| i < *selected))
         .copied()
         .unwrap_or(*selected);
+}
+
+/// The worker under the highlight, `None` when the filter hides every worker.
+/// `selected` alone still names one of them then.
+pub(crate) fn selected_worker(app: &App) -> Option<&Worker> {
+    let needle = app.filter.text.to_lowercase();
+    app.workers
+        .get(app.selected)
+        .filter(|worker| matches_filter(worker, &needle))
 }
 
 /// Snap the selection onto the shown set, computing it from `app`.

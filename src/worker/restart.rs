@@ -159,7 +159,12 @@ fn respawn_record(
         approve_timeout_secs: 0,
     };
     let existing = crate::registry::list(root)?;
-    launch(root, cfg, tmux, &request, &existing, lock, Some(relaunch)).map(|s| s.agent)
+    let spawned = launch(root, cfg, tmux, &request, &existing, lock, Some(relaunch))?;
+    // The harness runs with nothing to do: the reason says how to resend it.
+    match spawned.undelivered {
+        Some(reason) => Err(reason),
+        None => Ok(spawned.agent),
+    }
 }
 
 pub(crate) struct Restored {
@@ -174,7 +179,7 @@ pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String
     // waits here, then finds the sessions the first one opened.
     let state = crate::util::project_state_dir(root);
     let _restoring = crate::util::ensure_dir(&state)
-        .and_then(|_| crate::util::lock_path(&state.join("restore.lock")))
+        .and_then(|()| crate::util::lock_path(&state.join("restore.lock")))
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::TimedOut => {
                 "another mx process is still restoring this project".to_string()

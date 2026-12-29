@@ -3,9 +3,11 @@
 
 use super::{
     close_log, help_window, jump_selection, max_help_scroll, move_selection, scroll_log,
-    scroll_log_end, scroll_log_start, snap_selection, Action, App, NewAgentForm, Screen,
+    scroll_log_end, scroll_log_start, selected_worker, snap_selection, Action, App, NewAgentForm,
+    Screen, Typing,
 };
 use crate::term::Key;
+use crate::worker::descendants_from;
 
 /// Smallest terminal that can show every row of the new-worker form, as
 /// `draw_new_form` draws it. Key handling and the painter must agree on this:
@@ -63,28 +65,16 @@ pub(crate) fn handle_key(app: &mut App, key: Key) -> Option<Action> {
     // up naming a row the filter hides. Snap back onto a visible worker
     // before any key becomes an Open/Kill/Restart/Status action on it.
     snap_selection(app);
-    // Typing mode: keystrokes go to the worker's session. Esc is the only key
-    // the dashboard keeps, so there is always a way out; CtrlC goes to the
-    // session, where it usually interrupts the running job.
-    if app.input {
-        // Typing mode (TUI-03): a paste is forwarded whole as text, so
-        // its newlines and command-looking bytes reach the session as
-        // one paste instead of being executed by the dashboard between
-        // characters. Esc still leaves typing mode and never forwards.
-        return match key {
-            Key::Esc => {
-                app.input = false;
-                None
-            }
-            Key::Paste(text) => Some(Action::InputPaste(text)),
-            other => Some(Action::Input(other)),
-        };
+    if app.input.is_some() {
+        return handle_typing_key(app, key);
     }
     match app.screen {
         Screen::Browse => handle_browse_key(app, &key),
         Screen::ConfirmKill(ref name) => {
             let name = name.clone();
-            handle_confirm_key(app, &name, &key, Action::Kill, true)
+            // Closing a whole team takes a deliberate `y`, not a stray Enter.
+            let alone = descendants_from(&app.workers, &name).is_empty();
+            handle_confirm_key(app, &name, &key, Action::Kill, alone)
         }
         Screen::ConfirmRestart(ref name) => {
             let name = name.clone();
@@ -100,16 +90,51 @@ pub(crate) fn handle_key(app: &mut App, key: Key) -> Option<Action> {
     }
 }
 
+/// Typing mode: keystrokes go to the worker's session. Esc is the only key the
+/// dashboard keeps, so there is always a way out; `CtrlC` goes to the session,
+/// where it usually interrupts the running job.
+///
+/// A paste is forwarded whole as text (TUI-03), so its newlines and
+/// command-looking bytes reach the session as one paste.
+fn handle_typing_key(app: &mut App, key: Key) -> Option<Action> {
+    if key == Key::Esc {
+        app.input = None;
+        return None;
+    }
+    if app.typing_target().is_none() {
+        // Latched: a worker that comes back must not receive the rest of a
+        // sentence whose start was dropped.
+        if let Some(typing) = app.input.as_mut() {
+            typing.stopped = true;
+        }
+        return None;
+    }
+    Some(match key {
+        Key::Paste(text) => Action::InputPaste(text),
+        other => Action::Input(other),
+    })
+}
+
 /// Keys while the dashboard is too small to draw: only the escape hatch is
-/// live. The filter prompt must still be escapable on a tiny screen; q stays a
-/// quit so a wedged dashboard can always be left.
+/// live. Whatever was taking text must still be escapable on a tiny screen; q
+/// quits otherwise, so a wedged dashboard can always be left.
 fn handle_key_tiny(app: &mut App, key: &Key) -> Option<Action> {
     // A paste on a tiny screen inserts nowhere (the prompt it would
     // edit is not drawn) and must not quit via a pasted `q` (TUI-03).
     if matches!(key, Key::Paste(_)) {
         return None;
     }
-    if app.filtering && matches!(key, Key::Esc | Key::CtrlC) {
+    // The window can shrink in the middle of a word: a `q` that was text a
+    // moment ago is not a command now.
+    let takes_text = app.input.is_some() || app.filtering || matches!(app.screen, Screen::New(_));
+    if takes_text && *key == Key::Char('q') {
+        return None;
+    }
+    if app.input.is_some() {
+        if *key == Key::Esc {
+            app.input = None;
+        }
+    } else if app.filtering && matches!(key, Key::Esc | Key::CtrlC) {
         app.filtering = false;
         app.filter.clear_line();
     } else if matches!(key, Key::Esc | Key::CtrlC | Key::Char('q')) {
@@ -154,15 +179,22 @@ fn handle_filter_key(app: &mut App, key: Key) {
     snap_selection(app);
 }
 
+fn selected_name(app: &App) -> Option<String> {
+    selected_worker(app).map(|worker| worker.name.to_string())
+}
+
 /// Keys on the main Browse screen: navigation, view scrolling, worker actions
 /// and the transitions into the overlays.
 fn handle_browse_key(app: &mut App, key: &Key) -> Option<Action> {
     match key {
         Key::Char('q') | Key::CtrlC => Some(Action::Quit),
         Key::Char('i') => {
-            if app.workers.get(app.selected).is_some() {
-                app.input = true;
-            }
+            app.input = selected_worker(app).map(Typing::on);
+            None
+        }
+        // An applied filter stays until Esc, as its no-match hint says.
+        Key::Esc => {
+            app.filter.clear_line();
             None
         }
         Key::Char('/') => {
@@ -189,30 +221,24 @@ fn handle_browse_key(app: &mut App, key: &Key) -> Option<Action> {
             app.screen = Screen::New(NewAgentForm::for_app(app));
             None
         }
-        Key::Enter | Key::Char('o') => app
-            .workers
-            .get(app.selected)
-            .map(|a| Action::Open(a.session.to_string())),
-        Key::Char('r') => app.workers.get(app.selected).map(|a| {
-            let name = a.name.to_string();
+        Key::Enter | Key::Char('o') => {
+            selected_worker(app).map(|a| Action::Open(a.session.to_string()))
+        }
+        Key::Char('r') => selected_name(app).map(|name| {
             app.screen = Screen::ConfirmRestart(name);
             Action::None
         }),
-        Key::Char('d') => app
-            .workers
-            .get(app.selected)
-            .map(|a| Action::Status(a.name.to_string(), "done".to_string())),
-        Key::Char('P') => app
-            .workers
-            .get(app.selected)
-            .map(|a| Action::Status(a.name.to_string(), "paused".to_string())),
-        Key::Char('x') => app.workers.get(app.selected).map(|a| {
-            let name = a.name.to_string();
+        Key::Char('d') => {
+            selected_worker(app).map(|a| Action::Status(a.name.to_string(), "done".to_string()))
+        }
+        Key::Char('P') => {
+            selected_worker(app).map(|a| Action::Status(a.name.to_string(), "paused".to_string()))
+        }
+        Key::Char('x') => selected_name(app).map(|name| {
             app.screen = Screen::ConfirmKill(name);
             Action::None
         }),
-        Key::Delete | Key::Char('X') => app.workers.get(app.selected).map(|a| {
-            let name = a.name.to_string();
+        Key::Delete | Key::Char('X') => selected_name(app).map(|name| {
             app.screen = Screen::ConfirmDelete(name);
             Action::None
         }),
@@ -235,7 +261,7 @@ fn handle_browse_key(app: &mut App, key: &Key) -> Option<Action> {
 
 /// Confirm overlay (kill / restart / delete): y confirms, the dismiss keys back
 /// out. `action` builds the resulting variant; `enter_confirms` is false for
-/// delete, where Enter is a no-op.
+/// delete and for closing a worker with descendants, where Enter is a no-op.
 fn handle_confirm_key(
     app: &mut App,
     name: &str,
@@ -285,6 +311,7 @@ fn new_form_key(
     key: Key,
     form_visible: bool,
 ) -> (Option<Action>, bool) {
+    form.sent = false;
     match key {
         _ if !form_visible => {
             if matches!(key, Key::Esc | Key::CtrlC) {
@@ -389,7 +416,9 @@ fn spawn_from_form(app: &App, form: &mut NewAgentForm) -> Option<Action> {
         form.focus = 0;
         return None;
     }
+    form.sent = true;
     Some(Action::Spawn {
+        form: form.id,
         name,
         harness,
         task,

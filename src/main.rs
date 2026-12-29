@@ -13,8 +13,6 @@
 // - too_many_lines: the dispatch tables, the parser loops and the refresh
 //   pass are intentionally long, table-style functions whose comments are
 //   the documentation of the protocol they implement.
-// - similar_names: `lead`/`leaf`, `head`/`read` pairs in tests are the roles
-//   they play; renaming would obscure them.
 // - struct_field_names: `Winsize` mirrors the C struct it wraps, `ws_` and all.
 // - struct_excessive_bools: `config::General` mirrors the documented option
 //   surface one bool per flag.
@@ -27,7 +25,6 @@
     clippy::cast_sign_loss,
     clippy::large_stack_arrays,
     clippy::too_many_lines,
-    clippy::similar_names,
     clippy::struct_field_names,
     clippy::struct_excessive_bools,
     clippy::naive_bytecount

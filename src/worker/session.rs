@@ -201,7 +201,8 @@ pub(crate) fn undo_launch(
     }
 }
 
-/// Apply the post-session touches and collect their warnings.
+/// Apply the post-session touches and collect their warnings, plus the reason
+/// when the task could not be typed (see [`super::Spawned::undelivered`]).
 ///
 /// This adds the status hint, binds the return key, and — for a harness whose
 /// CLI refuses a positional prompt — types the task into the pane. The task is
@@ -224,8 +225,9 @@ pub(crate) fn post_session_warnings(
     brief_text: &str,
     harness_name: &str,
     worker_name: &str,
-) -> Vec<String> {
+) -> (Vec<String>, Option<String>) {
     let mut warnings = Vec::new();
+    let mut undelivered = None;
     // The status hint, the prefix return-key binding and (for free-pi) extended
     // keys are independent session options, so they ride one chained tmux
     // invocation instead of three forks. The hint and extended keys are
@@ -274,17 +276,19 @@ pub(crate) fn post_session_warnings(
                 // task while the launch reported success. Log it as an error
                 // (project rule: failures go through `log`) and keep it in the
                 // spawn report, which prints it and puts it in the JSON.
+                let name = display_safe(worker_name, false);
                 let message = format!(
-                    "could not type the task into `{}`: {}",
+                    "could not type the task into `{}`: {}; worker `{name}` was kept without its task, send it with: mx worker send {name} TASK",
                     display_safe(harness_name, false),
                     display_safe(&e, false)
                 );
                 crate::log::error("spawn", &message);
-                warnings.push(message);
+                warnings.push(message.clone());
+                undelivered = Some(message);
             }
         }
     }
-    warnings
+    (warnings, undelivered)
 }
 
 /// Type a task into a harness that has no prompt argument.
@@ -347,10 +351,11 @@ pub(crate) fn deliver_task_by_keys(
     };
     // The task is typed into the pane, so it is data rather than keys:
     // strip ESC/C0 (including an outgoing bracketed-paste terminator)
-    // exactly as the message path does. `composer_holds` below compares
+    // exactly as the message path does. `Screen::holds` below compares
     // this sanitized form against a sanitized capture, so the retry
     // check sees the text the recipient actually got.
     let payload = crate::util::sanitize_terminal_text(&payload);
+    let before = Screen::of_session(tmux, session);
     tmux.type_text(session, &payload)?;
     wait_for_pane_quiet(tmux, session, Duration::from_millis(2000));
     // free-pi drops the first Enter it receives after painting its TUI, and a
@@ -371,7 +376,7 @@ pub(crate) fn deliver_task_by_keys(
     // the way an operator would - retype and submit once - but only when the
     // text is still visible on the input line.
     if kind.task_delivery() == crate::harness::TaskDelivery::Keys
-        && composer_holds(tmux, session, &payload)
+        && stays_parked(&|| Screen::of_session(tmux, session).holds(&before, &payload))
     {
         let note = format!(
             "task still parked in `{}` after {} submit presses; retrying once",
@@ -389,41 +394,130 @@ pub(crate) fn deliver_task_by_keys(
     Ok(Vec::new())
 }
 
-/// True when the tail of the task is still on the pane's input line. Only the
-/// last non-empty line is checked: a wrapped long prompt keeps its last
-/// characters at the cursor, while free-pi rotates an ad and a credit counter
-/// elsewhere on the screen.
-pub(crate) fn composer_holds(tmux: &Tmux, session: &str, payload: &str) -> bool {
-    composer_holds_capture(tmux.capture(session, 12), payload)
-}
+/// How many lines above the bottom of the screen the end of the composer's text
+/// may sit: a box border and a few footer lines.
+const COMPOSER_LINES: usize = 8;
 
-/// `composer_holds` for one pane addressed by its immutable
-/// `pane_id` (`%N`): the check reads the incarnation the caller
-/// located, not a session's successor pane.
-pub(crate) fn composer_holds_pane(tmux: &Tmux, pane_id: &str, payload: &str) -> bool {
-    composer_holds_capture(tmux.capture_pane(pane_id, 12), payload)
-}
+/// A horizontal border in [`squash`]ed form.
+const RULE: &str = "\u{2500}";
 
-fn composer_holds_capture(capture: Result<String, String>, payload: &str) -> bool {
-    let tail = task_tail(payload);
-    if tail.trim().is_empty() {
-        return false;
+/// The screen a payload is about to be typed into, last line first. The checks
+/// after the submit compare with it: text that was already there says nothing
+/// about the new message.
+pub(crate) struct Screen(Vec<String>);
+
+impl Screen {
+    /// 200 lines rather than the few that matter: the capture ends with the
+    /// blank rows below an inline TUI, which are dropped here.
+    pub(crate) fn of_pane(tmux: &Tmux, pane_id: &str) -> Screen {
+        Screen::read(tmux.capture_pane(pane_id, 200))
     }
-    let Ok(capture) = capture else {
-        return false;
-    };
-    crate::util::sanitize_terminal_text(&capture)
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .is_some_and(|line| line.contains(&tail))
+
+    fn of_session(tmux: &Tmux, session: &str) -> Screen {
+        Screen::read(tmux.capture(session, 200))
+    }
+
+    /// An unreadable pane is an empty screen, which proves nothing.
+    fn read(capture: Result<String, String>) -> Screen {
+        Screen(
+            crate::util::sanitize_terminal_text(&capture.unwrap_or_default())
+                .lines()
+                .rev()
+                .skip_while(|line| line.trim().is_empty())
+                .map(squash)
+                .collect(),
+        )
+    }
+
+    /// Whether `payload` still sits in the composer of this screen, `before`
+    /// being the one it was typed into.
+    ///
+    /// The end of its last line must be near the bottom, on a line that took
+    /// the place of the prompt that was there before typing, with no prompt
+    /// below it: once a message is submitted, its echo in the transcript has
+    /// the emptied composer underneath.
+    fn holds(&self, before: &Screen, payload: &str) -> bool {
+        let mut lines = payload.lines().map(squash).filter(|line| !line.is_empty());
+        let Some(first) = lines.next() else {
+            return false;
+        };
+        let tail = task_tail(lines.next_back().as_ref().unwrap_or(&first));
+        let start: String = first.chars().take(16).collect();
+        (0..self.0.len().min(COMPOSER_LINES)).any(|at| {
+            let (Some(line), Some(was)) = (self.0.get(at), before.0.get(at)) else {
+                return false;
+            };
+            if line == was || !self.ends_with(at, &tail) {
+                return false;
+            }
+            let below = &self.0[..at];
+            // What the composer shows in front of the text, such as `>`.
+            let prompt = self.0[at..]
+                .iter()
+                .find_map(|line| line.find(&start).map(|end| &line[..end]))
+                .unwrap_or_default();
+            if !prompt.is_empty() {
+                // `was` may go on with a placeholder.
+                was.starts_with(prompt) && !below.iter().any(|line| line.starts_with(prompt))
+            } else if was.is_empty() {
+                // No prompt sign: the only blank line to trust is the one
+                // inside the bottom frame.
+                below.last().is_some_and(|line| line == RULE)
+                    && below.iter().filter(|line| *line == RULE).count() == 1
+            } else {
+                // The start of a long payload is off the screen, or on an
+                // earlier line of it: `was` has to be a bare prompt sign.
+                was != RULE && !was.contains(char::is_alphanumeric) && !below.contains(was)
+            }
+        })
+    }
+
+    /// Whether the text up to the end of line `at` ends with `tail`, which may
+    /// have wrapped from the line above.
+    fn ends_with(&self, at: usize, tail: &str) -> bool {
+        let line = &self.0[at];
+        line.ends_with(tail)
+            || (!line.is_empty()
+                && tail.ends_with(line.as_str())
+                && self
+                    .0
+                    .get(at + 1)
+                    .is_some_and(|above| format!("{above}{line}").ends_with(tail)))
+    }
+}
+
+/// A line without its whitespace and box frame, so wrapping, padding and
+/// borders do not matter. A horizontal border becomes [`RULE`].
+fn squash(line: &str) -> String {
+    let is_frame = |c: char| ('\u{2500}'..='\u{259f}').contains(&c);
+    let text: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    let inner = text.trim_matches(is_frame);
+    if inner.is_empty() && text.chars().any(|c| !matches!(c, '\u{2502}' | '\u{2503}')) {
+        return RULE.to_string();
+    }
+    inner.to_string()
+}
+
+/// Whether the payload stays in the composer. A TUI needs a moment to clear
+/// its input line after an Enter, so only a text that is there on every look
+/// counts.
+fn stays_parked(holds: &dyn Fn() -> bool) -> bool {
+    for look in 0..4 {
+        if look > 0 {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if !holds() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Re-press Enter once when the message is still sitting on the pane's input
 /// line, and record it: a send that only reached the composer must not be
 /// reported as delivered. No retype — an extra Enter on an empty composer is
 /// ignored by every harness, while a second copy of the text would be a real
-/// duplicate if `composer_holds_pane` guessed wrong from a transcript echo.
+/// duplicate if the check guessed wrong from a transcript echo.
 ///
 /// The outcome is returned, not only logged: when the text is still on the
 /// input line after the re-press, or the re-press itself failed, the caller
@@ -442,11 +536,12 @@ pub(crate) fn confirm_submitted_pane(
     tmux: &Tmux,
     pane_id: &str,
     session: &str,
+    before: &Screen,
     payload: &str,
 ) -> Result<(), String> {
     confirm_submitted_inner(
         session,
-        &|| composer_holds_pane(tmux, pane_id, payload),
+        &|| Screen::of_pane(tmux, pane_id).holds(before, payload),
         &|| tmux.press_enter_to_pane(pane_id),
     )
 }
@@ -456,7 +551,7 @@ fn confirm_submitted_inner(
     composer_holds: &dyn Fn() -> bool,
     press_enter: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
-    if !composer_holds() {
+    if !stays_parked(composer_holds) {
         return Ok(());
     }
     let name = display_safe(session, false);
@@ -468,18 +563,12 @@ fn confirm_submitted_inner(
         crate::log::warning("send", &err);
         return Err(err);
     }
-    // A repainting TUI may need a moment to clear the input line before
-    // a capture can prove the re-press landed; poll briefly instead of
-    // judging the first post-Enter frame.
-    for _ in 0..3 {
-        if !composer_holds() {
-            crate::log::warning(
-                "send",
-                &format!("message still parked in `{name}` after the submit; pressed Enter again"),
-            );
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(150));
+    if !stays_parked(composer_holds) {
+        crate::log::warning(
+            "send",
+            &format!("message still parked in `{name}` after the submit; pressed Enter again"),
+        );
+        return Ok(());
     }
     let err = format!(
         "message still parked in `{name}` composer after re-submit; not confirmed delivered"
@@ -569,5 +658,55 @@ mod tests {
         assert_eq!(task_tail(&prompt), prompt[prompt.len() - 32..]);
         assert_eq!(task_tail("short"), "short");
         assert!(task_tail("   ").trim().is_empty());
+    }
+
+    fn parked(before: &str, after: &str, payload: &str) -> bool {
+        let screen = |text: &str| Screen::read(Ok(text.to_string()));
+        screen(after).holds(&screen(before), payload)
+    }
+
+    #[test]
+    fn a_message_left_on_the_input_line_is_parked() {
+        let box_of = |line: &str| format!("Done.\n\n────────\n{line}\n────────\n  ? help\n\n");
+        assert!(parked(&box_of("> "), &box_of("> y"), "y"));
+        assert!(parked(
+            &box_of("> Try \"fix it\""),
+            &box_of("> ping"),
+            "ping"
+        ));
+        assert!(parked(&box_of("> "), &box_of("> one\n  go"), "one\ngo"));
+        assert!(parked(
+            &box_of("> "),
+            &box_of("> look at the first\n  file"),
+            "look at the first file"
+        ));
+        assert!(parked(&box_of(""), &box_of("go"), "go"));
+        assert!(parked(
+            "│ >        │\n╰──────────╯",
+            "│ > ping   │\n╰──────────╯",
+            "ping"
+        ));
+        // The same message, typed after one that was already parked.
+        assert!(parked("> ping", "> pingping", "ping"));
+        // The start of a long message has scrolled off.
+        assert!(parked(
+            "> ",
+            "  and and and and and and and\n  the very end of it",
+            &format!("a long one {} the very end of it", "and ".repeat(90))
+        ));
+    }
+
+    #[test]
+    fn a_submitted_message_or_unrelated_text_is_not_parked() {
+        let screen = |above: &str| format!("Done.\n{above}\n────────\n> \n────────\n  ? help");
+        assert!(!parked(&screen(""), &screen("\n> ping\n"), "ping"));
+        assert!(!parked(&screen(""), &screen("> ping"), "ping"));
+        assert!(!parked(&screen(""), &screen("> one\n  go"), "one\ngo"));
+        assert!(!parked("────\n\n────\n12%", "go\n────\n\n────\n12%", "go"));
+        // A status bar that ends with the letter, still or moving.
+        assert!(!parked("> \n12s busy", "> \n12s busy", "y"));
+        assert!(!parked("> \n12s busy", "> \n13s busy", "y"));
+        // An unreadable screen proves nothing.
+        assert!(!parked("", "> ping", "ping"));
     }
 }

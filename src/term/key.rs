@@ -29,11 +29,16 @@ pub(crate) enum Key {
     /// pane as its tmux name `C-x` by `tmux::Tmux::send_key`, so a
     /// session can receive the keys a terminal would send.
     Ctrl(char),
+    /// Alt with another key: the terminal sends `ESC` and the key in one
+    /// write. It is not `Esc` then the key, which would leave typing mode and
+    /// run the key as a command.
+    Alt(Box<Key>),
     /// A whole bracketed paste (`ESC[200~` … `ESC[201~`) as one event
     /// (TUI-03). The bytes are data, never commands: routing it by mode
     /// is the key handler's job — inserted into a text field, forwarded
     /// to a typed-into session, or dropped on the browse screen so a
-    /// pasted `x`/`q`/`r` cannot fire. Invalid UTF-8 is lossy-decoded.
+    /// pasted `x`/`q`/`r` cannot fire. Invalid UTF-8 is lossy-decoded, and
+    /// line ends are `\n` whatever the terminal sent.
     /// This variant is why `Key` is no longer `Copy`.
     Paste(String),
     Unknown,
@@ -53,10 +58,12 @@ pub(crate) const ESC_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 pub(crate) struct KeyParser {
     buf: Vec<u8>,
     /// Inside a bracketed paste: gather every byte until ESC[201~ and
-    /// emit them as one [`Key::Paste`]. Bounded by [`PASTE_MAX`],
-    /// because a start marker whose end never arrives (a paste cut by
-    /// a suspend/resume) would otherwise mute the keyboard for good.
+    /// emit them as one [`Key::Paste`]. Bounded by [`PASTE_MAX`].
     pasting: bool,
+    /// Inside a sequence whose bytes are dropped up to its end marker.
+    dropping: Option<Dropping>,
+    /// When the last bytes arrived, to tell a paste that stopped short.
+    last_read: Option<std::time::Instant>,
     /// Bytes of the paste accumulated so far, emitted as one
     /// [`Key::Paste`] at the end marker. Bounded with the in-flight
     /// buffer by [`PASTE_MAX`].
@@ -81,14 +88,33 @@ pub(crate) struct KeyParser {
     held_csi: bool,
 }
 
+/// A sequence that is read to its end and thrown away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dropping {
+    /// The rest of a paste that passed [`PASTE_MAX`].
+    Paste,
+    /// An OSC, DCS or APC string: the terminal answering a query, not a key.
+    Reply,
+}
+
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
-/// A paste longer than this without its end marker is abandoned: no real
-/// paste is this big, and staying muted is worse than resuming mid-stream.
+/// A paste longer than this is dropped whole, up to its end marker.
 const PASTE_MAX: usize = 1 << 20;
+/// A paste arrives in one go. After this long without its end marker, a lone
+/// key press is the user at the keyboard, not more of the paste.
+const PASTE_STALL: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl KeyParser {
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<Key> {
+        self.push_at(bytes, std::time::Instant::now())
+    }
+
+    fn push_at(&mut self, bytes: &[u8], now: std::time::Instant) -> Vec<Key> {
+        self.resume_on_key_press(bytes, now);
+        if !bytes.is_empty() {
+            self.last_read = Some(now);
+        }
         self.buf.extend_from_slice(bytes);
         let mut keys = Vec::new();
         loop {
@@ -99,6 +125,33 @@ impl KeyParser {
             }
         }
         keys
+    }
+
+    /// A paste or a reply whose end never comes (cut by a suspend/resume) must
+    /// not mute the keyboard for good: a read that is exactly one key press
+    /// ends it. A paste still being gathered must also have stalled.
+    fn resume_on_key_press(&mut self, bytes: &[u8], now: std::time::Instant) {
+        let stalled = self.pasting
+            && self
+                .last_read
+                .is_some_and(|at| now.duration_since(at) >= PASTE_STALL);
+        if !(stalled || self.dropping.is_some()) || !is_key_press(bytes) {
+            return;
+        }
+        // The buffer holds at most the start of the end marker here.
+        let mut tail = self.buf.clone();
+        tail.extend_from_slice(bytes);
+        let ends = if self.dropping == Some(Dropping::Reply) {
+            tail == b"\x1b" || reply_end(&tail).is_some()
+        } else {
+            PASTE_END.starts_with(&tail) || tail.starts_with(PASTE_END)
+        };
+        if !ends {
+            self.buf.clear();
+            self.paste_buf.clear();
+            self.pasting = false;
+            self.dropping = None;
+        }
     }
 
     /// Resolve a held lone `ESC` whose timeout has elapsed into
@@ -146,6 +199,9 @@ impl KeyParser {
         if self.pasting {
             return self.consume_paste();
         }
+        if let Some(what) = self.dropping {
+            return self.drop_sequence(what);
+        }
         // A bracketed paste starts with ESC[200~. Wait for a split marker
         // instead of treating its prefix as Escape and the rest as commands.
         // A bare `ESC[` (len 2) is excluded: it is the introducer of every
@@ -185,13 +241,16 @@ impl KeyParser {
                 return None;
             }
             // A second byte arrived: the held ESC resolves by shape.
-            // `[`/`O` continue into their branches below; anything
-            // else was a bare Esc followed by a key (an Alt-modified
-            // key reaches the dashboard the same way it always has:
-            // `Esc` first, then the character).
+            // `[`/`O` continue into their branches below. Anything else
+            // was a bare Esc and then a key when the ESC came in an
+            // earlier read, an Alt-modified key when both came together.
             let was_held = self.held_esc;
             self.held_esc = false;
             self.esc_since = None;
+            if is_reply_start(&self.buf) {
+                self.dropping = Some(Dropping::Reply);
+                return self.drop_sequence(Dropping::Reply);
+            }
             if was_held && self.buf[1] != b'[' && self.buf[1] != b'O' {
                 self.buf.remove(0);
                 return Some(Ok(Key::Esc));
@@ -217,7 +276,10 @@ impl KeyParser {
                         // was a stray introducer, not a key: drop the ESC so
                         // the bytes — including a user's `q` — reach the
                         // dashboard instead of being consumed as Unknown.
-                        if held && matches!(key, Key::Unknown) {
+                        // Nobody types `ESC[?`: a private marker makes it a
+                        // terminal's reply, split between two reads.
+                        let private = matches!(self.buf[2], b'<'..=b'?');
+                        if held && !private && matches!(key, Key::Unknown) {
                             self.buf.remove(0);
                             self.held_csi = false;
                             return self.next_key();
@@ -228,13 +290,14 @@ impl KeyParser {
                     }
                     // A byte that cannot continue a CSI sequence means the
                     // introducer was stray (a mouse report's tail, an escape
-                    // the terminal sent while we were away). Drop the ESC and
-                    // re-parse from the next byte, so a following `q` still
-                    // reaches the dashboard.
-                    if !matches!(b, b'0'..=b'?') {
-                        self.buf.remove(0);
+                    // the terminal sent while we were away). Drop what came
+                    // before that byte and re-parse from it, so a following
+                    // key still reaches the dashboard. It is not an `Esc`:
+                    // that would leave typing mode behind the user's back.
+                    if !matches!(b, b' '..=b'?') {
+                        self.buf.drain(..i);
                         self.held_csi = false;
-                        return Some(Ok(Key::Esc));
+                        return Some(Ok(Key::Unknown));
                     }
                     i += 1;
                 }
@@ -282,8 +345,21 @@ impl KeyParser {
                 return Some(Ok(key));
             }
             self.held_ss3 = false;
+            if self.buf[1] == 0x1b {
+                self.buf.remove(0);
+                // Some terminals send Alt+arrow as `ESC ESC [ A`.
+                if matches!(self.buf.get(1), Some(b'[' | b'O')) {
+                    return self.next_key();
+                }
+                return Some(Ok(Key::Esc));
+            }
+            if self.buf.len() <= utf8_len(self.buf[1]) {
+                return None;
+            }
             self.buf.remove(0);
-            return Some(Ok(Key::Esc));
+            return self
+                .next_key()
+                .map(|key| key.map(|key| Key::Alt(Box::new(key))));
         }
         if b == b'\r' || b == b'\n' {
             self.buf.remove(0);
@@ -336,9 +412,12 @@ impl KeyParser {
     /// [`Key::Paste`]. Only a possible partial end marker is kept in
     /// the buffer between reads, so a paste split across reads (marker
     /// included) still terminates correctly. A paste that passes
-    /// [`PASTE_MAX`] with no end marker is abandoned whole — nothing is
-    /// emitted — so a paste cut by a suspend/resume cannot mute the
-    /// keyboard for good.
+    /// [`PASTE_MAX`] is dropped whole — nothing is emitted — and so is the
+    /// rest of it, which would otherwise be read as commands.
+    ///
+    /// Many terminals send `CR` for a line end inside a paste. It becomes
+    /// `\n` here, on input: the shared sanitizer drops `CR`, so the lines
+    /// would run into each other.
     fn consume_paste(&mut self) -> Option<Result<Key, ()>> {
         if let Some(pos) = find_bytes(&self.buf, PASTE_END) {
             self.paste_buf.extend_from_slice(&self.buf[..pos]);
@@ -348,25 +427,81 @@ impl KeyParser {
             if content.is_empty() {
                 return Some(Err(()));
             }
+            let text = String::from_utf8_lossy(&content);
             return Some(Ok(Key::Paste(
-                String::from_utf8_lossy(&content).into_owned(),
+                text.replace("\r\n", "\n").replace('\r', "\n"),
             )));
         }
-        let keep = (1..PASTE_END.len())
-            .rev()
-            .find(|n| self.buf.len() >= *n && self.buf.ends_with(&PASTE_END[..*n]))
-            .unwrap_or(0);
-        let take = self.buf.len() - keep;
+        let take = self.buf.len() - partial_paste_end(&self.buf);
         if self.paste_buf.len() + take >= PASTE_MAX {
-            self.buf.clear();
-            self.paste_buf.clear();
+            self.paste_buf = Vec::new();
             self.pasting = false;
-            return Some(Err(()));
+            self.dropping = Some(Dropping::Paste);
+            return self.drop_sequence(Dropping::Paste);
         }
         self.paste_buf.extend_from_slice(&self.buf[..take]);
         self.buf.drain(..take);
         None
     }
+
+    /// Throw bytes away up to the end marker of `what`, keeping only a
+    /// possible partial marker between reads.
+    fn drop_sequence(&mut self, what: Dropping) -> Option<Result<Key, ()>> {
+        let (end, partial) = match what {
+            Dropping::Paste => (
+                find_bytes(&self.buf, PASTE_END).map(|at| at + PASTE_END.len()),
+                partial_paste_end(&self.buf),
+            ),
+            Dropping::Reply => (
+                reply_end(&self.buf),
+                usize::from(self.buf.ends_with(b"\x1b")),
+            ),
+        };
+        if let Some(end) = end {
+            self.buf.drain(..end);
+            self.dropping = None;
+            return Some(Err(()));
+        }
+        self.buf.drain(..self.buf.len() - partial);
+        None
+    }
+}
+
+/// How many bytes at the end of `buf` may be the start of [`PASTE_END`].
+fn partial_paste_end(buf: &[u8]) -> usize {
+    (1..PASTE_END.len())
+        .rev()
+        .find(|n| buf.ends_with(&PASTE_END[..*n]))
+        .unwrap_or(0)
+}
+
+/// Whether `buf` opens a string a terminal answers a query with: OSC with its
+/// number, DCS with its parameters, or a kitty graphics APC. The third byte is
+/// what tells it from Alt+`]`, Alt+`P` and Alt+`_`.
+fn is_reply_start(buf: &[u8]) -> bool {
+    matches!(
+        buf,
+        [0x1b, b']', b'0'..=b'9', ..]
+            | [0x1b, b'P', b'0'..=b'9' | b'>' | b'!' | b'$' | b'+', ..]
+            | [0x1b, b'_', b'G', ..]
+    )
+}
+
+/// Where a reply string ends in `buf`, past its BEL or ST (`ESC \`).
+fn reply_end(buf: &[u8]) -> Option<usize> {
+    let bel = buf.iter().position(|b| *b == 0x07).map(|at| at + 1);
+    let st = find_bytes(buf, b"\x1b\\").map(|at| at + 2);
+    match (bel, st) {
+        (Some(bel), Some(st)) => Some(bel.min(st)),
+        (bel, st) => bel.or(st),
+    }
+}
+
+/// Whether one read is exactly one key press: a single character, or one short
+/// escape sequence.
+fn is_key_press(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|s| s.chars().count() == 1)
+        || (bytes.len() <= 8 && bytes.starts_with(b"\x1b") && !bytes[1..].contains(&0x1b))
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -525,6 +660,81 @@ mod tests {
         // The end marker never comes (paste cut by a suspend/resume). Past
         // the bound the parser gives up instead of dropping every keystroke.
         assert!(p.push(&vec![b'x'; PASTE_MAX]).is_empty());
+        assert_eq!(p.push(b"q"), vec![Key::Char('q')]);
+    }
+
+    #[test]
+    fn an_unfinished_paste_ends_on_a_key_press_after_a_stall() {
+        let mut p = KeyParser::default();
+        let start = std::time::Instant::now();
+        assert!(p.push_at(b"\x1b[200~cut", start).is_empty());
+        // One more byte of a slow paste is still the paste.
+        assert!(p.push_at(b"q", start + PASTE_STALL / 2).is_empty());
+        let later = start + PASTE_STALL * 2;
+        // A long read after a stall is a paste that resumed.
+        assert!(p.push_at(b" x r d", later).is_empty());
+        let later = later + PASTE_STALL;
+        assert_eq!(p.push_at(b"q", later), vec![Key::Char('q')]);
+        // An end marker that comes late still ends the paste.
+        assert!(p.push_at(b"\x1b[200~ab\x1b[20", later).is_empty());
+        assert_eq!(
+            p.push_at(b"1~", later + PASTE_STALL),
+            vec![Key::Paste("ab".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_rest_of_an_oversized_paste_is_not_read_as_keys() {
+        let mut p = KeyParser::default();
+        assert!(p.push(b"\x1b[200~").is_empty());
+        assert!(p.push(&vec![b'x'; PASTE_MAX]).is_empty());
+        assert!(p.push(b"d q X y").is_empty(), "the overflow became keys");
+        assert!(p.push(b"tail\x1b[2").is_empty());
+        assert_eq!(p.push(b"01~j"), vec![Key::Char('j')]);
+    }
+
+    #[test]
+    fn a_paste_keeps_its_line_ends() {
+        let mut p = KeyParser::default();
+        assert_eq!(
+            p.push(b"\x1b[200~a\rb\r\nc\nd\x1b[201~"),
+            vec![Key::Paste("a\nb\nc\nd".to_string())]
+        );
+    }
+
+    #[test]
+    fn alt_and_a_key_in_one_read_are_one_key() {
+        let alt = |key| Key::Alt(Box::new(key));
+        let mut p = KeyParser::default();
+        assert_eq!(p.push(b"\x1bd"), vec![alt(Key::Char('d'))]);
+        assert_eq!(p.push(b"\x1b\r"), vec![alt(Key::Enter)]);
+        assert_eq!(
+            p.push(b"\x1b\x7fq"),
+            vec![alt(Key::Backspace), Key::Char('q')]
+        );
+        // A character split between two reads stays with its Alt.
+        assert!(p.push(b"\x1b\xc3").is_empty());
+        assert_eq!(p.push(b"\xa9"), vec![alt(Key::Char('é'))]);
+        assert_eq!(p.push(b"\x1b\x1b[A"), vec![Key::Up]);
+        assert_eq!(p.push(b"\x1b]"), vec![alt(Key::Char(']'))]);
+    }
+
+    #[test]
+    fn terminal_replies_are_not_keys() {
+        let mut p = KeyParser::default();
+        assert!(p.push(b"\x1b]11;rgb:1d1d/dddd/xxxx\x07").is_empty());
+        assert_eq!(p.push(b"\x1bP>|XTerm(379)\x1b\\j"), vec![Key::Char('j')]);
+        // Split anywhere, the ESC and the terminator included.
+        assert!(p.push(b"\x1b").is_empty());
+        assert!(p.push(b"]10;rgb:dd").is_empty());
+        assert!(p.push(b"dd/qq\x1b").is_empty());
+        assert!(p.push(b"\\").is_empty());
+        // A mode report carries an intermediate byte; a DA reply may be split.
+        assert_eq!(p.push(b"\x1b[?2026;2$y"), vec![Key::Unknown]);
+        assert!(p.push(b"\x1b[?6").is_empty());
+        assert_eq!(p.push(b"2;1c"), vec![Key::Unknown]);
+        // One whose end never comes gives way to the next key press.
+        assert!(p.push(b"\x1b]11;rgb:").is_empty());
         assert_eq!(p.push(b"q"), vec![Key::Char('q')]);
     }
 

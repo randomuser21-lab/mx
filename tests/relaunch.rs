@@ -31,8 +31,7 @@ fn field(p: &Project, key: &str) -> String {
     let text = record(p);
     text.lines()
         .find_map(|line| line.trim().strip_prefix(&format!("\"{key}\": ")))
-        .map(|value| value.trim_end_matches(',').trim_matches('"').to_string())
-        .unwrap_or_default()
+        .map_or_default(|value| value.trim_end_matches(',').trim_matches('"').to_string())
 }
 
 /// Mark the record as being launched since `at`, with no session yet.
@@ -363,4 +362,21 @@ fn freebuff_starts_over_when_a_sibling_shares_its_folder() {
     ok(&p, &["worker", "restart", "w"]);
     assert!(last_launch(&p).contains("--continue"));
     assert_eq!(sent_texts(&p).matches(TASK).count(), typed + 1);
+}
+
+/// A relaunch that could not type the task is not a success.
+#[test]
+fn a_task_that_was_not_typed_fails_the_relaunch() {
+    let p = Project::new("relaunch-untyped");
+    p.fake_bin("freebuff");
+    let spawn = ["worker", "spawn", "--name", "w", "--harness", "freebuff"];
+    ok(&p, &[&spawn[..], &["--task", TASK]].concat());
+    let broken = [
+        ("MX_FAKE_SEND_KEYS_FAIL", "1"),
+        ("MX_FAKE_PASTE_BUFFER_FAIL", "1"),
+    ];
+    let (ok, out, err) = p.run_env(&["worker", "restart", "w", "--fresh"], &broken);
+    assert!(!ok && err.contains("without its task"), "{out}{err}");
+    assert_eq!(field(&p, "task"), TASK);
+    assert!(p.fake_sessions().contains("mx-w"));
 }

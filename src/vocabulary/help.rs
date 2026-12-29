@@ -259,7 +259,7 @@ spawn or an inbox read, a dashboard action that did not stick — is appended
 to mx.log in the project state directory (`mx log --path`
 prints the exact path), one line per event:
 
-  2026-11-15T14:57:06Z pid=4242 v=0.1.0 cmd=worker spawn error spawn tmux ...
+  2026-11-15T14:57:06Z pid=4242 v=0.1.0 error spawn tmux ... cmd=worker spawn
 
 The file rotates to mx.log.1 at 1 MiB, so the newest problems are always the
 ones present. The log is written only when the project state directory already
@@ -857,7 +857,7 @@ pub(crate) const WORKER_WAIT_HELP: &str = r#"mx worker wait — wait until a wor
 
 Usage:
   mx worker wait [NAME...] [--objective|-O NAME] [--parent NAME]
-                 [--idle|--no-idle] [--json] [--timeout|-t SECS]
+                 [--pending] [--idle|--no-idle] [--json] [--timeout|-t SECS]
 
 Waits for the named workers (all workers when none are named). A worker counts
 as finished when its status is done/error/killed. The wait returns as soon as
@@ -877,6 +877,10 @@ a worker finishes or the timeout expires.
                          the watch
   --parent NAME          wait for the direct children of that worker; an empty
                          string waits for the root workers
+  --pending              ignore the workers that are already finished when the
+                         wait starts, to wait for the rest of a scope; they are
+                         listed under "already finished:", and when none is
+                         left the wait returns 0 at once
   --idle / --no-idle     allow or forbid the six-second idle rule
   --json                 print {"report","timed_out","disappeared"} instead of
                          the prose report; the exit code is unchanged
@@ -971,11 +975,11 @@ Usage:
 Closes the tmux session; the record stays listed until --forget deletes it.
 Children of the worker are closed with it.
 
-A caller running inside the target's own session — the worker itself, or a
-descendant of it — is refused: the kill would end that session before it can
-report, and the parent would wait out its timeout with no result. Finish with
-`mx worker submit-result` and let the parent close the session. --force closes
-it anyway.
+A worker may only close its own descendants: any other worker is refused, with
+or without --force. Its own session is refused too: the kill would end that
+session before it can report, and the parent would wait out its timeout with no
+result. Finish with `mx worker submit-result` and let the parent close the
+session. --force closes the caller's own session anyway.
 ";
 
 pub(crate) const WORKER_PRUNE_HELP: &str = r"mx worker prune — bulk-remove finished workers
