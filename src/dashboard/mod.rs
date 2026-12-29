@@ -197,6 +197,8 @@ struct LoopState {
     /// Compose buffer reused across frames so the paint path does not
     /// reallocate every tick. Cleared before each paint.
     out: String,
+    /// `NO_COLOR` is set to something: draw without the palette.
+    no_color: bool,
 }
 
 impl LoopState {
@@ -218,6 +220,7 @@ impl LoopState {
             idle_passes: 0,
             held_pass: 0,
             out: String::with_capacity(256),
+            no_color: std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
         }
     }
 

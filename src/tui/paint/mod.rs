@@ -35,6 +35,28 @@ pub(crate) fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
     }
 }
 
+/// Drop the colours from painted output, for `NO_COLOR`. Every colour of the
+/// palette is a `38;5` or `48;5` sequence of its own; bold, reverse video and
+/// the cursor moves stay, so the selection and the text cursor still show.
+pub(crate) fn strip_colors(out: &mut String) {
+    let mut plain = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(at) = rest.find("\x1b[") {
+        let (text, sequence) = rest.split_at(at);
+        plain.push_str(text);
+        let coloured = sequence.starts_with("\x1b[38;5;") || sequence.starts_with("\x1b[48;5;");
+        let end = if coloured { sequence.find('m') } else { None };
+        if let Some(end) = end {
+            rest = &sequence[end + 1..];
+        } else {
+            plain.push_str("\x1b[");
+            rest = &sequence[2..];
+        }
+    }
+    plain.push_str(rest);
+    *out = plain;
+}
+
 /// Build the screen one row at a time, leaving no row empty: a composed frame
 /// always overwrites the previous one, so nothing can linger from a past view.
 /// The one-shot composition the tests and the first frame use; the dashboard
