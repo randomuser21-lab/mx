@@ -230,15 +230,24 @@ fn queued_submit_fallback_is_not_affirmed_until_the_merge() {
     spawn_one(&p, "qsubmit");
     let record = spawned_record(&p, "qsubmit");
     let channel = status_channel(&p, &record);
+    // The worker has been running for a while.
+    let text = fs::read_to_string(&record).unwrap();
+    let (head, tail) = text.split_once("\"updated\": ").unwrap();
+    let tail = tail.split_once(',').unwrap().1;
+    fs::write(&record, format!("{head}\"updated\": 1,{tail}")).unwrap();
     let lock = break_registry_lock(&p);
 
-    let (ok, out, err) = p.run(&[
+    let submit = [
         "worker",
         "submit-result",
         "qsubmit",
         "--summary",
         "queued result",
-    ]);
+    ];
+    // P0-03: `queued` can read as a failure, and the retry is the same report.
+    let (ok, _, err) = p.run(&submit);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&submit);
     fs::remove_dir(&lock).unwrap();
     assert!(ok, "{err}");
     assert!(out.contains("queued"), "{out}");

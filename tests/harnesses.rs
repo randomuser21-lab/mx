@@ -36,8 +36,8 @@ struct Expect {
     /// A resume restart puts `--continue` in argv.
     resume_continue: bool,
     /// A resume restart delivers the task again. For Argv this means the task
-    /// is re-sent (the harness has no resume channel: empty `resume_args` and a
-    /// driver that does not continue its conversation); for Keys it means the
+    /// is re-sent (the harness cannot resume, has no saved conversation, as here
+    /// for Claude, or mx cannot tell, as for `OpenCode`); for Keys it means the
     /// task is re-typed. Harnesses whose restart continues its own conversation
     /// set this false.
     retypes: bool,
@@ -198,6 +198,15 @@ fn check_spawnable(e: &Expect) {
             );
         }
     }
+
+    // P0-03: Codex's sandbox must let the worker write its status report.
+    let status = state_dir(&p.dir).join("status");
+    assert_eq!(
+        spawn.contains(&format!("--add-dir {}", status.display())),
+        e.name == "codex",
+        "[{}] status channel: {spawn}",
+        e.name
+    );
 
     // --- resume restart ------------------------------------------------
     let typed_before = sent_texts(&p).matches(task).count();

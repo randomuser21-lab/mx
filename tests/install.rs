@@ -351,8 +351,8 @@ fn opencode_spawn_passes_the_task_in_argv_and_writes_no_config() {
     ]);
     assert!(ok, "{err}");
 
-    // The brief and the task ride together in `--prompt`, and a stable
-    // `--session ses_<name>` pins the conversation; the fake tmux logs the
+    // The brief and the task ride together in `--prompt`, and `--session` pins
+    // the conversation, before it; the fake tmux logs the
     // whole respawn command line. The brief is multi-line, so that command
     // wraps across log lines: assert the contiguous spans in the full log
     // instead of one physical line. `--prompt 'You can use the mx system` can
@@ -375,10 +375,7 @@ fn opencode_spawn_passes_the_task_in_argv_and_writes_no_config() {
         .find(&format!("Your first task:\n{task}"))
         .unwrap_or_else(|| panic!("task not after the brief label: {logged}"));
     assert!(brief_at < task_at, "{logged}");
-    assert!(
-        normalized.contains(&format!("{task}' --session ses_mx-oc")),
-        "{logged}"
-    );
+    assert!(normalized.contains("--session ses_oc-"), "{logged}");
 
     // Nothing is typed into the pane: no bracketed paste, no `send-keys` payload.
     let sends = sent_texts(&p);

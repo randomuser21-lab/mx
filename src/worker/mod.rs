@@ -57,6 +57,7 @@ pub(crate) struct Spawned {
 
 mod approve;
 mod broadcast;
+mod conversation;
 mod diagnose;
 mod health;
 mod kill;
@@ -74,6 +75,7 @@ mod wait;
 pub(crate) use crate::identity::*;
 pub(crate) use approve::*;
 pub(crate) use broadcast::*;
+pub(crate) use conversation::*;
 pub(crate) use diagnose::*;
 pub(crate) use health::*;
 pub(crate) use kill::*;

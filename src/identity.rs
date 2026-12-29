@@ -171,10 +171,12 @@ pub(crate) enum Caller {
     /// dir unreadable, `tmux` missing or failing): no pane could be identified
     /// at all, so `session` is empty. A failed enumeration is never
     /// `Orchestrator` - that would turn "could not look" into `all()` for a
-    /// worker pane that hid its server. A socket dir that does not exist is
+    /// worker pane that hid its server. When the environment names a worker of
+    /// this project, it is `NoTty` with that claim instead. A socket dir that does not exist is
     /// not a failure: no tmux server has run since the last reboot.
     PaneWithoutRecord { tty: String, session: String },
-    /// No controlling tty. `env_name` is a *claimed* name
+    /// No controlling tty, or a tmux that could not be asked about it while the
+    /// environment names a worker. `env_name` is a *claimed* name
     /// (`MX_AGENT`, else `MX_WORKER`), not yet a resolved worker: it only
     /// becomes effective after a record lookup.
     NoTty { env_name: Option<String> },
@@ -267,8 +269,9 @@ impl Caller {
 /// match at all *after a completed enumeration*, makes the orchestrator. A
 /// failed enumeration - socket dir unreadable, `tmux` missing or failing -
 /// makes the restricted `PaneWithoutRecord { session: "" }` instead: "could
-/// not look" must not read as "looked, and no pane is mine". Only a process
-/// with no controlling tty consults the environment, and then only as a claim.
+/// not look" must not read as "looked, and no pane is mine". The environment is
+/// consulted, and only as a claim, by a process with no controlling tty and
+/// after a failed enumeration, which cannot say more about the caller either.
 pub(crate) fn resolve_caller(root: &Path) -> Caller {
     resolve_caller_on(root, &caller_ttys())
 }
@@ -285,16 +288,23 @@ fn resolve_caller_on(root: &Path, ttys: &[String]) -> Caller {
             PaneLookup::WithoutRecord(session) => Caller::PaneWithoutRecord { tty, session },
             PaneLookup::EnumerationFailed(reason) => {
                 warn_enumeration_failed_once(&reason);
-                Caller::PaneWithoutRecord {
-                    tty,
-                    session: String::new(),
+                // The sandbox of Codex hides every tmux server from its
+                // worker. The environment may then name a worker, as it does
+                // for a process without a terminal, and never the orchestrator.
+                match env_worker_name().filter(|_| crate::util::env_describes_project(root)) {
+                    Some(name) => Caller::NoTty {
+                        env_name: Some(name),
+                    },
+                    None => Caller::PaneWithoutRecord {
+                        tty,
+                        session: String::new(),
+                    },
                 }
             }
             PaneLookup::NoMatch => Caller::Orchestrator,
         };
     }
-    let env_name = env_nonempty("MX_AGENT").or_else(|| env_nonempty("MX_WORKER"));
-    match env_name {
+    match env_worker_name() {
         // The name is a worker of the project in `MX_PROJECT`. A record of the
         // same name in `root` is another worker.
         Some(session) if !crate::util::env_describes_project(root) => Caller::PaneWithoutRecord {
@@ -303,6 +313,10 @@ fn resolve_caller_on(root: &Path, ttys: &[String]) -> Caller {
         },
         env_name => Caller::NoTty { env_name },
     }
+}
+
+fn env_worker_name() -> Option<String> {
+    env_nonempty("MX_AGENT").or_else(|| env_nonempty("MX_WORKER"))
 }
 
 /// Legacy claimed-name view of [`resolve_caller`], kept for consumers not
@@ -1033,6 +1047,24 @@ mod tests {
                 "{what} must fail closed as EnumerationFailed, not read as no pane match"
             );
         }
+
+        // P0-03: Codex's sandbox hides tmux from its worker. What the
+        // environment says is then a claim, for this project only.
+        let caller = resolve_caller_on(&base, &ttys);
+        assert!(
+            matches!(&caller, Caller::PaneWithoutRecord { session, .. } if session.is_empty()),
+            "{caller:?}"
+        );
+        servers.set("MX_AGENT", Some("w".as_ref()));
+        servers.set("MX_PROJECT", Some(base.as_os_str()));
+        let env_name = Some("w".to_string());
+        assert_eq!(resolve_caller_on(&base, &ttys), Caller::NoTty { env_name });
+        servers.set("MX_PROJECT", Some(base.join("other").as_os_str()));
+        let caller = resolve_caller_on(&base, &ttys);
+        assert!(
+            matches!(&caller, Caller::PaneWithoutRecord { .. }),
+            "{caller:?}"
+        );
     }
 
     /// A worker must not borrow a sibling's identity by exporting the

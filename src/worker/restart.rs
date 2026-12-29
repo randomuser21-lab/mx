@@ -1,9 +1,4 @@
-use super::{
-    build_brief, build_envs, check_name, check_spawn_collisions, combined_error,
-    is_terminal_status, launch_vars, resolve_harness, resolve_lineage, resolve_objective,
-    resolve_working_dir, session_name, session_slug, spawn, tmux_for, unknown_worker_error,
-    MachineVars, SpawnRequest,
-};
+use super::{launch, tmux_for, unknown_worker_error, Relaunch, SpawnRequest};
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
@@ -29,17 +24,12 @@ pub(crate) fn restart(
 /// Restart a worker with the requested replacements. An omitted option keeps
 /// the recorded value.
 ///
-/// Everything that can be prepared without stopping the harness is
-/// prepared first (LC-03): the driver's spawn plan, the modeled launch
-/// command, name/session collisions, and the dir/harness/model/lineage
-/// validation `spawn` will run. A
-/// failure there leaves the live harness running and its record
-/// untouched. Once the old session has been stopped, a relaunch
-/// failure — tmux refusing the new session, the record changing under
-/// the restart — cannot resurrect the old harness; the error says the
-/// previous session had already been stopped, and the previous record
-/// is restored when its slot is still free. That residual failure is
-/// reported, never silent.
+/// Everything that can fail without stopping the harness is done first
+/// (LC-03): [`launch`] closes the old session only once the new launch is
+/// prepared and recorded. A failure before that leaves the live harness running
+/// and its record untouched. A failure after it cannot bring the old harness
+/// back: the previous record returns and the error says that its session was
+/// stopped.
 pub(crate) fn restart_with(
     root: &Path,
     cfg: &Config,
@@ -48,7 +38,11 @@ pub(crate) fn restart_with(
 ) -> Result<Worker, String> {
     let RestartOptions { fresh, model } = options;
     let lock = crate::registry::lock(root)?;
-    let original = crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
+    let mut original =
+        crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
+    // The relaunch drops the report of the session it replaces: land it first,
+    // so a launch that fails puts the record back with it.
+    crate::registry::merge_status_channels_into(root, std::slice::from_mut(&mut original), false);
     // SPEC-01 Restart column, judged BEFORE any session is killed (LC-02):
     // a `pending` worker leaves only by approve/deny/sweep, a `denied` or
     // `killed` worker by nothing - respawning either here would resurrect
@@ -70,25 +64,14 @@ pub(crate) fn restart_with(
             legal_exit
         ));
     }
+    if original.is_starting() {
+        return Err(format!(
+            "worker `{}` is still starting; retry in a moment",
+            display_safe(&original.name, false)
+        ));
+    }
     let mut candidate = original.clone();
-    // Validate everything that can fail before stopping a live harness. A
-    // failed restart must leave the worker running and its record untouched.
-    if !candidate.dir.is_dir() {
-        return Err(format!(
-            "working directory no longer exists: {}",
-            display_safe(&candidate.dir.display().to_string(), false)
-        ));
-    }
-    if cfg.harness(&candidate.harness).is_none() {
-        return Err(format!(
-            "harness `{}` is no longer configured; add it to {}",
-            display_safe(&candidate.harness, false),
-            display_safe(
-                &crate::util::project_config_path(root).display().to_string(),
-                false
-            )
-        ));
-    }
+    check_relaunch(root, cfg, &candidate)?;
     if let Some(model) = model {
         let harness = cfg
             .harness(&candidate.harness)
@@ -102,367 +85,85 @@ pub(crate) fn restart_with(
         candidate.model = model.trim().into();
     }
     let target = tmux_for(&candidate);
-    // LC-03 preflight: prepare everything that can fail without
-    // stopping the harness. It runs without the flock — preparing the
-    // launch plan must not queue registry writers behind it, the same
-    // rule `spawn` follows — so the record is re-read under
-    // the lock afterwards and must still be identical to `original`
-    // before anything is stopped. A record changed during preflight
-    // aborts the restart with the harness untouched.
-    drop(lock);
-    preflight_restart_launch(root, cfg, &target, &candidate, fresh)?;
-    let lock = crate::registry::lock(root)?;
-    let unchanged = crate::registry::find(root, name)?.is_some_and(|current| {
-        crate::registry::to_json(&current) == crate::registry::to_json(&original)
-    });
-    if !unchanged {
-        return Err(format!(
-            "worker `{}` changed while its restart was being prepared; left it and its harness alone",
-            display_safe(name, false)
-        ));
-    }
-    match target.session_state(&candidate.session) {
-        Ok(true) => target.kill_session(&candidate.session)?,
-        Ok(false) => {}
-        Err(e) => {
-            return Err(format!(
-                "cannot check tmux session `{}`: {}",
-                display_safe(&candidate.session, false),
-                display_safe(&e, false)
-            ))
-        }
-    }
-    // Do not hold the flock through respawn's Prime discovery. The expected
-    // record comparison makes the gap safe against a concurrent spawn.
-    drop(lock);
-    // A restart is a NEW incarnation: `respawn_record` mints a fresh token
-    // for it (only a restore/reattachment preserves the old one).
-    let result = respawn_record(
-        root,
-        cfg,
-        &target,
-        &candidate,
-        true,
-        fresh,
-        Some(&original),
-        false,
-    );
-    match result {
-        Ok(worker) => Ok(worker),
-        Err(e) => {
-            // No second restore attempt here: `respawn_record` owns
-            // restoring the previous record into its free slot, and a
-            // blind belt here could resurrect a record a concurrent
-            // forget removed on purpose. What this layer must add is
-            // the truth about the harness: the old session was already
-            // stopped before the relaunch failed, so no failure below
-            // can be read as "the old worker is still running" (LC-03).
-            Err(format!(
-                "{e}; the previous tmux session had already been stopped before the relaunch failed, so the old harness is not running"
-            ))
-        }
-    }
-}
-/// Prepare — and discard — everything `spawn` will need to relaunch
-/// `candidate`, without stopping its harness (LC-03).
-///
-/// This mirrors the request `respawn_record` builds for the relaunch
-/// and then runs, in `spawn`'s own order, every step that can fail
-/// before `tmux new-session`: name/session validity and collisions
-/// (against every record but this incarnation, which the relaunch
-/// removes first), an untracked session already occupying the new
-/// name, working-directory and harness/model resolution, lineage and
-/// depth, the driver's spawn plan, and the modeled launch command and
-/// environment. The plan prepared here is discarded; `spawn` rebuilds it
-/// for the real launch. What preflight cannot prove is the relaunch itself — tmux accepting the new session —
-/// which is why a failure after the kill is reported as such by
-/// `restart_with` instead of claiming the old harness survived.
-fn preflight_restart_launch(
-    root: &Path,
-    cfg: &Config,
-    tmux: &Tmux,
-    candidate: &Worker,
-    fresh: bool,
-) -> Result<(), String> {
-    let name = candidate.name.trim();
-    check_name(name)?;
-    let slug = session_slug(name, 36);
-    let session = session_name(cfg, &slug);
-    if !session
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    {
-        return Err(format!(
-            "invalid session name `{session}`: use only letters, digits, - and _"
-        ));
-    }
-    // Collisions are judged against every other record: this
-    // incarnation still occupies the name and (usually) the session
-    // until the relaunch removes it, exactly as `spawn` sees the
-    // registry after that removal.
-    let existing = crate::registry::list(root)?;
-    let others: Vec<Worker> = existing
-        .iter()
-        .filter(|a| !(a.name == candidate.name && a.same_incarnation(candidate)))
-        .cloned()
-        .collect();
-    check_spawn_collisions(&others, name, &session)?;
-    if session != candidate.session.as_ref() && tmux.has_session(&session) {
-        return Err(format!(
-            "tmux session `{}` already exists but is not tracked; close it or choose another name",
-            display_safe(&session, false)
-        ));
-    }
-    let dir = resolve_working_dir(&candidate.dir)?;
-    let harness = resolve_harness(cfg, &candidate.harness, &candidate.model, root)?;
-    let kind = crate::harness::from_name(&harness.name);
-    // The exact request `respawn_record` will hand to `spawn`: a
-    // resumed conversation already contains the original task, except
-    // for a fresh restart or a harness that retypes it on resume.
-    let request = SpawnRequest {
-        name: candidate.name.to_string(),
-        harness: harness.name.clone(),
-        task: if !fresh && kind.continues_task(&harness.resume_args) {
-            String::new()
-        } else {
-            candidate.task.to_string()
-        },
-        dir: Some(candidate.dir.to_path_buf()),
-        resume: true,
-        fresh,
-        created: Some(candidate.created),
-        // Mirrors `respawn_record` for a restart: a new incarnation.
-        incarnation: None,
-        orchestrator: Some(candidate.orchestrator.to_string()),
-        parent: Some(candidate.parent.to_string()),
-        objective: candidate.objective.to_string(),
-        model: candidate.model.to_string(),
-        memory_mb: None,
-        pending: false,
-        approve_timeout_secs: 0,
-    };
-    let task = request.task.trim().to_string();
-    let (orchestrator, parent, depth) = resolve_lineage(cfg, tmux, &request, name, &others)?;
-    let (objective_slug, objective_doc) = resolve_objective(root, &request.objective);
-    // One `MachineVars` for the brief and the command it predicts: a
-    // placeholder has a single source, so the two cannot expand differently.
-    let machine = MachineVars::new();
-    let brief_text = build_brief(
-        cfg,
-        name,
-        &task,
-        &dir,
-        &session,
-        &orchestrator,
-        &parent,
-        root,
-        &objective_slug,
-        &objective_doc,
-        &machine,
-    );
-    let plan = kind.driver.spawn_plan(&crate::harness::HarnessCtx {
-        worker: name,
-        root,
-        dir: &dir,
-        session: &session,
+    let close = target.session_state(&candidate.session).map_err(|e| {
+        format!(
+            "cannot check tmux session `{}`: {}",
+            display_safe(&candidate.session, false),
+            display_safe(&e, false)
+        )
     })?;
-    let command_args = plan.args;
-    let vars = launch_vars(
-        name,
-        &task,
-        dir.to_str().unwrap_or(""),
-        &session,
-        &orchestrator,
-        &parent,
-        root.to_str().unwrap_or(""),
-        &brief_text,
-        &request.model,
-        &command_args,
-        &machine,
-        &objective_slug,
-        &objective_doc,
-    );
-    // Modeled for the same reason the plan is: building the command
-    // must happen here, while a failure still leaves the harness up.
-    let resume_command = !fresh && !harness.resume_args.is_empty();
-    let command = if resume_command {
-        harness.build_resume_command(&vars)
-    } else {
-        harness.build_command(&vars)
+    let relaunch = Relaunch {
+        previous: &original,
+        close,
     };
-    let envs = build_envs(
-        name,
-        &session,
-        &orchestrator,
-        root,
-        &parent,
-        depth,
-        &brief_text,
-        &tmux.socket,
-    );
-    crate::tmux::check_launch_size(&command, &envs)
+    // A restart is a NEW incarnation with a fresh token, so a snapshot of the
+    // stopped harness can never be mistaken for it.
+    respawn_record(root, cfg, &target, &candidate, fresh, None, lock, &relaunch)
 }
 
-/// Recreate a worker from its saved record, without touching a live session.
-/// Used by restart and by restore after a reboot.
-///
-/// `preserve_incarnation` splits the two callers: a restart passes `false`
-/// (the relaunch is a new incarnation and mints a new token, so snapshots
-/// of the stopped harness can never be mistaken for it), while restore
-/// after a reboot passes `true` (the same worker reattaches, token and
-/// all). A legacy `old` with no token to preserve gets a minted one either
-/// way, via `build_record`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the relaunch contract (record, resume/fresh, expected, preserve) is positional at both callers; a struct would only move the names"
-)]
-pub(crate) fn respawn_record(
-    root: &Path,
-    cfg: &Config,
-    tmux: &Tmux,
-    old: &Worker,
-    resume: bool,
-    fresh: bool,
-    expected: Option<&Worker>,
-    preserve_incarnation: bool,
-) -> Result<Worker, String> {
-    // Hold the lock for the expected-record check and the removal. `spawn`
-    // re-checks duplicates itself, so the lock can be released before its
-    // Prime discovery rather than blocking every writer for up to ten seconds.
-    let lock = crate::registry::lock(root)?;
-    // Restore passes the snapshot it listed. If another process changed or
-    // forgot the record in the meantime, do not resurrect the stale copy.
-    // Compare the full record: `updated` has one-second granularity, so a
-    // concurrent forget+spawn in the same second could otherwise look equal.
-    if let Some(expected) = expected {
-        let unchanged = crate::registry::find(root, &old.name)?.is_some_and(|current| {
-            crate::registry::to_json(&current) == crate::registry::to_json(expected)
-        });
-        if !unchanged {
-            return Err(format!(
-                "worker `{}` changed while restoring; left it alone",
-                display_safe(&old.name, false)
-            ));
-        }
-    }
-    // Validate everything before removing the record. Failing afterwards would
-    // leave the user with neither a process nor usable metadata.
-    if !old.dir.is_dir() {
+/// What a relaunch needs from a record before anything else.
+fn check_relaunch(root: &Path, cfg: &Config, worker: &Worker) -> Result<(), String> {
+    if !worker.dir.is_dir() {
         return Err(format!(
             "working directory no longer exists: {}",
-            display_safe(&old.dir.display().to_string(), false)
+            display_safe(&worker.dir.display().to_string(), false)
         ));
     }
-    let harness = cfg.harness(&old.harness).ok_or_else(|| {
-        format!(
+    if cfg.harness(&worker.harness).is_none() {
+        return Err(format!(
             "harness `{}` is no longer configured; add it to {}",
-            display_safe(&old.harness, false),
+            display_safe(&worker.harness, false),
             display_safe(
                 &crate::util::project_config_path(root).display().to_string(),
                 false
             )
-        )
-    })?;
-    let kind = crate::harness::from_name(&harness.name);
-    // spawn refuses duplicate records, so free the slot first — but
-    // only the incarnation validated above (LC-04). The lock is held,
-    // so this is the same record; the identity gate keeps the removal
-    // conditional if the locking discipline ever changes.
-    if !crate::registry::remove_if_identity(root, old)? {
-        return Err(format!(
-            "worker `{}` changed while restoring; left it alone",
-            display_safe(&old.name, false)
         ));
     }
-    drop(lock);
-    let result = spawn(
-        root,
-        cfg,
-        tmux,
-        &SpawnRequest {
-            name: old.name.to_string(),
-            harness: harness.name.clone(),
-            // A resumed conversation already contains the original task;
-            // sending it again would duplicate the prompt. That covers OMP and
-            // any harness whose configured `resume_args` replace the prompt.
-            // The typed harnesses are handled after the session starts: they
-            // keep the task in the record for the dashboard but nothing is
-            // typed again.
-            task: if resume && !fresh && kind.continues_task(&harness.resume_args) {
-                String::new()
-            } else {
-                old.task.to_string()
-            },
-            dir: Some(old.dir.to_path_buf()),
-            resume,
-            fresh,
-            created: Some(old.created),
-            // Resume/restore/approve rewrite the SAME incarnation, empty legacy
-            // token included: keeping ours is what holds the record's identity
-            // (session + created + token) stable across the relaunch.
-            incarnation: if preserve_incarnation {
-                Some(old.incarnation.to_string())
-            } else {
-                None
-            },
-            orchestrator: Some(old.orchestrator.to_string()),
-            parent: Some(old.parent.to_string()),
-            objective: old.objective.to_string(),
-            model: old.model.to_string(),
-            memory_mb: None,
-            pending: false,
-            approve_timeout_secs: 0,
-        },
-    );
-    match result {
-        Ok(mut spawned) => {
-            // Resume deliberately sends no prompt, but the record must keep
-            // the original task so the dashboard and `list --json` remain
-            // useful after the restart. Re-read under the lock: a concurrent
-            // kill --forget must not be undone by this metadata fixup.
-            if spawned.agent.task != old.task {
-                // `update` re-reads under the lock and matches the
-                // spawned incarnation (session + created + token), so a
-                // concurrent kill --forget or respawn is never undone
-                // by this metadata fixup; a terminal live status
-                // declines the write inside the closure.
-                let saved = crate::registry::update(root, &spawned.agent, |current| {
-                    if is_terminal_status(&current.status) {
-                        return false;
-                    }
-                    current.task = old.task.clone();
-                    true
-                })?;
-                if let Some(saved) = saved {
-                    spawned.agent.task = saved.task;
-                }
-            }
-            Ok(spawned.agent)
-        }
-        Err(e) => {
-            // Restore the previous record only into the free slot
-            // (LC-04): a concurrent spawn in the gap owns the name
-            // now. A restore that cannot complete — slot taken, or the
-            // write itself failing — is combined with the spawn error
-            // and logged, never dropped (LC-09); the spawn error stays
-            // the primary message.
-            let restore = expected.unwrap_or(old);
-            Err(match crate::registry::save_if_absent(root, restore) {
-                Ok(true) => e,
-                Ok(false) => combined_error(
-                    "respawn rollback",
-                    "restore the previous record",
-                    &e,
-                    "skipped: a new record now owns the name",
-                ),
-                Err(rb) => combined_error(
-                    "respawn rollback",
-                    "restore the previous record",
-                    &e,
-                    &format!("failed: {}", display_safe(&rb, false)),
-                ),
-            })
-        }
+    Ok(())
+}
+
+/// Relaunch `worker`, the record in `relaunch` with what the caller changed in
+/// it, under the registry lock the caller read that record with.
+///
+/// `incarnation` is the token to keep: a restore passes it, because the same
+/// worker reattaches after a reboot, and a restart passes `None`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the relaunch contract is positional at both callers; a struct would only move the names"
+)]
+fn respawn_record(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    worker: &Worker,
+    fresh: bool,
+    incarnation: Option<String>,
+    lock: crate::registry::RegistryLock,
+    relaunch: &Relaunch<'_>,
+) -> Result<Worker, String> {
+    let request = SpawnRequest {
+        name: worker.name.to_string(),
+        harness: worker.harness.to_string(),
+        task: worker.task.to_string(),
+        dir: Some(worker.dir.to_path_buf()),
+        resume: true,
+        fresh,
+        created: Some(worker.created),
+        incarnation,
+        orchestrator: Some(worker.orchestrator.to_string()),
+        parent: Some(worker.parent.to_string()),
+        objective: worker.objective.to_string(),
+        model: worker.model.to_string(),
+        memory_mb: None,
+        pending: false,
+        approve_timeout_secs: 0,
+    };
+    let existing = crate::registry::list(root)?;
+    let spawned = launch(root, cfg, tmux, &request, &existing, lock, Some(relaunch))?;
+    // The harness runs with nothing to do: the reason says how to resend it.
+    match spawned.undelivered {
+        Some(reason) => Err(reason),
+        None => Ok(spawned.agent),
     }
 }
 
@@ -474,9 +175,25 @@ pub(crate) struct Restored {
 /// Recreate every worker whose tmux session vanished, parents first, so a
 /// reboot can be recovered from the state directory alone.
 pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String> {
+    // Several dashboards may start together after a reboot. The second one
+    // waits here, then finds the sessions the first one opened.
+    let state = crate::util::project_state_dir(root);
+    let _restoring = crate::util::ensure_dir(&state)
+        .and_then(|()| crate::util::lock_path(&state.join("restore.lock")))
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut => {
+                "another mx process is still restoring this project".to_string()
+            }
+            _ => format!(
+                "cannot take the restore lock: {}",
+                display_safe(&e.to_string(), false)
+            ),
+        })?;
     // `list` is already in tree order, so parents still come before children.
     // Sorting by the stored depth broke that for legacy records (depth 0).
-    let workers = crate::registry::list(root)?;
+    let mut workers = crate::registry::list(root)?;
+    // A worker that reported its result just before the reboot is finished.
+    crate::registry::merge_status_channels_into(root, &mut workers, true);
     let mut out = Vec::new();
     for worker in workers {
         // SPEC-01 Restore column (LC-02): only `running`/`waiting`/`exited`
@@ -487,6 +204,10 @@ pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String
         // never respawned behind the approver's back. Terminals stay
         // skipped, exactly as `is_terminal_status` already classified them.
         if !can_transition(&worker.status, "running", TransitionVia::Restore) {
+            continue;
+        }
+        // Another process is launching it: its session is about to exist.
+        if worker.is_starting() {
             continue;
         }
         let handle = tmux_for(&worker);
@@ -507,40 +228,42 @@ pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String
         }
         // Re-read under the lock: a record that changed or was forgotten
         // while this loop was running must not be respawned from a stale copy.
-        let current = {
-            let _lock = crate::registry::lock(root)?;
-            match crate::registry::find(root, &worker.name)? {
-                Some(current)
-                    if crate::registry::to_json(&current) == crate::registry::to_json(&worker) =>
-                {
-                    current
-                }
-                _ => continue,
+        // The lock then goes to the launch, which replaces this very record.
+        let locked = crate::registry::lock(root)
+            .and_then(|lock| Ok((lock, crate::registry::find(root, &worker.name)?)));
+        let (lock, current) = match locked {
+            Ok((lock, Some(current)))
+                if crate::registry::to_json(&current) == crate::registry::to_json(&worker) =>
+            {
+                (lock, current)
+            }
+            Ok(_) => continue,
+            // The other workers do not pay for this one.
+            Err(e) => {
+                out.push(Restored {
+                    name: worker.name.to_string(),
+                    result: Err(e),
+                });
+                continue;
             }
         };
-        // Re-judge on the record just re-read under lock: it may have
-        // become pending/terminal since the listing was taken.
-        if !can_transition(&current.status, "running", TransitionVia::Restore) {
-            continue;
-        }
-        let result = respawn_record(
-            root,
-            cfg,
-            &handle,
-            &current,
-            true,
-            false,
-            Some(&current),
-            // Restore reattaches the same incarnation after a reboot.
-            true,
-        )
-        .map(|w| {
-            format!(
-                "{} ({})",
-                display_safe(&w.name, false),
-                display_safe(&w.session, false)
-            )
-        });
+        let relaunch = Relaunch {
+            previous: &current,
+            close: false,
+        };
+        let result = check_relaunch(root, cfg, &current)
+            .and_then(|()| {
+                // Restore reattaches the same incarnation after a reboot.
+                let token = Some(current.incarnation.to_string());
+                respawn_record(root, cfg, &handle, &current, false, token, lock, &relaunch)
+            })
+            .map(|w| {
+                format!(
+                    "{} ({})",
+                    display_safe(&w.name, false),
+                    display_safe(&w.session, false)
+                )
+            });
         out.push(Restored {
             name: current.name.to_string(),
             result,

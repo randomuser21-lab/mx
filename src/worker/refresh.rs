@@ -248,6 +248,14 @@ pub(crate) fn refresh_statuses_full(
         // unknown status is left intact instead of silently becoming
         // `exited`. Health below - and the turn-failure retry on a present
         // pane - still run: a refused status write refuses only that write.
+        // A launch writes its record before its session exists: until then a
+        // missing pane is not an exit, and must not reach the event log or the
+        // finish hook.
+        if worker.is_starting() {
+            worker.health = Health::Unknown;
+            worker.last_output_secs = None;
+            continue;
+        }
         if !session_present {
             if can_transition(&worker.status, "exited", TransitionVia::Refresh) {
                 worker.status = "exited".into();

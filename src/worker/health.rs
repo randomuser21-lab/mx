@@ -246,6 +246,7 @@ mod tests {
             depth: usize::from(!parent.is_empty()),
             socket: "".into(),
             model: "".into(),
+            launch: crate::registry::Launch::default(),
             objective: crate::objective::slug(objective).into(),
             health: Health::Unknown,
             last_output_secs: None,
