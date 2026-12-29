@@ -14,7 +14,7 @@ pub(crate) use build::expand;
 use self::parse::parse_file;
 use self::spec::builtin_harnesses;
 use crate::util::{display_safe, global_config_path, project_config_path};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Harness {
@@ -110,6 +110,12 @@ pub(crate) struct Config {
     pub general: General,
     pub notifications: Notifications,
     pub harnesses: Vec<Harness>,
+}
+
+/// The error of each config file that cannot be loaded.
+pub(crate) struct LoadFailure {
+    pub global: Option<String>,
+    pub project: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -223,16 +229,52 @@ fn validate_placeholder_templates(h: &Harness) -> Result<(), String> {
 
 impl Config {
     pub(crate) fn load(project_root: &Path) -> Result<Config, String> {
-        let mut cfg = Config::default();
         let global = global_config_path();
-        if global.exists() {
-            let layer = parse_file(&global)?;
-            cfg.apply(layer);
+        // With neither variable set the path is relative to the current
+        // directory, so whatever repository mx runs in would supply the
+        // "global" config.
+        if global.is_relative() {
+            return Err(
+                "cannot locate the global config: set HOME or XDG_CONFIG_HOME to an absolute path"
+                    .to_string(),
+            );
         }
+        Self::load_files(&[global, project_config_path(project_root)])
+    }
+
+    /// Why [`Config::load`] fails, file by file, so advice and repairs reach
+    /// the file that is really broken.
+    pub(crate) fn load_failure(project_root: &Path) -> LoadFailure {
+        let global = global_config_path();
         let project = project_config_path(project_root);
-        if project.exists() {
-            let layer = parse_file(&project)?;
-            cfg.apply(layer);
+        let global_error = if global.is_relative() {
+            None
+        } else {
+            Self::load_files(std::slice::from_ref(&global)).err()
+        };
+        let project_error = if !project.exists() {
+            None
+        } else if let Err(e) = parse_file(&project) {
+            Some(e)
+        } else if global_error.is_none() && !global.is_relative() {
+            // The global file loads on its own, so whatever breaks the merge
+            // comes from the project file.
+            Self::load_files(&[global, project]).err()
+        } else {
+            None
+        };
+        LoadFailure {
+            global: global_error,
+            project: project_error,
+        }
+    }
+
+    fn load_files(files: &[PathBuf]) -> Result<Config, String> {
+        let mut cfg = Config::default();
+        for file in files {
+            if file.exists() {
+                cfg.apply(parse_file(file)?);
+            }
         }
         // The merge happens before `normalize` so the default harness is
         // validated like any other.
