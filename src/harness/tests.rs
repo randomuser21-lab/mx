@@ -300,14 +300,11 @@ fn the_free_harnesses_and_opencode_report_a_login_file() {
     // Unharnessed keeps provider credentials in its agent dir.
     let uh = unharnessed::BUILTIN.login_check().unwrap();
     assert!(uh.path.ends_with(".unharnessed/auth.json"), "{:?}", uh.path);
-    // OpenCode keeps its credentials in its config home; the check is what
-    // tells `mx doctor` that a worker can only ask for a login.
-    let check = opencode::BUILTIN.login_check().unwrap();
-    assert!(
-        check.path.ends_with("opencode/auth.json"),
-        "{:?}",
-        check.path
-    );
+    // OpenCode may keep its login in a database mx does not read: a check is
+    // only reported for a file that exists, so doctor never says "signed out".
+    if let Some(check) = opencode::BUILTIN.login_check() {
+        assert!(check.path.is_file(), "{:?}", check.path);
+    }
     assert!(claude::BUILTIN.login_check().is_none());
     assert!(pi::BUILTIN.login_check().is_none());
     assert!(from_name("company").login_check().is_none());
