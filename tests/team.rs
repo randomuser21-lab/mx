@@ -2,6 +2,7 @@ mod common;
 
 use common::*;
 use std::fs;
+use std::process::{Command, Stdio};
 
 /// The order of a wait report's pending list is not a contract (it follows
 /// registry slot order), so compare the names as sets.
@@ -392,15 +393,20 @@ fn spawn_team_streams_members_under_a_budget() {
     for name in ["one", "two"] {
         assert!(out.contains(&format!("\"name\":\"{name}\"")), "{out}");
     }
-    // The stream started them in spec order, one `new-session` per member.
+    // Both members started in one parallel wave, one `new-session` per member;
+    // the log order between concurrent spawns is not a contract.
     let log = p.logged();
-    let order: Vec<&str> = log
+    let sessions: Vec<&str> = log
         .lines()
         .filter(|line| line.contains("new-session"))
         .collect();
-    assert_eq!(order.len(), 2, "{log}");
-    let first = |name: &str| order.iter().position(|line| line.contains(name)).unwrap();
-    assert!(first("one") < first("two"), "{log}");
+    assert_eq!(sessions.len(), 2, "{log}");
+    for name in ["mx-one", "mx-two"] {
+        assert!(
+            sessions.iter().any(|line| line.contains(name)),
+            "{name} did not start: {log}"
+        );
+    }
 }
 
 /// A member that never settles must not wedge the caller: the stream stops at
@@ -754,4 +760,109 @@ fn spawn_team_rejects_unknown_top_and_member_fields_without_starting_anyone() {
         "a rejected spec started a session:\n{}",
         p.logged()
     );
+}
+
+/// Streaming replaces a finished member right away: with a cap of one, the
+/// next member starts as soon as the running one reports done, not when the
+/// whole team has finished.
+#[test]
+fn spawn_team_replaces_each_member_as_it_settles() {
+    let p = Project::new("team-rolling");
+    write_config(&p.dir);
+    let spec = p.dir.join("rolling.json");
+    fs::write(
+        &spec,
+        r#"{"workers": [
+  {"name": "one", "task": "a"},
+  {"name": "two", "task": "b"},
+  {"name": "three", "task": "c"}
+]}"#,
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        p.dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut command = Command::new(mx());
+    command
+        .args([
+            "worker",
+            "spawn-team",
+            "--file",
+            spec.to_str().unwrap(),
+            "--max-in-flight",
+            "1",
+            "--stream-timeout",
+            "30",
+        ])
+        .current_dir(&p.dir)
+        .env("PATH", path);
+    scrub_worker_env(&mut command);
+    command.env("MX_STATE_HOME", p.dir.join("state-home"));
+    command.env("HOME", p.dir.join("test-home"));
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wait_for_session = |name: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if p.logged().contains(&format!("new-session -d -s {name}")) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session {name} did not start:\n{}",
+                p.logged()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    // Wait until the spawn returned and the settle loop is running, so the
+    // status write cannot race the tail of `start_session`.
+    let wait_for_settle = |name: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let log = p.logged();
+            if let Some(at) = log.find(&format!("new-session -d -s {name}")) {
+                if log[at..].contains("list-panes -a") {
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session {name} did not finish starting:\n{}",
+                p.logged()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    wait_for_session("mx-one");
+    wait_for_settle("mx-one");
+    assert!(
+        !p.logged().contains("new-session -d -s mx-two"),
+        "a second member started while the first was still running:\n{}",
+        p.logged()
+    );
+    let (ok, _, err) = p.run(&["worker", "status", "one", "done"]);
+    assert!(ok, "{err}");
+    wait_for_session("mx-two");
+    wait_for_settle("mx-two");
+    let (ok, _, err) = p.run(&["worker", "status", "two", "done"]);
+    assert!(ok, "{err}");
+    wait_for_session("mx-three");
+    wait_for_settle("mx-three");
+    let (ok, _, err) = p.run(&["worker", "status", "three", "done"]);
+    assert!(ok, "{err}");
+    let output = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    let err_out = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(output.status.success(), "{out}\n{err_out}");
+    assert!(!out.contains("deferred"), "{out}");
+    for name in ["one", "two", "three"] {
+        assert!(out.contains(&format!("\"name\":\"{name}\"")), "{out}");
+    }
 }

@@ -1,18 +1,19 @@
-use super::{refresh_statuses, is_finished_status, SpawnRequest, StreamBudget, TeamSpawned, MAX_TEAM, check_name, resolve_working_dir, session_name, session_slug, depth_in, plan_stream, spawn_with_existing, StreamPlan, ready_to_start, spawn};
+use super::{refresh_statuses, is_finished_status, SpawnRequest, StreamBudget, TeamSpawned, MAX_TEAM, check_name, resolve_working_dir, session_name, session_slug, depth_in, plan_stream, StreamPlan, ready_to_start, spawn};
 use crate::config::Config;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
 use std::time::Duration;
 
-/// Poll the registry until one of `names` reaches a finished status (or its
-/// pane is gone), or `timeout` elapses. Returns the names that settled and
-/// whether the timeout was hit.
+/// Poll the registry until at least one of `names` reaches a finished status
+/// (or its pane is gone), or `timeout` elapses. Returns the names that settled
+/// and whether the timeout was hit.
 ///
 /// The stream needs "did anything free up", not the full `wait` report: it
-/// must not block on the whole team, and it must not call a quiet pane
-/// finished. A finished status or a dead pane is the only thing that frees
-/// memory, so it is the only thing that settles a member here.
+/// returns as soon as the first member settles so the next one can take that
+/// slot, and it must not call a quiet pane finished. A finished status or a
+/// dead pane is the only thing that frees memory, so it is the only thing
+/// that settles a member here.
 pub(crate) fn settle_any(
     root: &Path,
     cfg: &Config,
@@ -61,6 +62,11 @@ pub(crate) fn settle_any(
             }
             true
         });
+        // Return as soon as one member settles: the caller fills that slot
+        // with the next member instead of waiting for the whole running set.
+        if !settled.is_empty() {
+            return (settled, false);
+        }
         if live.is_empty() {
             return (settled, false);
         }
@@ -233,16 +239,11 @@ pub(crate) fn spawn_team(
             &mut launch,
         );
     } else {
-        for request in requests {
-            let name = request.name.trim().to_string();
-            // Re-list under each member's lock: the pre-flight listing is
-            // seconds old by the time a batch reaches the last member, and a
-            // concurrent spawn in that gap must not slip through the
-            // collision check.
-            let result = crate::registry::lock(root).and_then(|lock| {
-                let existing = crate::registry::list(root)?;
-                spawn_with_existing(root, cfg, tmux, &request, &existing, lock)
-            });
+        // Start the batch concurrently: one slow `tmux new-session` no longer
+        // delays every other member. Each thread re-lists under its own
+        // registry lock, so two concurrent spawns cannot both claim a name.
+        let batch: Vec<(usize, SpawnRequest)> = requests.into_iter().enumerate().collect();
+        for (_, name, result) in spawn_batch(root, cfg, tmux, batch) {
             match result {
                 Ok(spawned) => launch.created.push(spawned),
                 // A failure after the pre-flight is a real one (the harness
@@ -269,6 +270,34 @@ pub(crate) fn settle_timeout(secs: u64) -> Duration {
     Duration::from_secs(secs.clamp(1, MAX_SETTLE_SECS))
 }
 
+/// Start one wave of members concurrently and return their results in input
+/// order. Each spawn takes its own registry lock and drops it before
+/// `tmux new-session`, so the slow part runs in parallel while the
+/// check-then-record sequence stays serialised.
+fn spawn_batch(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    batch: Vec<(usize, SpawnRequest)>,
+) -> Vec<(usize, String, Result<super::Spawned, String>)> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = batch
+            .into_iter()
+            .map(|(index, request)| {
+                let name = request.name.trim().to_string();
+                scope.spawn(move || {
+                    let result = spawn(root, cfg, tmux, &request);
+                    (index, name, result)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a spawn thread must not panic"))
+            .collect()
+    })
+}
+
 /// Start the team in streaming order: as many as the plan allows, then wait
 /// for one to settle, then the next. See `spawn_team`.
 pub(crate) fn launch_streaming(
@@ -288,17 +317,29 @@ pub(crate) fn launch_streaming(
     let mut running: Vec<(usize, String)> = Vec::new();
     while next < slots.len() || !running.is_empty() {
         let in_flight: Vec<usize> = running.iter().map(|(index, _)| *index).collect();
-        for index in ready_to_start(plan, &in_flight, next) {
-            let request = slots[index].take().expect("a member starts at most once");
-            let name = request.name.trim().to_string();
-            match spawn(root, cfg, tmux, &request) {
-                Ok(spawned) => {
-                    out.created.push(spawned);
-                    running.push((index, name));
+        let ready = ready_to_start(plan, &in_flight, next);
+        if !ready.is_empty() {
+            let batch: Vec<(usize, SpawnRequest)> = ready
+                .iter()
+                .map(|&index| {
+                    (
+                        index,
+                        slots[index].take().expect("a member starts at most once"),
+                    )
+                })
+                .collect();
+            next = ready[ready.len() - 1] + 1;
+            // A whole wave starts concurrently; the cap still bounds how
+            // many sessions are being created at once.
+            for (index, name, result) in spawn_batch(root, cfg, tmux, batch) {
+                match result {
+                    Ok(spawned) => {
+                        out.created.push(spawned);
+                        running.push((index, name));
+                    }
+                    Err(e) => out.failed.push((name, e)),
                 }
-                Err(e) => out.failed.push((name, e)),
             }
-            next = index + 1;
         }
         if running.is_empty() && next >= slots.len() {
             // Nothing in flight and nothing startable: the team is either

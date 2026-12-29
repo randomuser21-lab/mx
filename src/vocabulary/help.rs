@@ -511,7 +511,7 @@ by hand and a team written by hand can be handed back unchanged:
   }
 
 Only "workers" is required; each member needs a "name" and a "task". A team
-is at most 12 members: a larger spec is refused before anything starts. A
+is at most 512 members: a larger spec is refused before anything starts. A
 top-level "harness" is the default for every member that names none (a
 member's own "harness" wins; with neither, general.default_harness). The
 top-level budget keys are "max_in_flight", "memory_budget_mb" and

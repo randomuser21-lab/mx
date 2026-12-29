@@ -377,10 +377,9 @@ pub(crate) fn team_spec_from_json(spec: &crate::registry::Json) -> Result<TeamSp
         members,
     })
 }
-/// Upper bound on one `spawn_team` call. A batch is a fan-out, not a fleet:
-/// past this the caller wants a script, not one tool call whose failure mode
-/// is a partial team.
-pub(crate) const MAX_TEAM: usize = 12;
+/// Upper bound on one `spawn_team` call. Large enough for a 100-agent swarm
+/// with a streaming budget, while still bounding one call's report.
+pub(crate) const MAX_TEAM: usize = 512;
 
 #[cfg(test)]
 mod tests {
