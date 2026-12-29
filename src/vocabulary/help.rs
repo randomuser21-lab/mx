@@ -857,7 +857,7 @@ pub(crate) const WORKER_WAIT_HELP: &str = r#"mx worker wait — wait until a wor
 
 Usage:
   mx worker wait [NAME...] [--objective|-O NAME] [--parent NAME]
-                 [--idle|--no-idle] [--json] [--timeout|-t SECS]
+                 [--pending] [--idle|--no-idle] [--json] [--timeout|-t SECS]
 
 Waits for the named workers (all workers when none are named). A worker counts
 as finished when its status is done/error/killed. The wait returns as soon as
@@ -877,6 +877,10 @@ a worker finishes or the timeout expires.
                          the watch
   --parent NAME          wait for the direct children of that worker; an empty
                          string waits for the root workers
+  --pending              ignore the workers that are already finished when the
+                         wait starts, to wait for the rest of a scope; they are
+                         listed under "already finished:", and when none is
+                         left the wait returns 0 at once
   --idle / --no-idle     allow or forbid the six-second idle rule
   --json                 print {"report","timed_out","disappeared"} instead of
                          the prose report; the exit code is unchanged

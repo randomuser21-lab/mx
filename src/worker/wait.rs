@@ -1,6 +1,7 @@
 use super::{
-    health_note, is_finished_status, is_wedged, refresh_statuses_full, scope_label, tmux_for,
-    unknown_wait_error, Health, IDLE_SAMPLE, IDLE_SETTLE_SECS, UNKNOWN_NAME_GRACE,
+    health_note, is_finished_status, is_wedged, refresh_statuses, refresh_statuses_full,
+    scope_label, tmux_for, unknown_wait_error, Health, IDLE_SAMPLE, IDLE_SETTLE_SECS,
+    UNKNOWN_NAME_GRACE,
 };
 use crate::registry::Worker;
 use crate::tmux::Tmux;
@@ -26,6 +27,10 @@ pub(crate) struct WaitRequest {
     pub objective: String,
     pub parent: Option<String>,
     pub idle_settle: bool,
+    /// Leave out the workers that are already finished when the wait starts,
+    /// so waiting for the rest of a scope does not return on the ones the
+    /// caller has already read.
+    pub pending_only: bool,
     pub timeout_secs: u64,
 }
 
@@ -36,6 +41,7 @@ impl Default for WaitRequest {
             objective: String::new(),
             parent: None,
             idle_settle: true,
+            pending_only: false,
             timeout_secs: 45,
         }
     }
@@ -101,10 +107,17 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
     let parent = request.parent.clone();
     let scoped = objective.is_some() || parent.is_some();
     let idle_settle = request.idle_settle;
+    // LC-05: load the config once so each refresh tick can sweep expired
+    // approvals (a pending worker whose deadline passes is denied during
+    // the wait instead of waiting forever) - `cfg = None` skipped the
+    // sweep entirely. A config that fails to load falls back to the old
+    // no-sweep pass; the pending-aware accounting below still reports
+    // approval-pending workers truthfully in that case.
+    let cfg = crate::config::Config::load(root).ok();
     // Borrowed, not moved: the same fields are read again in the final
     // report and in the no-match error, and cloning them per iteration to
     // satisfy the closure would be waste.
-    let selected = |w: &Worker| {
+    let in_scope = |w: &Worker| {
         if let Some(slug) = objective.as_ref() {
             if &*w.objective != slug.as_str() {
                 return false;
@@ -118,6 +131,37 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         names
             .as_ref()
             .is_none_or(|n| n.iter().any(|name| name.as_str() == &*w.name))
+    };
+    // `--pending`: finished before the wait began, by incarnation, so a
+    // respawn under the same name is watched again.
+    let mut already_finished: Vec<Worker> = Vec::new();
+    if request.pending_only {
+        let mut workers = crate::registry::list(root)?;
+        refresh_statuses(root, cfg.as_ref(), &mut workers, true);
+        let all_known = names
+            .iter()
+            .flatten()
+            .all(|name| workers.iter().any(|w| &*w.name == name));
+        workers.retain(|w| in_scope(w));
+        let watched = workers.len();
+        workers.retain(|w| is_finished_status(&w.status));
+        if all_known && watched > 0 && workers.len() == watched {
+            return Ok(WaitOutcome {
+                report: format!(
+                    "nothing left to wait for: every selected worker is already finished: {}",
+                    status_list(&workers)
+                ),
+                timed_out: false,
+                disappeared: Vec::new(),
+            });
+        }
+        already_finished = workers;
+    }
+    let selected = |w: &Worker| {
+        in_scope(w)
+            && !already_finished
+                .iter()
+                .any(|done| done.name == w.name && done.same_incarnation(w))
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let mut last_hash: HashMap<String, (u64, std::time::Instant)> = HashMap::new();
@@ -159,13 +203,6 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
     // The listing the previous pass produced. Handing it back lets the next
     // pass move unchanged records across instead of re-reading and re-parsing
     // every file; a record touched since is read again.
-    // LC-05: load the config once so each refresh tick can sweep expired
-    // approvals (a pending worker whose deadline passes is denied during
-    // the wait instead of waiting forever) - `cfg = None` skipped the
-    // sweep entirely. A config that fails to load falls back to the old
-    // no-sweep pass; the pending-aware accounting below still reports
-    // approval-pending workers truthfully in that case.
-    let cfg = crate::config::Config::load(root).ok();
     let mut prev: Option<crate::registry::Listing> = None;
     loop {
         let crate::registry::Listing {
@@ -516,6 +553,10 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                 report.push_str(". disappeared: ");
                 report.push_str(&disappeared.join(", "));
             }
+            if !already_finished.is_empty() {
+                report.push_str(". already finished: ");
+                report.push_str(&status_list(&already_finished));
+            }
             return Ok(WaitOutcome {
                 report,
                 timed_out,
@@ -537,6 +578,15 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
             _ => 2000,
         }));
     }
+}
+
+/// `name=status` for each worker, as in the report's `statuses:` clause.
+fn status_list(workers: &[Worker]) -> String {
+    workers
+        .iter()
+        .map(|w| format!("{}={}", w.name, w.status_label()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A cheap fingerprint of everything the wait loop's next decision depends on:
