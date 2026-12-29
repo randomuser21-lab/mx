@@ -327,6 +327,13 @@ pub(crate) fn record_paths(root: &Path) -> Result<Vec<(String, PathBuf)>, String
     Ok(out)
 }
 
+/// Whether `stem` is the derived file name of the worker name it spells out. A
+/// name that `file_stem` had to shorten or rewrite cannot be told this way.
+fn is_derived_stem(stem: &str) -> bool {
+    stem.rsplit_once('-')
+        .is_some_and(|(name, _)| file_stem(name) == stem)
+}
+
 pub(crate) fn remove(root: &Path, name: &str) -> Result<(), String> {
     // Take the same advisory lock `save` does: a concurrent spawn or status
     // merge writes through this lock, so removing without it could race a
@@ -334,12 +341,15 @@ pub(crate) fn remove(root: &Path, name: &str) -> Result<(), String> {
     let _lock = lock(root)?;
     let stem = file_stem(name);
     // Match by content, not only by the derived filename. Renamed state files
-    // and records written by older versions must still be removable. Every
-    // non-canonical file is content-checked, never skipped: a copy of the same
-    // record under another name must not survive the forget, whatever order the
-    // directory returns its entries in.
+    // and records written by older versions must still be removable, and a copy
+    // of the same record under another name must not survive the forget,
+    // whatever order the directory returns its entries in. Only a file that has
+    // the derived name of another worker is not read, or forgetting a batch
+    // would parse the whole registry once per record. When this worker has no
+    // file of its own, every other one is read.
     let dir = workers_dir(root);
     if dir.exists() {
+        let has_own_file = may_have_record(&dir, &stem);
         let entries = fs::read_dir(&dir).map_err(|e| {
             format!(
                 "cannot read {}: {}",
@@ -368,7 +378,12 @@ pub(crate) fn remove(root: &Path, name: &str) -> Result<(), String> {
                 })?;
                 continue;
             }
-            if read_worker(&path).is_ok_and(|a| &*a.name == name) {
+            let of_another = has_own_file
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(is_derived_stem);
+            if !of_another && read_worker(&path).is_ok_and(|a| &*a.name == name) {
                 fs::remove_file(&path).map_err(|e| {
                     format!(
                         "cannot remove {}: {}",
@@ -380,4 +395,21 @@ pub(crate) fn remove(root: &Path, name: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{file_stem, is_derived_stem};
+
+    #[test]
+    fn only_a_derived_file_name_vouches_for_its_record() {
+        assert!(is_derived_stem(&file_stem("auth")));
+        assert!(is_derived_stem(&file_stem("p2-codex")));
+        // Rewritten or shortened by the slug: the name cannot be read back.
+        assert!(!is_derived_stem(&file_stem("copy target")));
+        assert!(!is_derived_stem(&file_stem(&"long".repeat(20))));
+        assert!(!is_derived_stem("renamed-copy"));
+        assert!(!is_derived_stem(&format!("{}-copy", file_stem("auth"))));
+        assert!(!is_derived_stem("legacy"));
+    }
 }
