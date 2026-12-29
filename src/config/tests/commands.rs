@@ -212,3 +212,36 @@ fn home_placeholder_expands_but_not_in_a_task() {
     // A task that mentions {home} must stay literal.
     assert_eq!(h.build_command(&vars), "claude x");
 }
+
+/// `--task "- fix A"` must reach the harness as a task, not as an option. Only
+/// the harnesses known to honour `--` get it.
+#[test]
+fn a_task_starting_with_a_dash_follows_an_end_of_options() {
+    let cfg = Config::default();
+    let mut vars = Vars {
+        name: "r",
+        task: "- fix A",
+        dir: "/tmp",
+        session: "s",
+        orchestrator: "m",
+        parent: "",
+        root: "/tmp",
+        brief: "",
+        plan_args: &[],
+        home: "",
+        uid: "",
+        runtime: "",
+        objective: "",
+        objective_text: "",
+        model: "",
+    };
+    for name in ["claude", "codex", "pi"] {
+        let cmd = cfg.harness(name).unwrap().build_command(&vars);
+        assert!(cmd.ends_with(" -- '- fix A'"), "{name}: {cmd}");
+    }
+    let cmd = cfg.harness("omp").unwrap().build_command(&vars);
+    assert!(!cmd.contains(" -- "), "{cmd}");
+    vars.task = "fix - A";
+    let cmd = cfg.harness("claude").unwrap().build_command(&vars);
+    assert_eq!(cmd, "claude 'fix - A'");
+}
