@@ -1,6 +1,6 @@
 use super::{
-    health_note, is_finished_status, is_wedged, refresh_statuses, refresh_statuses_full,
-    scope_label, tmux_for, unknown_wait_error, Health, IDLE_SAMPLE, IDLE_SETTLE_SECS,
+    health_note, is_finished_status, is_wedged, refresh_statuses_checking, refresh_statuses_once,
+    scope_label, tmux_for, unknown_wait_error, Health, PaneCheck, IDLE_SAMPLE, IDLE_SETTLE_SECS,
     UNKNOWN_NAME_GRACE,
 };
 use crate::registry::Worker;
@@ -137,7 +137,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
     let mut already_finished: Vec<Worker> = Vec::new();
     if request.pending_only {
         let mut workers = crate::registry::list(root)?;
-        refresh_statuses(root, cfg.as_ref(), &mut workers, true);
+        refresh_statuses_once(root, cfg.as_ref(), &mut workers, true);
         let all_known = names
             .iter()
             .flatten()
@@ -172,7 +172,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
     let mut idle_ticks: u32 = 0;
     // Waiting on a name that does not exist is a caller mistake, not a
     // reason to report a quiet success after the whole timeout.
-    let known = crate::registry::list(root)?;
+    let known = crate::registry::list_snapshot(root, None)?;
     // Requested names are validated against each fresh listing inside the
     // loop rather than against this snapshot: a worker spawned by someone
     // else while we wait is legitimate, and only a typo should fail. The
@@ -181,7 +181,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
     let mut unknown: Vec<String> = Vec::new();
     if let Some(requested) = &names {
         for name in requested {
-            if !known.iter().any(|w| &*w.name == name) {
+            if !known.workers.iter().any(|w| &*w.name == name) {
                 unknown.push(name.clone());
             }
         }
@@ -194,6 +194,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
     // clocks how long a seen name has been absent (see the per-tick
     // fold below).
     let mut first_seen: HashMap<String, (Box<str>, u64, Box<str>)> = known
+        .workers
         .iter()
         .filter(|w| selected(w))
         .map(|w| (w.name.to_string(), w.incarnation_key()))
@@ -203,7 +204,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
     // The listing the previous pass produced. Handing it back lets the next
     // pass move unchanged records across instead of re-reading and re-parsing
     // every file; a record touched since is read again.
-    let mut prev: Option<crate::registry::Listing> = None;
+    let mut prev = Some(known);
     loop {
         let crate::registry::Listing {
             pass, mut workers, ..
@@ -212,7 +213,15 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         // dashboard and `list` show; a dead pane must not read "running". The
         // pane snapshot comes back too, so the liveness pass below does not
         // fork a second `list-panes -a` per socket.
-        let (_, panes) = refresh_statuses_full(root, cfg.as_ref(), &mut workers, true);
+        // Only the selected workers' panes are read.
+        let check = |w: &Worker| {
+            if selected(w) {
+                PaneCheck::Turns
+            } else {
+                PaneCheck::Skip
+            }
+        };
+        let (_, panes) = refresh_statuses_checking(root, cfg.as_ref(), &mut workers, true, &check);
         // Fold this tick into the disappearance tracking. Present
         // names record their first incarnation (a respawned
         // replacement keeps the original in `first_seen`, so it
@@ -286,7 +295,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         // inside the snapshot only stops two incarnations of one session
         // from aliasing into a single stale entry.
         // A socket the status pass could not reach is a transport failure, not
-        // an empty world: `refresh_statuses_full` leaves an unreachable socket
+        // an empty world: `refresh_statuses_checking` leaves an unreachable socket
         // out of `panes`, so a selected worker on it must fail the wait rather
         // than read as finished. Workers whose classification needs no pane
         // are exempt (LC-05): a `pending` worker has no session yet - its

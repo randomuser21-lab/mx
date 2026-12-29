@@ -10,7 +10,7 @@ use crate::registry::{self, Worker};
 use crate::tmux::Tmux;
 use crate::util::{self, sanitize_terminal_text};
 use crate::worker;
-use crate::worker::refresh_statuses;
+use crate::worker::refresh_statuses_once;
 use std::path::Path;
 pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<i32, String> {
     // Options anywhere, the first remaining argument is the name: taking
@@ -62,7 +62,8 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
         let cfg = Config::load(root).ok();
         // Same as `status`: the refresh is best-effort, its warning is
         // surfaced, not swallowed.
-        let warning = refresh_statuses(root, cfg.as_ref(), std::slice::from_mut(&mut agent), false);
+        let warning =
+            refresh_statuses_once(root, cfg.as_ref(), std::slice::from_mut(&mut agent), false);
         if let Some(warning) = warning {
             crate::log::warning("capture", &warning);
         }

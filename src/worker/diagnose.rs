@@ -1,7 +1,96 @@
 use super::{is_terminal_status, tmux_for, Health, Pane};
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, TurnRecheck, Worker};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
+
+/// How much of a worker's pane a refresh reads. Every reading is a fork.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneCheck {
+    /// Nothing: the caller does not look at this worker's health.
+    Skip,
+    /// The tail of a pane that has gone quiet, to name what stopped it.
+    Quiet,
+    /// Also a busy pane now and then, for a turn that its provider keeps
+    /// failing. The verdict needs several looks and can end in `error`, so it
+    /// belongs to a caller that stays: a one-shot command never changes a
+    /// status because of what a screen says.
+    Turns,
+}
+
+/// One capture of a pane.
+struct Look {
+    /// The pane's activity stamp in the refresh that made the capture, and the
+    /// time of that refresh.
+    activity: u64,
+    at: u64,
+    /// Hash of the whole capture.
+    screen: u64,
+    /// The lines a signature is looked for in.
+    tail: String,
+}
+
+/// What a thread remembers about one incarnation of a worker between two
+/// refreshes. It is not left to the worker list: a record that changed is read
+/// again without it, and the dashboard refreshes two lists in turn.
+#[derive(Default)]
+pub(crate) struct Observed {
+    look: Option<Look>,
+    turn_failures: u32,
+    turn_retry_at: Option<TurnRecheck>,
+    /// Why the turn is failing, while `turn_failures` is not 0.
+    failing: Option<String>,
+}
+
+/// [`Observed`] by `incarnation_key`.
+pub(crate) type ObservedMap = HashMap<(Box<str>, u64, Box<str>), Observed>;
+
+thread_local! {
+    static OBSERVED: RefCell<ObservedMap> = RefCell::new(HashMap::new());
+}
+
+/// Take what the last refresh of this thread remembered.
+pub(crate) fn take_observed() -> ObservedMap {
+    OBSERVED.take()
+}
+
+/// Keep what this refresh learned for the next one.
+pub(crate) fn keep_observed(observed: ObservedMap) {
+    OBSERVED.set(observed);
+}
+
+impl Observed {
+    /// Drop the last capture unless the pane still shows it. The stamp counts
+    /// whole seconds, so it vouches only for a capture made in a later one.
+    /// `alone`: the session has one pane, so the stamp is that of the pane
+    /// `capture` reads.
+    pub(crate) fn begin(&mut self, pane: Option<&Pane>, alone: bool) {
+        let stamp = pane.map_or(0, |pane| pane.activity);
+        self.look
+            .take_if(|look| !(alone && stamp > 0 && look.activity == stamp && look.at > stamp));
+    }
+
+    /// The pane's tail and the hash of its screen, `None` when it cannot be
+    /// read. One capture serves the whole refresh.
+    fn look(&mut self, worker: &Worker, pane: &Pane, now: u64) -> Option<&Look> {
+        if self.look.is_none() {
+            let text = tmux_for(worker).capture(&worker.session, 40).ok()?;
+            self.look = Some(Look {
+                activity: pane.activity,
+                at: now,
+                screen: crate::util::fnv1a(&text),
+                tail: signature_lines(&text),
+            });
+        }
+        self.look.as_ref()
+    }
+
+    /// The pane's tail, for the health check.
+    pub(crate) fn tail(&mut self, worker: &Worker, pane: &Pane, now: u64) -> Option<&str> {
+        self.look(worker, pane, now).map(|look| look.tail.as_str())
+    }
+}
 
 /// Default re-check interval for a worker whose last turn-failure check was
 /// clean: how long before its pane is captured again looking for a failure.
@@ -92,7 +181,7 @@ pub(crate) fn provider_status_code(lower: &str) -> Option<&str> {
 
 /// Bounded retry for a worker whose provider keeps failing a turn.
 ///
-/// Captures the pane at most once per backoff interval (so a healthy worker
+/// Looks at the pane at most once per backoff interval (so a healthy worker
 /// costs one capture per [`TURN_RECHECK_SECS`], not one per refresh). On a
 /// turn failure it re-checks up to `turn_retry_max` times with exponential
 /// backoff, then sets `status = "error"` and logs the reason. A clean check
@@ -104,6 +193,7 @@ pub(crate) fn provider_status_code(lower: &str) -> Option<&str> {
 pub(crate) fn maybe_retry_turn_failure(
     root: &Path,
     worker: &mut Worker,
+    observed: &mut Observed,
     pane: Option<&Pane>,
     now: u64,
     cfg: Option<&Config>,
@@ -117,12 +207,43 @@ pub(crate) fn maybe_retry_turn_failure(
     // whether an exhausted budget may *write* `error` is judged later by
     // `can_transition(..., Refresh)` on the live record under lock.
     if !pane.alive || is_terminal_status(&worker.status) {
+        // `turn_failures` of an `error` record is what the record says, and a
+        // worker that is reopened starts with a whole budget.
+        observed.turn_failures = 0;
+        observed.turn_retry_at = None;
+        observed.failing = None;
         return;
     }
-    // Backoff gate: capture at most once per scheduled check.
+    worker.turn_failures = observed.turn_failures;
+    worker.turn_retry_at = observed.turn_retry_at;
+    // Backoff gate: look at most once per scheduled check, and say the same
+    // thing until then.
     if worker.turn_retry_at.is_some_and(|check| now < check.at) {
+        if let Some(reason) = observed
+            .failing
+            .as_ref()
+            .filter(|_| worker.turn_failures > 0)
+        {
+            worker.health = Health::Error(reason.clone());
+        }
         return;
     }
+    check_turn(root, worker, observed, pane, now, cfg);
+    if !is_terminal_status(&worker.status) {
+        observed.turn_failures = worker.turn_failures;
+        observed.turn_retry_at = worker.turn_retry_at;
+    }
+}
+
+/// One due look at the pane, for [`maybe_retry_turn_failure`].
+fn check_turn(
+    root: &Path,
+    worker: &mut Worker,
+    observed: &mut Observed,
+    pane: &Pane,
+    now: u64,
+    cfg: Option<&Config>,
+) {
     let (max, base_ms) = cfg.map_or(
         (DEFAULT_TURN_RETRY_MAX, DEFAULT_TURN_RETRY_BACKOFF_MS),
         |c| (c.general.turn_retry_max, c.general.turn_retry_backoff_ms),
@@ -135,19 +256,20 @@ pub(crate) fn maybe_retry_turn_failure(
             screen,
         })
     };
-    let Ok(text) = tmux_for(worker).capture(&worker.session, 40) else {
+    let Some(look) = observed.look(worker, pane, now) else {
         // Cannot read the pane: try again on the normal recheck cadence.
         worker.turn_retry_at = recheck(first_screen, TURN_RECHECK_SECS);
         return;
     };
-    match turn_failure_reason(&text) {
+    let screen = look.screen;
+    observed.failing = turn_failure_reason(&look.tail);
+    match observed.failing.clone() {
         None => {
             // Recovered, or never failing: clear the budget, recheck later.
             worker.turn_failures = 0;
             worker.turn_retry_at = recheck(0, TURN_RECHECK_SECS);
         }
         Some(reason) => {
-            let screen = crate::util::fnv1a(&text);
             if worker.turn_failures > 0 && screen != first_screen {
                 worker.turn_failures = 0;
             }
@@ -204,6 +326,78 @@ pub(crate) fn maybe_retry_turn_failure(
 mod tests {
     use super::*;
     use crate::worker::{diagnose_tail, quoted_after, retry_after_secs};
+
+    fn pane(activity: u64) -> Pane {
+        Pane {
+            alive: true,
+            activity,
+            command: "omp".into(),
+        }
+    }
+
+    /// Ten seconds of refreshes that each get the record as it is on disk, the
+    /// way a list that a changed record or the dashboard's other list brings it.
+    /// `screen` is what a capture at that second would hash to.
+    fn refresh_for_ten_seconds(screen: impl Fn(u64) -> u64) -> Worker {
+        let root = crate::util::TempRoot::new("turn-memory");
+        crate::registry::ensure_state(&root).unwrap();
+        let record = "{\"name\":\"w\",\"harness\":\"omp\",\"task\":\"x\",\"dir\":\"/tmp\",\
+             \"session\":\"mx-w\",\"version\":1,\"created\":1,\"updated\":1,\"status\":\"running\",\
+             \"orchestrator\":\"\",\"parent\":\"\",\"depth\":0,\"socket\":\"\"}";
+        let stem = crate::util::file_stem("w");
+        std::fs::write(
+            crate::registry::workers_dir(&root).join(format!("{stem}.json")),
+            record,
+        )
+        .unwrap();
+        let mut observed = Observed::default();
+        for now in 100..110 {
+            let mut worker = crate::registry::find(&root, "w").unwrap().unwrap();
+            if &*worker.status == "running" {
+                observed.look = Some(Look {
+                    activity: now,
+                    at: now,
+                    screen: screen(now),
+                    tail: "turn failed: 503".to_string(),
+                });
+                let pane = pane(now);
+                maybe_retry_turn_failure(&root, &mut worker, &mut observed, Some(&pane), now, None);
+                assert!(matches!(worker.health, Health::Error(_)), "at {now}");
+            }
+        }
+        crate::registry::find(&root, "w").unwrap().unwrap()
+    }
+
+    #[test]
+    fn the_retry_budget_outlives_the_worker_list() {
+        let frozen = refresh_for_ten_seconds(|_| 7);
+        assert_eq!(&*frozen.status, "error");
+        assert!(frozen.error_is_inferred());
+        let moving = refresh_for_ten_seconds(|now| now);
+        assert_eq!(&*moving.status, "running");
+    }
+
+    #[test]
+    fn a_capture_is_kept_only_while_the_pane_shows_it() {
+        let kept = |at, stamp, alone| {
+            let mut observed = Observed {
+                look: Some(Look {
+                    activity: 50,
+                    at,
+                    screen: 1,
+                    tail: String::new(),
+                }),
+                ..Observed::default()
+            };
+            observed.begin(Some(&pane(stamp)), alone);
+            observed.look.is_some()
+        };
+        assert!(kept(51, 50, true));
+        assert!(!kept(51, 51, true), "the pane wrote since");
+        assert!(!kept(50, 50, true), "it may have written later that second");
+        assert!(!kept(51, 50, false), "the stamp may be another pane's");
+    }
+
     #[test]
     fn diagnose_tail_names_the_missing_command() {
         let reason = diagnose_tail("zsh:1: command not found: codex", "codex").unwrap();

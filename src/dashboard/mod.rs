@@ -12,7 +12,7 @@ mod draw;
 mod refresh;
 
 use crate::config::Config;
-use crate::registry::{self, Worker};
+use crate::registry;
 use crate::term::{Key, KeyParser, Terminal};
 use crate::tmux::{self, Tmux};
 use crate::tui::{self, App, Screen};
@@ -24,19 +24,6 @@ use std::time::{Duration, Instant};
 use actions::{dispatch_key, ActionJobs};
 use draw::{clamp_wait, draw, expire_toast, resize, wait_for_input};
 use refresh::RefreshThread;
-
-/// Status refresh shared by `list` and the dashboard. `cfg` is `None` when
-/// the project has no Prime worker, so a broken config must not hide the
-/// registry; refresh staples the status channels first, which needs
-/// the real root rather than the config.
-pub(crate) fn refresh_statuses(
-    root: &Path,
-    cfg: Option<&Config>,
-    workers: &mut [Worker],
-    complete: bool,
-) -> Option<String> {
-    worker::refresh_statuses(root, cfg, workers, complete)
-}
 
 pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, String> {
     if !tmux.available() {
@@ -277,7 +264,7 @@ fn bootstrap(
         None
     };
     let mut workers = registry::list(root)?;
-    let warning = refresh_statuses(root, Some(&cfg), &mut workers, true);
+    let warning = worker::refresh_statuses_once(root, Some(&cfg), &mut workers, true);
     let orchestrator = worker::orchestrator_session_for_tui(tmux, root);
     let mut app = App {
         root: root.to_path_buf(),

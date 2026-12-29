@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::inbox;
 use crate::registry::{self, Worker};
 use crate::util::{self, human_age};
-use crate::worker::refresh_statuses;
+use crate::worker::refresh_statuses_once;
 use crate::worker::{self, Caller};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -51,7 +51,7 @@ fn print_status(root: &Path, name: &str) -> Result<i32, String> {
     // A tmux failure degrades the line, it does not fail it: the refresh
     // already synthesizes `exited`/unknown from what it could see, and the
     // warning is printed and logged rather than dropped.
-    let warning = refresh_statuses(root, cfg.as_ref(), &mut workers, false);
+    let warning = refresh_statuses_once(root, cfg.as_ref(), &mut workers, false);
     if let Some(warning) = warning {
         crate::log::warning("status", &warning);
     }
