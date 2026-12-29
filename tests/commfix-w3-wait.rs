@@ -16,30 +16,6 @@ mod common;
 
 use common::*;
 use std::fs;
-use std::process::{Child, Command, Stdio};
-
-/// Spawn `mx worker wait` as a child with the same scrubbed
-/// environment `Project::run_env` builds, without blocking on it
-/// (the shape of `tst02_spawn_wait` in tests/lifecycle.rs, which
-/// this crate cannot import).
-fn spawn_wait_child(p: &Project, args: &[&str]) -> Child {
-    let path = format!(
-        "{}:{}",
-        p.dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut command = Command::new(mx());
-    command.args(args).current_dir(&p.dir).env("PATH", path);
-    scrub_worker_env(&mut command);
-    command.env("MX_STATE_HOME", p.dir.join("state-home"));
-    command.env("HOME", p.dir.join("test-home"));
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
-}
 
 /// The record file of a spawned worker, found by content: the file
 /// name is a derived stem, not the worker name. Spawned records
@@ -95,7 +71,7 @@ fn cli_wait_reports_a_worker_that_disappears_mid_wait() {
     let p = Project::new("w3-wait-cli-vanish");
     write_config(&p.dir);
     spawn_one(&p, "vanish");
-    let mut child = spawn_wait_child(&p, &["worker", "wait", "vanish", "--timeout", "30"]);
+    let mut child = p.start(&["worker", "wait", "vanish", "--timeout", "30"]);
     // Several ticks in: the wait has seen the worker and is
     // blocked on it (a named wait never idle-settles).
     std::thread::sleep(std::time::Duration::from_secs(2));
@@ -135,7 +111,7 @@ fn cli_wait_reports_a_respawned_same_name_worker_as_disappeared() {
     let p = Project::new("w3-wait-cli-respawn");
     write_config(&p.dir);
     spawn_one(&p, "phoenix");
-    let mut child = spawn_wait_child(&p, &["worker", "wait", "phoenix", "--timeout", "30"]);
+    let mut child = p.start(&["worker", "wait", "phoenix", "--timeout", "30"]);
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert!(
         child.try_wait().unwrap().is_none(),
@@ -192,17 +168,14 @@ fn cli_scoped_wait_reports_a_disappeared_worker_not_no_match() {
     write_config(&p.dir);
     spawn_one(&p, "scopedgone");
     rewrite_record_field(&p, "scopedgone", "objective", "\"goneobj\"");
-    let mut child = spawn_wait_child(
-        &p,
-        &[
-            "worker",
-            "wait",
-            "--objective",
-            "goneobj",
-            "--timeout",
-            "30",
-        ],
-    );
+    let mut child = p.start(&[
+        "worker",
+        "wait",
+        "--objective",
+        "goneobj",
+        "--timeout",
+        "30",
+    ]);
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert!(
         child.try_wait().unwrap().is_none(),

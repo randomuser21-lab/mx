@@ -6,6 +6,9 @@ use crate::messages::{log_path, maildrop_path};
 #[test]
 fn a_blocked_send_queues_beside_the_outbox_and_the_host_delivers_it() {
     use std::os::unix::fs::PermissionsExt;
+    if crate::util::running_as_root("a send with a read-only log") {
+        return;
+    }
     let root = temp_root("maildrop");
     let child = worker_in(&root, "child");
     let lead = worker_in(&root, "lead");
@@ -271,6 +274,9 @@ fn a_failed_publish_with_nothing_delivered_keeps_the_claim_when_restore_fails() 
 #[test]
 fn a_batch_that_cannot_be_requeued_is_kept_on_disk() {
     use std::os::unix::fs::PermissionsExt;
+    if crate::util::running_as_root("a rename in a read-only directory") {
+        return;
+    }
     let root = temp_root("maildrop-requeue-fail");
     let dir = root.join("sandbox/child");
     fs::create_dir_all(&dir).unwrap();

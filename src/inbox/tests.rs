@@ -416,6 +416,9 @@ fn a_cursor_inside_a_line_restarts_from_zero() {
 #[test]
 fn a_read_only_state_directory_reads_without_persisting() {
     use std::os::unix::fs::PermissionsExt;
+    if crate::util::running_as_root("a read-only state directory") {
+        return;
+    }
     let root = project("ro-state");
     let w = worker(&root, "w");
     append(&w, "{\"n\":1}\n");

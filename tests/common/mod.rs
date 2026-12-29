@@ -15,10 +15,11 @@ pub(crate) fn mx() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mx"))
 }
 
-/// Remove every variable mx exports into a worker session. A test run from
-/// inside an mx worker would otherwise inherit a policy, an identity or a
-/// socket and fail for reasons unrelated to the code under test. Keep this
-/// in sync with the spawn environment in src/worker.rs.
+/// Remove every variable mx exports into a worker session, and every one of the
+/// user's session that mx or a harness adapter reads. A test run from inside an
+/// mx worker would otherwise inherit an identity or a socket, and one run by a
+/// developer that developer's configuration. Keep this in sync with the spawn
+/// environment in src/worker/ and with the `env::var` calls of src/.
 pub(crate) fn scrub_worker_env(command: &mut Command) {
     for key in [
         "MX_AGENT",
@@ -35,9 +36,52 @@ pub(crate) fn scrub_worker_env(command: &mut Command) {
         "TMUX",
         "TMUX_PANE",
         "TMUX_TMPDIR",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "COLUMNS",
+        "FREEBUFF_CONFIG_DIR",
+        "LINES",
+        "NO_COLOR",
+        "UNHARNESSED_CODING_AGENT_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
     ] {
         command.env_remove(key);
     }
+}
+
+/// `mx args`, run as [`isolated_command`] runs a program.
+pub(crate) fn mx_command(dir: &Path, args: &[&str]) -> Command {
+    isolated_command(&mx(), dir, args)
+}
+
+/// `program args`, run in the project at `dir` with its fake tmux first on
+/// `PATH` and nothing of the developer's environment: no worker variable, no
+/// real home, configuration or state.
+pub(crate) fn isolated_command(program: &Path, dir: &Path, args: &[&str]) -> Command {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(dir)
+        .env("PATH", format!("{}:{path}", dir.display()));
+    scrub_worker_env(&mut command);
+    command
+        .env("MX_STATE_HOME", dir.join("state-home"))
+        .env("HOME", dir.join("test-home"));
+    command
+}
+
+/// Whether the suite runs as root, which no permission bit stops. A test that
+/// needs a refused write calls this, and skips what it cannot show.
+pub(crate) fn running_as_root(skipped: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = fs::metadata("/proc/self").unwrap().uid() == 0;
+    if root {
+        eprintln!("SKIPPED: {skipped}: root ignores permission bits");
+    }
+    root
 }
 
 /// Body of the fake `tmux` script `Project::new` installs; `__MX_FAKE_DIR__`
@@ -67,9 +111,9 @@ pub(crate) fn scrub_worker_env(command: &mut Command) {
 /// `KILL_SERVER`, `SET_OPTION`, `SET_ENVIRONMENT`, `BIND_KEY`,
 /// `SWITCH_CLIENT`, `ATTACH_SESSION`, `DISPLAY_MESSAGE` (segment knobs also
 /// fire inside `;`-chained invocations). Every one of those is set by a test in
-/// `tests/tmux-failures.rs` or `tests/attach.rs` except `KILL_SERVER`: mx has no
-/// path that runs `kill-server` (sessions are killed one at a time), so the
-/// branch models a verb this binary never calls. Older knobs keep their meaning:
+/// `tests/tmux-failures.rs` or `tests/attach.rs` except two: `LIST_SESSIONS`,
+/// which only costs `mx doctor` a count, and `KILL_SERVER`, a verb this binary
+/// never calls (sessions are killed one at a time). Older knobs keep their meaning:
 /// `MX_FAKE_TMUX_FAIL`, `MX_FAKE_TMUX_REBOOT`, `MX_FAKE_PANE_DEAD` (now also
 /// the `-a` sweep), `MX_FAKE_PANE_TTY` (`1` = caller's tty, a `/dev/pts/N`
 /// value = that tty for every session; the per-session map wins),
@@ -653,19 +697,18 @@ impl Project {
         self.run_env(args, &[])
     }
 
+    /// Start mx without waiting for it, its output captured.
+    pub(crate) fn start(&self, args: &[&str]) -> std::process::Child {
+        mx_command(&self.dir, args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
     pub(crate) fn run_env(&self, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
-        let path = format!(
-            "{}:{}",
-            self.dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut command = Command::new(mx());
-        command.args(args).current_dir(&self.dir).env("PATH", path);
-        scrub_worker_env(&mut command);
-        command.env("MX_STATE_HOME", self.dir.join("state-home"));
-        // Isolate HOME from the developer's real one, so tests never depend
-        // on the machine's global state.
-        command.env("HOME", self.dir.join("test-home"));
+        let mut command = mx_command(&self.dir, args);
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -686,20 +729,11 @@ impl Project {
         state_home: &Path,
         envs: &[(&str, &str)],
     ) -> (bool, String, String) {
-        let path = format!(
-            "{}:{}",
-            self.dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut command = Command::new(mx());
-        command.args(args).current_dir(&self.dir).env("PATH", path);
-        scrub_worker_env(&mut command);
+        let mut command = mx_command(&self.dir, args);
         command.env("MX_STATE_HOME", state_home);
-        // Isolate HOME/XDG from the developer's real ones too: global mode
-        // loads the global config from there, and the tests below must not
-        // depend on what is installed on this machine. The isolated home
-        // carries a harmless `echo` harness so spawn preflight succeeds; an
-        // explicit env entry still wins over these defaults.
+        // Global mode loads the global config from the home, so the isolated
+        // one carries a harmless `echo` harness and spawn preflight succeeds;
+        // an explicit env entry still wins over these defaults.
         let home = state_home.join("test-home");
         let xdg = home.join(".config");
         let config = xdg.join("mx/config.toml");
@@ -786,21 +820,11 @@ prompt = "{task}"
         envs: &[(&str, &str)],
     ) -> (bool, String, String) {
         use std::io::Write;
-        let path = format!(
-            "{}:{}",
-            self.dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut command = Command::new(mx());
+        let mut command = mx_command(&self.dir, args);
         command
-            .args(args)
-            .current_dir(&self.dir)
-            .env("PATH", path)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        scrub_worker_env(&mut command);
-        command.env("MX_STATE_HOME", self.dir.join("state-home"));
         for (key, value) in envs {
             command.env(key, value);
         }

@@ -537,6 +537,9 @@ mod tests {
     #[test]
     fn a_stranded_claim_warns_once_per_cause() {
         use std::os::unix::fs::PermissionsExt;
+        if crate::util::running_as_root("a claim that cannot be renamed back") {
+            return;
+        }
         let root = temp_root("maildrop-reclaim-warn");
         let child = worker_in(&root, "child");
         let path = maildrop_path(&child);

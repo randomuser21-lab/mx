@@ -628,6 +628,9 @@ fn list_is_project_wide_where_children_is_scoped() {
 /// workers before it are saved by then.
 #[test]
 fn inbox_all_json_survives_an_unreadable_outbox() {
+    if running_as_root("an unreadable outbox") {
+        return;
+    }
     let p = Project::new("inbox-unreadable");
     write_config(&p.dir);
     for name in ["a", "b", "c"] {

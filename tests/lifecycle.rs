@@ -8,7 +8,6 @@ use common::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 #[test]
 fn spawn_never_records_a_worker_as_orchestrator() {
     let p = Project::new("orchestrator");
@@ -188,39 +187,35 @@ fn a_respawn_between_pane_locate_and_typing_is_refused_without_typing() {
     perms.set_mode(0o755);
     fs::set_permissions(&real, perms).unwrap();
     let typed = p.dir.join("pane-typed");
+    // Until something is typed, every locate of the lead's pane is followed by
+    // a respawn, on the server the locate asked (`-L SOCKET list-panes ...`).
     let wrapper = format!(
-        r#"#!/usr/bin/env python3
-import subprocess, sys
-REAL = {real:?}
-TYPED = {typed:?}
-args = sys.argv[1:]
-def target_of(argv):
-    for i, a in enumerate(argv):
-        if a == "-t" and i + 1 < len(argv):
-            return argv[i + 1]
-    return ""
-def session_of(target):
-    t = target[1:] if target.startswith("=") else target
-    return t.split(":")[0]
-is_locate = "list-panes" in args and any("pane_id" in a for a in args) and session_of(target_of(args)) == "mx-lead"
-is_typing = "send-keys" in args or "paste-buffer" in args or "load-buffer" in args
-done = subprocess.run([REAL] + args, capture_output=True)
-if is_typing:
-    open(TYPED, "w").write("1")
-elif is_locate:
-    try:
-        already_typed = open(TYPED).read().strip() == "1"
-    except Exception:
-        already_typed = False
-    if not already_typed:
-        prefix = args[:args.index("list-panes")]
-        subprocess.run([REAL] + prefix + ["respawn-pane", "-k", "-t", "=mx-lead:", "-c", ".", "true"], capture_output=True)
-sys.stdout.buffer.write(done.stdout)
-sys.stderr.buffer.write(done.stderr)
-sys.exit(done.returncode)
+        r#"#!/bin/sh
+listing= typing= pane_id= target= prev=
+for arg in "$@"; do
+  case $arg in
+    list-panes) listing=1 ;;
+    send-keys|paste-buffer|load-buffer) typing=1 ;;
+    *pane_id*) pane_id=1 ;;
+  esac
+  if [ "$prev" = -t ]; then target=$arg; fi
+  prev=$arg
+done
+{real} "$@"
+code=$?
+if [ -n "$typing" ]; then
+  : > {typed}
+elif [ -n "$listing$pane_id" ] && [ ! -e {typed} ]; then
+  case $target in
+    =mx-lead|=mx-lead:*)
+      if [ "$1" = -L ]; then set -- -L "$2"; else set --; fi
+      {real} "$@" respawn-pane -k -t =mx-lead: -c . true >/dev/null 2>&1 ;;
+  esac
+fi
+exit $code
 "#,
-        real = real.display().to_string(),
-        typed = typed.display().to_string(),
+        real = shell_quote(&real.display().to_string()),
+        typed = shell_quote(&typed.display().to_string()),
     );
     let tmux_path = p.dir.join("tmux");
     fs::write(&tmux_path, wrapper).unwrap();
@@ -313,6 +308,9 @@ fn two_senders_to_the_same_pane_are_serialised_not_merged() {
 /// lock error, set `lock_free`, typed anyway and returned `Ok`.
 #[test]
 fn a_send_whose_locks_cannot_be_taken_fails_before_typing() {
+    if running_as_root("a send without its locks") {
+        return;
+    }
     let p = Project::new("send-pane-lock-down");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["spawn", "--name", "lead", "--task", "x"]);
@@ -716,39 +714,17 @@ fn list_json_exposes_the_parent_tree_shape() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
-    let out = Command::new(mx())
-        .args(["worker", "spawn", "--name", "child", "--task", "y"])
-        .current_dir(&p.dir)
-        .env_remove("MX_PARENT")
-        .env_remove("MX_TMUX_SOCKET")
-        .env(
-            "PATH",
-            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
-        )
-        .env("MX_AGENT", "lead")
-        .env("MX_PROJECT", &p.dir)
-        .env("MX_STATE_HOME", p.dir.join("state-home"))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "child", "--task", "y"],
+        &[
+            ("MX_AGENT", "lead"),
+            ("MX_PROJECT", p.dir.to_str().unwrap()),
+        ],
     );
+    assert!(ok, "{err}");
     let (ok, json, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
-    let parsed = Command::new("python3")
-        .args(["-c", "import json,sys; json.load(sys.stdin)"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .and_then(|mut child| {
-            use std::io::Write;
-            child.stdin.as_mut().unwrap().write_all(json.as_bytes())?;
-            child.wait()
-        })
-        .unwrap();
-    assert!(parsed.success(), "invalid JSON: {json}");
+    assert_json_wellformed("worker list --json", &json);
     assert!(json.contains("\"parent\":\"lead\""), "{json}");
     assert!(json.contains("\"depth\":1"), "{json}");
     assert!(json.contains("\"socket\":"), "{json}");
@@ -760,25 +736,14 @@ fn status_done_can_infer_agent_from_environment() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["spawn", "--name", "envagent", "--task", "x"]);
     assert!(ok, "{err}");
-    let out = Command::new(mx())
-        .args(["status", "done"])
-        .current_dir(&p.dir)
-        .env_remove("MX_PARENT")
-        .env_remove("MX_TMUX_SOCKET")
-        .env("MX_AGENT", "envagent")
-        .env("MX_PROJECT", &p.dir)
-        .env("MX_STATE_HOME", p.dir.join("state-home"))
-        .env(
-            "PATH",
-            format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
-        )
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    let (ok, _, err) = p.run_env(
+        &["status", "done"],
+        &[
+            ("MX_AGENT", "envagent"),
+            ("MX_PROJECT", p.dir.to_str().unwrap()),
+        ],
     );
+    assert!(ok, "{err}");
     let (_, out, _) = p.run(&["list", "--json"]);
     assert!(out.contains("\"status\":\"done\""));
 }
@@ -819,26 +784,15 @@ fn deleting_a_parent_deletes_its_children() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "lead", "--task", "x"]);
     assert!(ok, "{err}");
-    let parent_env = [("MX_AGENT", "lead")];
-    for name in ["child", "grand"] {
-        let mut cmd = Command::new(mx());
-        cmd.args(["worker", "spawn", "--name", name, "--task", "x"])
-            .current_dir(&p.dir)
-            .env_remove("MX_TMUX_SOCKET")
-            .env(
-                "PATH",
-                format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
-            )
-            .env("MX_PROJECT", &p.dir)
-            .env("MX_STATE_HOME", p.dir.join("state-home"))
-            .env("MX_AGENT", if name == "child" { "lead" } else { "child" });
-        let _ = &parent_env;
-        let out = cmd.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+    for (name, parent) in [("child", "lead"), ("grand", "child")] {
+        let (ok, _, err) = p.run_env(
+            &["worker", "spawn", "--name", name, "--task", "x"],
+            &[
+                ("MX_AGENT", parent),
+                ("MX_PROJECT", p.dir.to_str().unwrap()),
+            ],
         );
+        assert!(ok, "{err}");
     }
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert_ne!(json, "");
@@ -2303,20 +2257,9 @@ fn wait_unblocks_when_a_pending_worker_is_denied() {
     let dir = p.dir.clone();
     let handle = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        let path = format!(
-            "{}:{}",
-            dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut command = Command::new(mx());
-        command
-            .args(["worker", "deny", "migrate"])
-            .current_dir(&dir)
-            .env("PATH", &path);
-        scrub_worker_env(&mut command);
-        command.env("MX_STATE_HOME", dir.join("state-home"));
-        command.env("HOME", dir.join("test-home"));
-        let out = command.output().unwrap();
+        let out = mx_command(&dir, &["worker", "deny", "migrate"])
+            .output()
+            .unwrap();
         assert!(out.status.success(), "deny failed in helper thread");
     });
     let started = std::time::Instant::now();
@@ -2352,17 +2295,7 @@ fn wait_unblocks_when_a_pending_worker_is_approved_and_finishes() {
     let dir = p.dir.clone();
     let handle = std::thread::spawn(move || {
         let run_mx = |args: &[&str]| {
-            let path = format!(
-                "{}:{}",
-                dir.display(),
-                std::env::var("PATH").unwrap_or_default()
-            );
-            let mut command = Command::new(mx());
-            command.args(args).current_dir(&dir).env("PATH", &path);
-            scrub_worker_env(&mut command);
-            command.env("MX_STATE_HOME", dir.join("state-home"));
-            command.env("HOME", dir.join("test-home"));
-            let out = command.output().unwrap();
+            let out = mx_command(&dir, args).output().unwrap();
             assert!(
                 out.status.success(),
                 "helper {args:?} failed: {}",
@@ -3660,43 +3593,45 @@ prompt = "{task}"
     assert!(out.contains("main running ("), "{out}");
 
     // --- T5: a read-only caller's send is refused honestly -------------------
-    // `.mx` read-only to the caller: the registry lock (in `.mx`) cannot be
-    // taken, so the send fails before typing instead of the old lock-free
-    // fallback that typed anyway, returned `Ok` on a snapshot and queued its
-    // log line beside the caller's own OUTBOX (`sandbox/sender/MESSAGES.jsonl`).
-    // No keystroke reaches the pane and no maildrop line claims a delivery.
-    let state = state_dir(&p.dir);
-    let workers = state.join("workers");
-    // The lock file already exists (an earlier spawn created it) and is itself
-    // writable, so opening it would succeed whatever the directory mode says.
-    // Remove it while `.mx` is still writable, then lock creation fails.
-    let _ = fs::remove_file(state.join("workers.lock"));
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
-    fs::set_permissions(&workers, fs::Permissions::from_mode(0o555)).unwrap();
-    // The read-only send targets `live`: neither lock can be created under
-    // the read-only state dir, so it must refuse before typing anything.
-    let sender_env = [("MX_AGENT", "sender")];
-    let (ok, _, err) = p.run_env(
-        &["worker", "send", "live", "queued while read-only"],
-        &sender_env,
-    );
-    fs::set_permissions(&workers, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(
-        !ok,
-        "a read-only send must fail honestly instead of a lock-free Ok"
-    );
-    assert!(err.contains("lock"), "{err}");
-    assert!(
-        !p.logged()
-            .lines()
-            .any(|l| l.starts_with("send-keys") && l.contains("queued while read-only")),
-        "the read-only send reached the pane without its locks: {}",
-        p.logged()
-    );
-    let maildrop = p.dir.join("sandbox/sender/MESSAGES.jsonl");
-    let queued = fs::read_to_string(&maildrop).unwrap_or_default();
-    assert!(!queued.contains("queued while read-only"), "{queued}");
+    if !running_as_root("the read-only send") {
+        // `.mx` read-only to the caller: the registry lock (in `.mx`) cannot be
+        // taken, so the send fails before typing instead of the old lock-free
+        // fallback that typed anyway, returned `Ok` on a snapshot and queued its
+        // log line beside the caller's own OUTBOX (`sandbox/sender/MESSAGES.jsonl`).
+        // No keystroke reaches the pane and no maildrop line claims a delivery.
+        let state = state_dir(&p.dir);
+        let workers = state.join("workers");
+        // The lock file already exists (an earlier spawn created it) and is itself
+        // writable, so opening it would succeed whatever the directory mode says.
+        // Remove it while `.mx` is still writable, then lock creation fails.
+        let _ = fs::remove_file(state.join("workers.lock"));
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&workers, fs::Permissions::from_mode(0o555)).unwrap();
+        // The read-only send targets `live`: neither lock can be created under
+        // the read-only state dir, so it must refuse before typing anything.
+        let sender_env = [("MX_AGENT", "sender")];
+        let (ok, _, err) = p.run_env(
+            &["worker", "send", "live", "queued while read-only"],
+            &sender_env,
+        );
+        fs::set_permissions(&workers, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !ok,
+            "a read-only send must fail honestly instead of a lock-free Ok"
+        );
+        assert!(err.contains("lock"), "{err}");
+        assert!(
+            !p.logged()
+                .lines()
+                .any(|l| l.starts_with("send-keys") && l.contains("queued while read-only")),
+            "the read-only send reached the pane without its locks: {}",
+            p.logged()
+        );
+        let maildrop = p.dir.join("sandbox/sender/MESSAGES.jsonl");
+        let queued = fs::read_to_string(&maildrop).unwrap_or_default();
+        assert!(!queued.contains("queued while read-only"), "{queued}");
+    }
 
     // --- kill: the session is closed and the record marked killed -----------
     let (ok, _, err) = p.run(&["worker", "kill", "main"]);
@@ -4405,27 +4340,6 @@ fn tst02_wait_on_a_denied_worker_finishes_promptly() {
     assert!(out.contains("pending: none"), "{out}");
 }
 
-/// Spawn `mx` as a child (the `wait` under test) with the same scrubbed
-/// environment `Project::run_env` builds, without blocking on it.
-fn tst02_spawn_wait(p: &Project, args: &[&str]) -> std::process::Child {
-    let path = format!(
-        "{}:{}",
-        p.dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut command = Command::new(mx());
-    command.args(args).current_dir(&p.dir).env("PATH", path);
-    scrub_worker_env(&mut command);
-    command.env("MX_STATE_HOME", p.dir.join("state-home"));
-    command.env("HOME", p.dir.join("test-home"));
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap()
-}
-
 /// TST-02c — `wait` on a `pending` (approval) worker must not return
 /// early: it stays blocked while the request awaits a decision, then
 /// unblocks when an approve lands mid-wait. The final report must not
@@ -4457,7 +4371,7 @@ fn tst02_wait_on_pending_blocks_until_mid_wait_approval() {
     // wait loop must reach the pending logic, not a fake transport error.
     fs::write(p.dir.join("sessions"), "").unwrap();
 
-    let mut child = tst02_spawn_wait(&p, &["worker", "wait", "waitpending", "--timeout", "20"]);
+    let mut child = p.start(&["worker", "wait", "waitpending", "--timeout", "20"]);
     // Give the wait several ticks: a correct wait is still blocked on the
     // undecided request; today's wait has already exited by now.
     std::thread::sleep(std::time::Duration::from_secs(2));

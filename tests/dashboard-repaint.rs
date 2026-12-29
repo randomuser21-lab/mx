@@ -4,10 +4,10 @@
 
 mod common;
 
-use common::{mx, scrub_worker_env, shell_quote, write_record, Project};
+use common::{isolated_command, mx, shell_quote, write_record, Project};
 use std::fmt::Write as _;
 use std::fs;
-use std::process::Command;
+use std::path::Path;
 
 #[test]
 fn returning_from_a_worker_repaints_every_row() {
@@ -49,22 +49,9 @@ fn returning_from_a_worker_repaints_every_row() {
         shell_quote(&mx().display().to_string()),
         shell_quote(&typescript.display().to_string())
     );
-    let mut command = Command::new("sh");
-    command
-        .args(["-c", &script])
-        .current_dir(&p.dir)
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                p.dir.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
-        .env("HOME", p.dir.join("test-home"))
-        .env("MX_STATE_HOME", p.dir.join("state-home"));
-    scrub_worker_env(&mut command);
-    let status = command.status().unwrap();
+    let status = isolated_command(Path::new("sh"), &p.dir, &["-c", &script])
+        .status()
+        .unwrap();
     assert!(status.success(), "the dashboard must exit cleanly on q");
 
     let output = fs::read_to_string(&typescript).unwrap();
