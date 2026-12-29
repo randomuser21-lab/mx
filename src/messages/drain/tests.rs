@@ -483,3 +483,71 @@ fn publishing_refuses_a_symlinked_queue_and_keeps_the_claim() {
         "the planted symlink is left exactly as found"
     );
 }
+
+/// The worker can write the directory the drain works in. With a predictable
+/// requeue name it could plant a link there and have the host write a message
+/// of its choosing into any file outside the sandbox.
+#[test]
+fn a_planted_requeue_link_is_never_written_through() {
+    let root = temp_root("maildrop-planted-requeue");
+    let child = worker_in(&root, "child");
+    let path = maildrop_path(&child);
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    let victim = root.join("bashrc");
+    fs::write(&victim, "mine\n").unwrap();
+    let claim = format!(".MESSAGES.jsonl.draining-{}-0", std::process::id());
+    std::os::unix::fs::symlink(&victim, dir.join(format!(".{claim}.requeue"))).unwrap();
+    // A line for a recipient outside this slice is requeued, so it is written.
+    let queued = format!("{}\n", line("lead", "child", "payload"));
+    fs::write(&path, &queued).unwrap();
+
+    assert_eq!(
+        drain_maildrops(&root, std::slice::from_ref(&child), false),
+        0
+    );
+
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "mine\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), queued);
+}
+
+#[test]
+fn a_queue_behind_a_symlinked_sandbox_directory_is_left_alone() {
+    let root = temp_root("maildrop-symlinked-dir");
+    let child = worker_in(&root, "child");
+    let lead = worker_in(&root, "lead");
+    let path = maildrop_path(&child);
+    let dir = path.parent().unwrap();
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir).unwrap();
+    fs::write(&path, format!("{}\n", line("lead", "child", "hi"))).unwrap();
+
+    assert_eq!(drain_maildrops(&root, &[child, lead], true), 0);
+
+    let names: Vec<_> = fs::read_dir(&elsewhere)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(names, ["MESSAGES.jsonl"], "nothing moved or created there");
+}
+
+/// A record that does not parse, even for one pass, is missing from the listing
+/// but not gone: its messages must not be dropped as undeliverable.
+#[test]
+fn a_line_for_a_recipient_with_an_unreadable_record_is_not_dropped() {
+    let root = temp_root("maildrop-unreadable-record");
+    let child = worker_in(&root, "child");
+    let path = maildrop_path(&child);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let record = registry::workers_dir(&root).join(format!("{}.json", registry::file_stem("lead")));
+    fs::write(&record, "{\"name\":").unwrap();
+    fs::write(&path, format!("{}\n", line("lead", "child", "kept"))).unwrap();
+
+    assert_eq!(drain_maildrops(&root, &[child], true), 1);
+
+    let log = fs::read_to_string(log_path(&root, "lead")).unwrap();
+    assert!(log.contains("\"kept\""), "{log}");
+}

@@ -55,7 +55,7 @@ pub(crate) fn append_line(worker: &Worker, line: &str) -> Result<PathBuf, String
 /// happily creates the missing leaf through an existing symlinked parent, so a
 /// check that only ran afterwards left a real directory outside the sandbox
 /// behind on top of the refusal.
-fn refuse_symlinked_sandbox_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn refuse_symlinked_sandbox_dir(path: &Path) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };

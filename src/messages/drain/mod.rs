@@ -5,18 +5,20 @@
 //! recipient's log and removes the queue. The queue is worker-controlled, so the
 //! sender is taken from the record that owns the queue, never from the line.
 
+use crate::inbox::refuse_symlinked_sandbox_dir;
 use crate::messages::append::append_to;
-use crate::messages::paths::maildrop_path_into;
+use crate::messages::paths::{maildrop_path_into, MAILDROP_FILE};
 use crate::messages::reclaim::{
     publish_claim, reclaim_stale_draining, skip_to_newline, warn_once_loss, MAILDROP_MAX,
 };
 use crate::messages::route::{route, warn_once, Routed};
 use crate::registry::{self, Worker};
-use crate::util::display_safe;
+use crate::util::{display_safe, random_id, O_NOFOLLOW, O_NONBLOCK};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, Write};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 /// Bytes one drain pass reads from a queue before re-streaming the rest.
@@ -69,6 +71,8 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
     // needs the path for the existence check, so the pass allocates no fresh
     // `PathBuf` per worker.
     let mut path = PathBuf::new();
+    // Resolved on the first line for an unlisted recipient.
+    let mut records: Option<PathBuf> = None;
     for (index, worker) in workers.iter().enumerate() {
         maildrop_path_into(worker, &mut path);
         // The queue is checked before the lock: an empty queue is the steady
@@ -87,7 +91,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             // `stat` of the sandbox directory and only when that directory
             // changed (see `reclaim_when_dir_changed`).
             if let Some(dir) = path.parent() {
-                reclaim_when_dir_changed(root, dir);
+                reclaim_when_dir_changed(root, dir, workers.len());
             }
             // A reclaim may just have published the claim at the queue path:
             // fall through and deliver it in this pass rather than waiting for
@@ -128,6 +132,19 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             );
             continue;
         }
+        // Every file below is created or renamed beside the queue, so a
+        // directory link would move those writes out of the sandbox.
+        if let Err(why) = refuse_symlinked_sandbox_dir(&path) {
+            warn_once_loss(
+                &path,
+                "sandbox-symlink",
+                &format!(
+                    "queue {} is left in place undelivered: {why}",
+                    display_safe(&path.display().to_string(), false)
+                ),
+            );
+            continue;
+        }
         // A crash mid-drain leaves the claimed `.<queue>.draining-<pid>-<idx>`
         // file behind with no live owner; the lines in it would never be
         // delivered. Under the lock no other drainer is live, so reclaim any
@@ -135,7 +152,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         // skipped unless the sandbox directory changed since the last one, so a
         // live queue does not buy a `read_dir` per worker per pass either.
         if let Some(dir) = path.parent() {
-            reclaim_when_dir_changed(root, dir);
+            reclaim_when_dir_changed(root, dir, workers.len());
         }
         // Re-stat: the reclaim above may have just folded a stale claim into
         // this queue, and the length decides whether it is deliverable. The
@@ -197,7 +214,12 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
             );
             continue;
         }
-        let Ok(mut file) = fs::File::open(&claimed) else {
+        // The worker can still swap the claim for a link or a FIFO.
+        let Ok(mut file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(&claimed)
+        else {
             let _ = keep_undelivered(&claimed, &path);
             warn_once(
                 &path,
@@ -246,13 +268,20 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         // the completed temp file keeps a partial file from ever appearing
         // at `path` for a later reclaim to fold back in and duplicate. A fully delivered batch
         // leaves the temp file empty, so no empty `MESSAGES.jsonl` is created.
-        let requeue_tmp = claimed.with_file_name(format!(
-            ".{}.requeue",
-            claimed
-                .file_name()
-                .map_or_default(|n| n.to_string_lossy().into_owned())
+        //
+        // The worker can write this directory: `create_new` refuses a link
+        // planted at the name, and the random part keeps both a planted file
+        // and the leftover of a killed drain from ever being in the way.
+        let requeue_tmp = path.with_file_name(format!(
+            ".{MAILDROP_FILE}.requeue-{}-{}",
+            std::process::id(),
+            random_id()
         ));
-        let Ok(mut requeue_file) = fs::File::create(&requeue_tmp) else {
+        let Ok(mut requeue_file) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&requeue_tmp)
+        else {
             // Without a temp file the batch cannot be requeued safely: put
             // the untouched claim back and leave it for the next pass.
             let _ = keep_undelivered(&claimed, &path);
@@ -352,7 +381,15 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
                 let Routed { to, text } = routed;
                 let known =
                     known.get_or_insert_with(|| workers.iter().map(|w| w.name.as_ref()).collect());
-                let is_known = known.contains(to.as_str());
+                // The list was read before the lock, and leaves out a record
+                // that did not parse: only a record file that is really gone
+                // makes the line undeliverable.
+                let is_known = known.contains(to.as_str())
+                    || (whole_registry
+                        && registry::may_have_record(
+                            records.get_or_insert_with(|| registry::workers_dir(root)),
+                            &registry::file_stem(&to),
+                        ));
                 if !is_known && whole_registry {
                     dropped += 1;
                 } else if !is_known {
@@ -440,6 +477,19 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         {
             requeued = false;
         }
+        if !requeued && delivered_here > 0 {
+            // The recovery below publishes the lines streamed so far and drops
+            // the claim, so everything after them is gone: putting the claim
+            // back would deliver its first lines twice.
+            warn_once_loss(
+                &path,
+                "requeue-incomplete",
+                &format!(
+                    "could not save every undelivered line of `{}` (is the disk full?); the last ones are lost",
+                    display_safe(&path.display().to_string(), false)
+                ),
+            );
+        }
         // Publish the requeue only once the whole batch is confirmed good. An
         // empty temp file means every line was delivered: drop it and the claim
         // without creating an empty `MESSAGES.jsonl`, leaving any queue a
@@ -504,16 +554,28 @@ fn requeue_unterminated(file: &mut fs::File, ok: &mut bool, bytes: &[u8]) {
     requeue_bytes(file, ok, b"\n");
 }
 
-/// Identity of a sandbox directory: `(dev, ino, mtime_nsec)`.
-type DirStamp = (u64, u64, i64);
+/// Identity of a sandbox directory: `(dev, ino, ctime, ctime_nsec)`.
+///
+/// `ctime` moves with every change `mtime` sees, plus a `chmod` that makes a
+/// refused reclaim possible again, and a worker cannot set it back.
+type DirStamp = (u64, u64, i64, i64);
+
+/// The stamp of `dir`, or `None` when it is not a real directory: nothing to
+/// walk there, and a planted entry is left exactly as found.
+fn dir_stamp(dir: &Path) -> Option<DirStamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::symlink_metadata(dir).ok()?;
+    meta.is_dir()
+        .then(|| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+}
 
 // Sandbox directories already walked for stale claims, with the identity each
 // had when it was walked.
 //
 // A drain pass runs over every worker every 2 s on the dashboard path, where a
 // `read_dir` per worker per pass is what this memo exists to avoid. A
-// directory's mtime moves exactly when an entry is created, renamed or removed
-// in it, and a claim only ever appears through a rename, so a claim cannot be
+// directory's ctime moves when an entry is created, renamed or removed in it,
+// and a claim only ever appears through a rename, so a claim cannot be
 // invisible to a pass that compares the identity.
 thread_local! {
     static RECLAIMED_DIRS: RefCell<HashMap<PathBuf, DirStamp>> = RefCell::new(HashMap::new());
@@ -523,39 +585,21 @@ thread_local! {
 /// it changed since the last walk here.
 ///
 /// One `stat` per worker per pass is the whole budget: the walk and the
-/// registry lock are paid for only when the directory's identity moved. The
-/// identity is stored before the walk, so a walk that itself moves the
-/// directory (it publishes a claim back) only costs one more walk on the next
-/// pass - harmless - while a claim created after the stamp is always seen.
-fn reclaim_when_dir_changed(root: &Path, dir: &Path) {
-    const SEEN_MAX: usize = 1024;
-    use std::os::unix::fs::MetadataExt as _;
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        // No sandbox directory, so no claim can live there. Nothing is
-        // remembered, so a later `mkdir` is a change the next pass sees.
+/// registry lock are paid for only when the directory's identity moved.
+///
+/// The identity is taken under the lock and before the walk, so a change made
+/// by another drain or by the walk itself costs one more walk and is never
+/// missed. It is remembered only once it is a few seconds old: a filesystem
+/// with coarse timestamps gives two changes in the same tick the same stamp.
+fn reclaim_when_dir_changed(root: &Path, dir: &Path, workers: usize) {
+    const SEEN_MIN: usize = 1024;
+    const COARSEST_TICK_SECS: i64 = 2;
+    // No sandbox directory, so no claim can live there. Nothing is remembered,
+    // so a later `mkdir` is a change the next pass sees.
+    let Some(stamp) = dir_stamp(dir) else {
         return;
     };
-    if !meta.is_dir() {
-        // A planted non-directory holds no claim and a walk would only fail;
-        // leave it exactly as found.
-        return;
-    }
-    let stamp: DirStamp = (meta.dev(), meta.ino(), meta.mtime_nsec());
-    let changed = RECLAIMED_DIRS.with(|seen| {
-        let mut seen = seen.borrow_mut();
-        if seen.get(dir) == Some(&stamp) {
-            return false;
-        }
-        // Bound the memo like `LOSS_WARNED`: a long-lived dashboard over many
-        // workers must not grow it forever. Clearing wholesale only costs one
-        // extra walk per live directory.
-        if seen.len() >= SEEN_MAX {
-            seen.clear();
-        }
-        seen.insert(dir.to_path_buf(), stamp);
-        true
-    });
-    if !changed {
+    if RECLAIMED_DIRS.with(|seen| seen.borrow().get(dir) == Some(&stamp)) {
         return;
     }
     // The same lock discipline as the drain itself: under the registry lock no
@@ -565,7 +609,27 @@ fn reclaim_when_dir_changed(root: &Path, dir: &Path) {
     let Ok(_lock) = registry::lock(root) else {
         return;
     };
-    reclaim_stale_draining(dir);
+    if refuse_symlinked_sandbox_dir(&dir.join(MAILDROP_FILE)).is_err() {
+        return;
+    }
+    let Some(stamp) = dir_stamp(dir) else {
+        return;
+    };
+    let settled = reclaim_stale_draining(dir);
+    let now = i64::try_from(crate::util::now_secs()).unwrap_or(i64::MAX);
+    if !settled || now.saturating_sub(stamp.2) <= COARSEST_TICK_SECS {
+        return;
+    }
+    RECLAIMED_DIRS.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        // Bound the memo like `LOSS_WARNED`: a long-lived dashboard must not
+        // grow it forever. The bound follows the registry, or a pass over more
+        // directories than it holds would clear it every time and walk them all.
+        if seen.len() >= SEEN_MIN.max(workers.saturating_mul(2)) {
+            seen.clear();
+        }
+        seen.insert(dir.to_path_buf(), stamp);
+    });
 }
 
 /// Publish a claimed batch back at the queue path, before any queue a

@@ -113,6 +113,11 @@ fn is_claim_staging(file_name: &str) -> bool {
     file_name.starts_with('.') && file_name.contains(".status.claiming-")
 }
 
+/// Whether a claim taken at `claimed_at` is too old for a live merge to own.
+pub(super) fn claim_is_abandoned(claimed_at: i64, now: u64) -> bool {
+    u64::try_from(claimed_at).is_ok_and(|at| now.saturating_sub(at) > 60)
+}
+
 /// Claim one channel file by renaming it to a staging name unique to this
 /// pass: the rename is the atomic take, so a report written afterwards —
 /// through any protocol — lands on a fresh channel file and survives for
@@ -239,11 +244,11 @@ pub(crate) fn merge_status_channels_into(
         if path.extension().and_then(|x| x.to_str()) == Some("status") {
             sources.push(path);
         } else if is_claim_staging(file_name) {
+            // `ctime`, not `mtime`: the claiming rename sets it, while the
+            // mtime is when the report was written, which can be long before a
+            // live merge claimed it.
             let stale = fs::symlink_metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age.as_secs() > 60);
+                .is_ok_and(|m| claim_is_abandoned(m.ctime(), now_secs()));
             if stale {
                 sources.push(path);
             }

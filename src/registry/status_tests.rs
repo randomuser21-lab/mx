@@ -1,3 +1,4 @@
+use super::status::claim_is_abandoned;
 use super::*;
 use crate::util::project_state_dir;
 use std::fs;
@@ -84,10 +85,10 @@ fn a_renamed_record_still_receives_its_status() {
 
 /// RG-03 deterministic interleave of the old read -> unlink race: a
 /// report is claimed (renamed to staging), then a *newer* report is
-/// written to the channel path, then the merge runs. The claimed report
-/// must be judged as the stale one it is and the newer channel report
-/// applied — with the old read-then-unlink protocol the newer report
-/// would have been deleted unread by the first pass.
+/// written to the channel path, then the merge runs. The newer channel
+/// report is applied — with the old read-then-unlink protocol it would have
+/// been deleted unread by the first pass — and the claim stays with the live
+/// merge that just took it, however old the report inside is.
 #[test]
 fn a_report_written_after_the_claim_rename_survives_the_merge() {
     let root = crate::util::TempRoot::new("status-claim-race");
@@ -102,8 +103,7 @@ fn a_report_written_after_the_claim_rename_survives_the_merge() {
     let channel = status_channel(&root, "alpha");
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     // Report A (waiting @100) is written, then claimed by rename exactly
-    // as the merge claims it, and the claim is aged past the reclaim bar
-    // so this pass adopts it as a crashed pass's staging file.
+    // as the merge claims it. The report is old, the claim is not.
     fs::write(&channel, "waiting\n100\n").unwrap();
     let staging = channel.with_file_name(format!(
         ".{}.claiming-{}-0-test",
@@ -123,18 +123,18 @@ fn a_report_written_after_the_claim_rename_survives_the_merge() {
 
     let mut workers = vec![record("alpha")];
     let applied = merge_status_channels_into(&root, &mut workers, true);
-    assert!((1..=2).contains(&applied), "applied {applied}");
+    assert_eq!(applied, 1);
     assert_eq!(&*workers[0].status, "done");
     assert_eq!(workers[0].updated, 200);
-    assert!(!channel.exists(), "both reports consumed");
-    let leftovers: Vec<_> = fs::read_dir(channel.parent().unwrap())
-        .unwrap()
-        .filter_map(std::result::Result::ok)
-        .collect();
-    assert!(
-        leftovers.is_empty(),
-        "no staging left behind: {leftovers:?}"
-    );
+    assert!(!channel.exists(), "the newer report is consumed");
+    assert!(staging.exists(), "a live merge's claim must not be taken");
+}
+
+#[test]
+fn a_claim_is_abandoned_a_minute_after_it_was_taken() {
+    assert!(!claim_is_abandoned(1000, 1060));
+    assert!(claim_is_abandoned(1000, 1061));
+    assert!(!claim_is_abandoned(1000, 900));
 }
 
 /// RG-03 under a real concurrent writer: reports published by atomic

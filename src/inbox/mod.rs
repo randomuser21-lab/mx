@@ -47,7 +47,7 @@ pub(crate) use path::{has_outbox, outbox_path};
 pub(crate) use read::PendingRead;
 pub(crate) use result::ResultHead;
 
-pub(crate) use append::{append_line_path, rotate_past};
+pub(crate) use append::{append_line_path, refuse_symlinked_sandbox_dir, rotate_past};
 pub(crate) use line::MAX_ARTIFACT;
 pub(crate) use path::outbox_path_into_buf;
 pub(crate) use read::{read_channel_pending, read_pending_for_reader};
