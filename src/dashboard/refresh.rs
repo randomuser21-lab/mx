@@ -5,7 +5,7 @@
 //! here rather than on the draw loop; the loop keeps drawing whatever it
 //! already has until an answer arrives.
 
-use super::{refresh_statuses, LoopState};
+use super::LoopState;
 use crate::config::Config;
 use crate::inbox::ResultHead;
 use crate::log;
@@ -13,6 +13,7 @@ use crate::registry;
 use crate::registry::result::{last_result, written_since, Stamp};
 use crate::tui::{self, App};
 use crate::util::now_secs;
+use crate::worker::refresh_statuses;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -93,10 +94,10 @@ fn drop_replaced_heads(
 }
 
 /// How long a refresh pass may stay in flight before the watchdog
-/// (DB-01) declares it wedged, logs it, and relaunches a pass. A pass is
-/// tens of milliseconds of scan plus one tmux sweep; ten seconds is two
-/// orders of magnitude past a healthy pass and still short enough that a
-/// wedged thread does not freeze the list for a whole idle period.
+/// (DB-01) says that the list is stale. It cannot do more: a thread stuck in a
+/// call cannot be stopped, a second one beside it would run the same call, and
+/// every tmux call has a timeout of its own, so the pass does end. Ten seconds
+/// is far past a healthy pass.
 const REFRESH_WATCHDOG: Duration = Duration::from_secs(10);
 
 /// Minimum gap between two respawns of a dead refresh thread (DB-02). A
@@ -255,13 +256,11 @@ fn spawn_helper(
     // and parsing them again. The channel is bounded and drained with
     // `try_send`: a stale list is worthless, never a reason to block the UI.
     //
-    // The cost is resident memory, and measured: between two refreshes two
-    // full record lists are alive, which at 2000 workers is about 1 MB of
-    // struct bytes, plus the 192 kB stat memo it feeds in registry.rs. The
-    // memo and the boxed record text saved more than the second list costs:
-    // measured against a dashboard without any of it (main), this one sits
-    // 0.5-1.2 MB lower at 1000 and 2000 records despite the extra list. What
-    // it buys is a steady-state pass that parses zero records.
+    // The list that comes back is the one the dashboard drew before the last
+    // answer, so it is always a pass old. The cost is that two full record
+    // lists are resident between two refreshes, next to the stat memo in
+    // registry/snapshot.rs. What it buys is that a pass opens only the record
+    // files that changed.
     let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<registry::Listing>(1);
     let (result_tx, result_rx) = std::sync::mpsc::channel::<Outcome>();
     let handle = std::thread::spawn(move || {
@@ -318,12 +317,9 @@ fn spawn_helper(
             if result_tx.send(Outcome::Pass(outcome)).is_err() {
                 break;
             }
-            // No coalescing drain of `request_rx` here (DB-01): the old
-            // post-send loop discarded queued requests, and a discarded
-            // request could be the watchdog's relaunch. The UI is
-            // single-flight, so at most a handful of `Pass` messages can
-            // queue; each one runs a pass and answers in order, and the
-            // drain on the UI side applies them in order.
+            // No coalescing drain of `request_rx` here (DB-01): the UI is
+            // single-flight, so a discarded request would leave it waiting
+            // for an answer that never comes.
         }
     });
     (request_tx, recycle_tx, result_rx, handle)
@@ -446,8 +442,8 @@ impl RefreshThread {
     /// stopped: log it once, clear `refreshing`, and respawn once subject
     /// to the cooldown (DB-02) so the list does not stay frozen until mx
     /// itself is restarted. Afterwards, if a pass has been in flight past
-    /// the watchdog bound, clear the gate and backdate the refresh timer
-    /// so `maybe_request` relaunches a pass on this same tick (DB-01).
+    /// the watchdog bound, say once that the list is stale (DB-01); the gate
+    /// stays closed, and the pass opens it when it answers.
     pub(super) fn drain(&self, app: &mut App, tick: &mut LoopState) {
         {
             let mut inner = self.lock_inner();
@@ -580,32 +576,24 @@ impl RefreshThread {
                 }
             }
         }
-        // Watchdog (DB-01): a pass in flight past the bound is relaunched.
         // Checked after the drain, so an outcome that arrived just past the
         // bound clears `refreshing` first and never trips it spuriously.
         let overdue = {
             let mut inner = self.lock_inner();
             let due = watchdog_due(tick.refreshing, inner.refreshing_since, Instant::now());
             if due {
+                // Once per pass.
                 inner.refreshing_since = None;
             }
             due
         };
         if overdue {
-            if !tick.refresh_failed_logged {
-                log::error(
-                    "dashboard refresh",
-                    "refresh pass exceeded its time bound; relaunching",
-                );
-                tick.refresh_failed_logged = true;
-            }
-            tick.refreshing = false;
-            // Backdate by one period so `maybe_request` on this tick passes
-            // its elapsed gate and relaunches at once, instead of waiting
-            // out another (possibly backed-off idle) period.
-            tick.last_refresh = Instant::now()
-                .checked_sub(tick.refresh_period())
-                .unwrap_or_else(Instant::now);
+            let text = format!(
+                "no refresh for {}s: the list may be stale",
+                REFRESH_WATCHDOG.as_secs()
+            );
+            log::error("dashboard refresh", &text);
+            app.toast = Some((text, now_secs()));
             tick.dirty = true;
         }
     }
