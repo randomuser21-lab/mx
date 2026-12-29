@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::registry;
 use crate::registry::events::{self, Event, Position};
 use crate::util::display_safe;
-use crate::worker;
+use crate::worker::{self, PaneCheck};
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -61,11 +61,19 @@ pub(crate) fn cmd_watch(root: &Path, cfg: &Config, args: &[String]) -> Result<i3
     let mut start = Some(position.seq);
 
     let mut prev: Option<registry::Listing> = None;
+    let mut idle_ticks: u32 = 0;
     loop {
         let registry::Listing {
             pass, mut workers, ..
         } = registry::list_snapshot(root, prev.take())?;
-        let _ = worker::refresh_statuses_full(root, Some(cfg), &mut workers, true);
+        let check = |w: &registry::Worker| {
+            if names.is_empty() || names.iter().any(|n| **n == *w.name) {
+                PaneCheck::Turns
+            } else {
+                PaneCheck::Skip
+            }
+        };
+        let _ = worker::refresh_statuses_checking(root, Some(cfg), &mut workers, true, &check);
 
         let batch = events::read_since(root, &mut position);
         if let Some(from) = start.take() {
@@ -74,7 +82,10 @@ pub(crate) fn cmd_watch(root: &Path, cfg: &Config, args: &[String]) -> Result<i3
                 crate::log::warning("watch", &note);
             }
         }
-        if !batch.is_empty() {
+        if batch.is_empty() {
+            idle_ticks = idle_ticks.saturating_add(1);
+        } else {
+            idle_ticks = 0;
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
             for event in batch {
@@ -98,8 +109,19 @@ pub(crate) fn cmd_watch(root: &Path, cfg: &Config, args: &[String]) -> Result<i3
             steady: false,
             workers,
         });
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(pause(idle_ticks));
     }
+}
+
+/// The pause after `idle_ticks` looks in a row that found no event. Each look
+/// is a registry pass and a tmux fork, so a quiet project is looked at less
+/// often, but never later than a second after an event.
+fn pause(idle_ticks: u32) -> Duration {
+    Duration::from_millis(match idle_ticks {
+        0..=4 => 300,
+        5..=9 => 600,
+        _ => 1000,
+    })
 }
 
 /// Refuse a name nobody has: such a watch would stay silent for ever. A worker

@@ -153,6 +153,40 @@ fn a_list_older_than_the_parse_does_not_revive_a_stale_record() {
     assert_eq!(after.workers[0].status, "done".into());
 }
 
+/// The dashboard draws one list while the next is built, so a pass is handed
+/// the list before the last one. That must not cost a parse per record.
+#[test]
+fn the_dashboard_handoff_parses_only_what_changed() {
+    let root = TempRoot::new("reghandoff");
+    ensure_state(&root).unwrap();
+    for name in ["alpha", "beta", "gamma"] {
+        save(&root, &sample(name, 1)).unwrap();
+    }
+    let mut shown: Option<Listing> = None;
+    let mut handed: Option<Listing> = None;
+    let mut pass = || {
+        let before = super::snapshot::PARSES.get();
+        let listing = list_snapshot(&root, handed.take()).unwrap();
+        assert_eq!(listing.workers.len(), 3);
+        let beta = listing.workers.iter().find(|w| &*w.name == "beta").unwrap();
+        let status = beta.status.to_string();
+        handed = shown.replace(listing);
+        (super::snapshot::PARSES.get() - before, status)
+    };
+    let running = |parses| (parses, "running".to_string());
+    assert_eq!(pass(), running(3));
+    for _ in 0..4 {
+        assert_eq!(pass(), running(0));
+    }
+    let mut done = sample("beta", 2);
+    done.status = "done".into();
+    save(&root, &done).unwrap();
+    assert_eq!(pass(), (1, "done".to_string()));
+    for _ in 0..4 {
+        assert_eq!(pass(), (0, "done".to_string()));
+    }
+}
+
 #[test]
 fn a_filtered_merge_leaves_other_workers_channels_alone() {
     let root = TempRoot::new("regpartial");

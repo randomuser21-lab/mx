@@ -8,7 +8,7 @@ use crate::log;
 use crate::registry;
 use crate::util::{self, human_age, shorten_path};
 use crate::worker;
-use crate::worker::refresh_statuses;
+use crate::worker::refresh_statuses_once;
 use std::io::Write;
 use std::path::Path;
 pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {
@@ -63,7 +63,7 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
     // run() already loaded and validated the config; thread it in instead of
     // loading a second time. A hard config error already aborted before we get
     // here, so the listing always has a valid config to refresh against.
-    let warning = refresh_statuses(root, Some(cfg), &mut workers, false);
+    let warning = refresh_statuses_once(root, Some(cfg), &mut workers, false);
     if let Some(warning) = warning {
         log::warning("status", &warning);
     }
@@ -248,7 +248,7 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
     }
     let mut children = worker::subtree_from(&all, &parent, depth);
     // The same config `list` refreshes against, so both show one status.
-    let warning = refresh_statuses(root, Some(cfg), &mut children, false);
+    let warning = refresh_statuses_once(root, Some(cfg), &mut children, false);
     if let Some(warning) = warning {
         log::warning("status", &warning);
     }

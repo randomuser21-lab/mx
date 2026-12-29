@@ -286,13 +286,14 @@ repaint what did not change.
   keeps drawing the list it already has until then, so a slow tmux server never
   blocks a keystroke. The loop also hands the outgoing worker list back through
   a bounded recycle channel, and the next pass moves every record whose file is
-  unchanged (stat-keyed: mtime nanos plus length) into the new list instead of
-  re-reading and re-parsing it. A steady-state refresh over 1000 idle records
-  parses zero files; only touched or unknown files cost a parse. The helper is
-  supervised: a pass in flight past 10 s is declared wedged, logged, and
-  relaunched at once, and a dead helper is respawned at most once every 5 s
-  (logged once per incident), so a stuck scan degrades to a stale list rather
-  than a frozen dashboard. The price is
+  unchanged (stat-keyed: mtime nanos, length and inode) into the new list
+  instead of re-reading and re-parsing it. That list is always a pass old, so
+  the memo also keeps a copy of what the last pass parsed: a changed record is
+  parsed once, not twice. With 1000 idle records a refresh opens no record file,
+  and one rewritten record costs one open. The helper is watched: after 10 s in
+  one pass the dashboard says that the list may be stale, and the pass goes on
+  (every tmux call has its own timeout). A dead helper is respawned at most once
+  every 5 s (logged once per incident). The price is
   retained memory: the stat memo keys on directory plus file name and costs 96
   bytes per record (192 kB at 2000 workers), and two record lists are resident
   between refreshes. Both are kept small on purpose — a `Worker` is 336 bytes
@@ -318,50 +319,32 @@ repaint what did not change.
   glibc a second malloc arena whose only tenant is the refresh thread's parse
   scratch, so the dashboard calls `util::limit_malloc_arenas` (one arena)
   before that thread exists and `util::release_free_memory` (`malloc_trim`)
-  after a refresh result is applied. Without them the resident set tracks the
-  largest registry ever parsed: with 1000 workers it sat 1.7 MB above the
-  single-threaded figure, and it now sits 2 MB below it.
+  when a pass parsed or dropped a record. Without them the resident set tracks
+  the largest registry ever parsed.
+- **A capture is a fork, so few panes are read.** Each refresh makes one
+  `list-panes -a` per socket. A pane that has been quiet for three minutes is
+  captured once and not again until its activity stamp moves. A busy pane is
+  captured once per 30 s, to find a turn that its provider keeps failing, and
+  only by a process that stays (the dashboard, `wait`, `watch`, a `spawn-team`
+  stream); `wait NAME` and `watch NAME` do it for the named workers only.
+  `list`, `children`, `status` and `capture --json` read quiet panes only. What
+  one refresh saw is kept per thread and per incarnation (`worker::Observed`),
+  not on the worker list.
 
-Numbers worth keeping: with 60 workers the dashboard makes under two tmux calls
-per second (one `list-panes`, one `window_activity`) and has no quadratic term in
-the worker count; `compose` stays flat (~3-4 ms) from 8 to 1000 workers.
-Measured resident set and CPU over a 20 s run, debug build, 150x40 pty, fake
-tmux on `PATH`, same project for both binaries, median of three runs. `main`
-is the dashboard before record recycling; `this tree` adds record recycling,
-the slimmer memo and records, the browse filter,
-the unread badge and the log overlay:
+Numbers worth keeping, counted on a debug build with 1000 live workers that
+wrote recently and a fake tmux on `PATH`:
 
-| workers | main RSS / CPU | this tree RSS / CPU |
-|---:|---:|---:|
-| 60 | 4352 kB / 2.0% | 4400 kB / 2.2% |
-| 1000 | 6500 kB / 6.3% | 6256 kB / 7.1% |
-| 2000 | 8728 kB / 14.8% | 8184 kB / 14.2% |
+| operation | record files opened | `capture-pane` calls |
+|---|---:|---:|
+| `mx worker list` | 1000 | 0 |
+| `mx worker wait NAME`, the whole wait | 1000 | 1 |
+| dashboard, first refresh | 1000 | 1000 |
+| dashboard, a later refresh | 0 | 0 |
+| dashboard, after one record was rewritten | 1 | 0 |
 
-Peak resident set on the same runs: 4352 / 7080 / 10488 kB for main against
-4400 / 6620 / 8764 kB for this tree. CPU percentages swing by several points
-run to run on a debug build; the RSS column does not.
-
-Memory is lower at every size above the smallest, because the memo and the
-boxing removed more than recycling added: 244 kB at 1000 workers and 544 kB at
-2000, with the peak 460 kB and 1.7 MB lower. At 60 workers both figures sit
-within noise of main. CPU lands within a point either way: the recycled list
-skips the parse, but the parse of an idle registry is not what a fake-tmux tick
-spends its time on.
-
-The unread counter is the one part of the refresh that does grow with the
-registry for reasons other than parsing: measured in the test binary at 2000
-idle workers, `Counter::scan` takes 13.1 ms a pass (4000 `stat` calls, nothing
-opened or read, of which the syscalls are ~10 ms and the rest is building two
-paths per worker and looking each name up) and `absorb_feed` takes 2.8 ms on
-the UI thread. Both keep their memo in place instead of rebuilding it: the
-first version of the counter built a fresh 2000-entry map and cloned 2000 names
-every pass, which measured 15.6 ms. On a 2 s cadence the counter is ~0.7% of
-one core, which is most of the CPU difference between the two trees at 2000
-workers — the rest of the refresh path gives that back, and the 544 kB RSS win
-survives it.
-
-With every tmux call delayed 200 ms, a keystroke still repaints within ~700 ms;
-the previous dashboard produced no frame at all within 6 s.
+A capture of a busy pane every 30 s comes on top of the later refreshes. The
+unread counter is the other part of a refresh that grows with the registry: two
+`stat` calls per worker, and no open while nothing was appended.
 
 ## Invariants
 

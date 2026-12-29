@@ -3425,9 +3425,8 @@ fn a_project_whose_folder_is_gone_is_still_listed_and_closed() {
 /// save would leave the worker `running` forever — the exact bug this fixes.
 ///
 /// `turn_retry_max = 0` disables the retry, so the first sighting is already
-/// exhausted and one `worker list` drives the whole transition: the budget is
-/// per-process and never persisted, so a larger max could not reach the cap
-/// across separate CLI invocations.
+/// exhausted. `wait` drives the transition; `list` looks once and reads no busy
+/// pane, so it changes nothing.
 #[test]
 fn a_turn_failure_loop_ends_in_error_status_and_a_log_line() {
     let p = Project::new("turn-retry");
@@ -3440,13 +3439,20 @@ fn a_turn_failure_loop_ends_in_error_status_and_a_log_line() {
     assert!(ok, "{err}");
 
     // The pane keeps printing the provider-down signature the harness retries.
-    let (ok, json, err) = p.run_env(
-        &["worker", "list", "--json"],
-        &[("MX_FAKE_PANE", "turn failed: 503 all providers failed")],
-    );
+    let failed = [("MX_FAKE_PANE", "turn failed: 503 all providers failed")];
+    let captures = p.logged().matches("capture-pane").count();
+    let (ok, json, err) = p.run_env(&["worker", "list", "--json"], &failed);
     assert!(ok, "{err}");
-    assert!(json.contains("\"status\":\"error\""), "{json}");
-    assert!(json.contains("\"health\":\"error\""), "{json}");
+    assert!(json.contains("\"status\":\"running\""), "{json}");
+    assert_eq!(p.logged().matches("capture-pane").count(), captures);
+    let (ok, out, err) = p.run_env(&["worker", "wait", "wedged", "--timeout", "4"], &failed);
+    assert!(ok, "{err}");
+    assert!(out.contains("finished: wedged."), "{out}");
+    assert!(
+        out.contains("errors: wedged (provider turn failed"),
+        "{out}"
+    );
+    assert_eq!(tst02_disk_status(&p, "wedged"), "error");
 
     // The abandon line reached the project log, naming the worker and the cause.
     let (ok, out, err) = p.run(&["log"]);
@@ -3462,6 +3468,32 @@ fn a_turn_failure_loop_ends_in_error_status_and_a_log_line() {
     assert!(ok, "{err}");
     let healthy = json.split("\"name\":\"healthy\"").nth(1).unwrap();
     assert!(healthy.contains("\"status\":\"running\""), "{healthy}");
+}
+
+/// A pane that writes nothing is captured once however long `wait` looks at it,
+/// and the pane of a worker that `wait` was not asked about never.
+#[test]
+fn a_wait_reads_a_quiet_pane_once_and_only_when_asked_about() {
+    let p = Project::new("wait-quiet");
+    write_config(&p.dir);
+    spawn_one(&p, "asked");
+    spawn_one(&p, "other");
+    let before = p.logged().matches("capture-pane").count();
+    let old = (epoch_secs() - 600).to_string();
+    let (ok, out, err) = p.run_env(
+        &["worker", "wait", "asked", "--timeout", "2"],
+        &[("MX_FAKE_ACTIVITY", &old)],
+    );
+    assert!(!ok, "{err}");
+    assert!(out.contains("asked (stalled"), "{out}");
+    let log = p.logged();
+    let captures: Vec<&str> = log
+        .lines()
+        .filter(|line| line.starts_with("capture-pane"))
+        .skip(before)
+        .collect();
+    assert_eq!(captures.len(), 1, "{captures:?}");
+    assert!(captures[0].contains("=mx-asked:"), "{captures:?}");
 }
 
 fn wait_on_a_failed_turn(tag: &str, envs: &[(&str, &str)]) -> (Project, bool, String) {
@@ -4045,11 +4077,12 @@ fn spec01_refresh_turn_failure_refuses_pending_and_unknown_error() {
     tst02_set_disk_status(&p, "bogusturn", "bogus");
 
     let failed = [("MX_FAKE_PANE", "turn failed: 503 all providers failed")];
-    let (ok, json, err) = p.run_env(&["worker", "list", "--json"], &failed);
+    let wait = ["worker", "wait", "--parent", "", "--timeout", "4"];
+    let (ok, out, err) = p.run_env(&wait, &failed);
     assert!(ok, "{err}");
-    assert_eq!(tst02_listed_status(&json, "pendturn"), "pending", "{json}");
-    assert_eq!(tst02_listed_status(&json, "bogusturn"), "bogus", "{json}");
-    assert_eq!(tst02_listed_status(&json, "runturn"), "error", "{json}");
+    assert!(out.contains("pendturn=pending"), "{out}");
+    assert!(out.contains("bogusturn=bogus"), "{out}");
+    assert!(out.contains("runturn (error)=error"), "{out}");
     assert_eq!(tst02_disk_status(&p, "pendturn"), "pending");
     assert_eq!(tst02_disk_status(&p, "bogusturn"), "bogus");
     assert_eq!(tst02_disk_status(&p, "runturn"), "error");

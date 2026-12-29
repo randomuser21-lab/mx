@@ -1,6 +1,5 @@
-use super::{signature_lines, tmux_for, turn_failure_reason};
+use super::{signature_lines, turn_failure_reason, Observed, PaneCheck};
 use crate::registry::Worker;
-use crate::tmux::Tmux;
 // `Health` used to be defined here; the record field owns it now
 // (`registry/health.rs`), and this re-export keeps every `worker::Health`
 // spelling in the tree — and `super::Health` inside `worker` — unchanged.
@@ -55,8 +54,15 @@ pub(crate) struct Pane {
 ///
 /// A capture is a fork, so the tail is read only when the pane has been quiet
 /// long enough for the answer to matter: `list` on a healthy project still
-/// costs one `list-panes -a` per socket and nothing else.
-pub(crate) fn set_health(worker: &mut Worker, pane: Option<&Pane>, now: u64) {
+/// costs one `list-panes -a` per socket and nothing else. `observed` keeps the
+/// capture while the pane stays quiet.
+pub(crate) fn set_health(
+    worker: &mut Worker,
+    observed: &mut Observed,
+    pane: Option<&Pane>,
+    check: PaneCheck,
+    now: u64,
+) {
     let Some(pane) = pane else {
         // No pane: the session is gone, which `status` already reports.
         worker.health = Health::Ok;
@@ -70,22 +76,13 @@ pub(crate) fn set_health(worker: &mut Worker, pane: Option<&Pane>, now: u64) {
         worker.health = Health::Ok;
         return;
     }
-    let health = match failing_tail(&tmux_for(worker), &worker.session, &pane.command) {
-        Some(reason) => Health::Error(reason),
-        None => Health::Stalled,
+    let reason = match check {
+        PaneCheck::Skip => None,
+        PaneCheck::Quiet | PaneCheck::Turns => observed
+            .tail(worker, pane, now)
+            .and_then(|tail| diagnose_tail(tail, &pane.command)),
     };
-    worker.health = health;
-}
-
-/// The terminal signature that explains why a live pane stopped making
-/// progress, with the remedy the user needs, or `None` when the tail says
-/// nothing mx recognises.
-///
-/// The capture is the only thing that needs a live tmux; the matching itself
-/// is [`diagnose_tail`], kept pure so every branch is unit-testable.
-pub(crate) fn failing_tail(tmux: &Tmux, session: &str, command: &str) -> Option<String> {
-    let text = tmux.capture(session, 40).ok()?;
-    diagnose_tail(&text, command)
+    worker.health = reason.map_or(Health::Stalled, Health::Error);
 }
 
 /// Match a pane's captured tail against the signatures mx recognises and
