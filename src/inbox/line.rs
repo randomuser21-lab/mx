@@ -4,7 +4,7 @@
 //! Rendering (`render_json`, `result_line`, `json_string_into`) streams into a
 //! caller buffer so a full read or a result line costs no per-field `String`.
 
-use crate::registry::{json_string_into, Json};
+use crate::registry::{json_string_into, result::Stamp, Json};
 use std::path::PathBuf;
 
 use super::cursor::Cursor;
@@ -135,15 +135,15 @@ pub(crate) struct ResultLine<'a> {
     pub blocked: &'a str,
     /// Paths the worker wrote, in the order given to --artifact.
     pub artifact: &'a [String],
+    /// Whose result this is; the tests write unstamped lines, as an older mx
+    /// did.
+    pub stamp: Option<&'a Stamp>,
 }
 
 /// The `{"kind":"result",...}` line a worker appends when it finishes.
 ///
-/// Every field is always written, even empty -- except `artifact`, which is
-/// omitted when the worker passed none. That exception is deliberate (it keeps a
-/// plain result short) and it is the only one: a parent parses this, and a key
-/// that disappears when it is empty would otherwise turn a read into a presence
-/// check.
+/// Every field is always written, even empty: a parent parses this, and a key
+/// that disappears when it is empty would turn a read into a presence check.
 pub(crate) fn result_line(result: &ResultLine<'_>) -> String {
     use std::fmt::Write as _;
     // One buffer for the whole line: the files array used to be a `Vec<String>`
@@ -169,8 +169,12 @@ pub(crate) fn result_line(result: &ResultLine<'_>) -> String {
     out.push_str("],\"blocked\":");
     json_string_into(&mut out, result.blocked);
     let _ = write!(out, ",\"at\":{}", crate::util::now_secs());
-    // `artifact` is written even when empty, like every other field above: a
-    // key that disappears turns a read into a presence check.
+    if let Some(stamp) = result.stamp {
+        out.push_str(",\"project\":");
+        json_string_into(&mut out, &stamp.project);
+        out.push_str(",\"incarnation\":");
+        json_string_into(&mut out, &stamp.incarnation);
+    }
     out.push_str(",\"artifact\":[");
     for (i, path) in result.artifact.iter().enumerate() {
         if i > 0 {
