@@ -1,4 +1,4 @@
-use super::{combined_error, spawn, SpawnRequest, Spawned};
+use super::{launch, Relaunch, SpawnRequest, Spawned};
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
@@ -7,18 +7,17 @@ use std::path::{Path, PathBuf};
 
 /// `mx worker approve NAME`: launch a worker that was spawned with `--approve`.
 ///
-/// The pending record is removed before the launch — `spawn` refuses a
-/// duplicate name — and put back if the launch fails, so one transient error
-/// does not cost the operator the request.
+/// The pending record is replaced by the launch and put back if it fails, and
+/// its deadline stays on disk until the launch succeeded, so neither an error
+/// nor a crash costs the operator the request.
 pub(crate) fn approve(
     root: &Path,
     cfg: &Config,
     tmux: &Tmux,
     name: &str,
 ) -> Result<Spawned, String> {
-    // Hold the lock across the status check and the removal: a concurrent
-    // `deny`, or a second `approve`, must not slip in between and launch a
-    // record that is no longer pending.
+    // The launch replaces the record under this same lock: a concurrent
+    // `deny`, or a second `approve`, cannot slip in between.
     let lock = crate::registry::lock(root)?;
     let pending = crate::registry::find(root, name)?
         .ok_or_else(|| format!("worker `{}` does not exist", display_safe(name, false)))?;
@@ -54,82 +53,25 @@ pub(crate) fn approve(
         pending: false,
         approve_timeout_secs: 0,
     };
-    let deadline = approval_deadline(root, name);
-    // Remove only the pending incarnation just found (LC-04). The lock
-    // is held across the check and the removal, so this cannot race a
-    // deny or a second approve; the identity gate keeps the removal
-    // honest if that ever changes.
-    if !crate::registry::remove_if_identity(root, &pending)? {
-        return Err(format!(
-            "worker `{}` changed before it could be approved; left it alone",
-            display_safe(name, false)
-        ));
-    }
-    if let Err(rb) = set_approval_deadline(root, name, None) {
-        // The deadline could not be cleared, so the approval does not
-        // proceed. The pending record is put back while the lock is
-        // still held; a rollback failure is combined with (never
-        // replaces) this error and logged (LC-09).
-        let primary = format!(
-            "cannot clear the approval deadline for `{}`: {}",
-            display_safe(name, false),
-            display_safe(&rb, false)
-        );
-        return Err(match crate::registry::save_if_absent(root, &pending) {
-            Ok(_) => primary,
-            Err(e2) => combined_error(
-                "approve rollback",
-                "restore the pending record",
-                &primary,
-                &format!("failed: {}", display_safe(&e2, false)),
+    let existing = crate::registry::list(root)?;
+    let relaunch = Relaunch {
+        previous: &pending,
+        close: false,
+    };
+    let spawned = launch(root, cfg, tmux, &request, &existing, lock, Some(&relaunch))?;
+    // The worker runs: a deadline that cannot be cleared is only read again
+    // while a record of this name is pending, and a new request rewrites it.
+    if let Err(e) = set_approval_deadline(root, name, None) {
+        crate::log::warning(
+            "approve",
+            &format!(
+                "worker `{}` is approved but its approval deadline could not be cleared: {}",
+                display_safe(name, false),
+                display_safe(&e, false)
             ),
-        });
+        );
     }
-    // The launch is slow and takes the lock itself; it must not run under ours.
-    drop(lock);
-    match spawn(root, cfg, tmux, &request) {
-        Ok(spawned) => Ok(spawned),
-        Err(e) => {
-            // Restore the pending record only into the free slot
-            // (LC-04): a worker spawned under this name in the gap owns
-            // it now, and overwriting it with the stale pending record
-            // would lose the live worker. The deadline sidecar follows
-            // the record: restoring it over a name a new worker owns
-            // would rewrite that worker's deadline. Rollback failures
-            // are logged and combined with the launch error, which
-            // stays primary (LC-09).
-            let mut primary = e;
-            match crate::registry::save_if_absent(root, &pending) {
-                Ok(true) => {
-                    if let Err(rb) = set_approval_deadline(root, name, deadline) {
-                        primary = combined_error(
-                            "approve rollback",
-                            "restore the approval deadline",
-                            &primary,
-                            &format!("failed: {}", display_safe(&rb, false)),
-                        );
-                    }
-                }
-                Ok(false) => {
-                    primary = combined_error(
-                        "approve rollback",
-                        "restore the pending record",
-                        &primary,
-                        "skipped: a new record now owns the name",
-                    );
-                }
-                Err(rb) => {
-                    primary = combined_error(
-                        "approve rollback",
-                        "restore the pending record",
-                        &primary,
-                        &format!("failed: {}", display_safe(&rb, false)),
-                    );
-                }
-            }
-            Err(primary)
-        }
-    }
+    Ok(spawned)
 }
 
 /// `mx worker deny NAME [REASON]`: refuse a pending worker. The record stays,

@@ -187,23 +187,6 @@ pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
     })
 }
 
-/// Write `worker` only when no record carries its name, under the lock.
-///
-/// This is the rollback primitive for a path that removed its own record
-/// and then failed (approve relaunch, respawn): the slot is expected to be
-/// free, and a record another process created in the gap (a concurrent
-/// spawn under the same name) must never be overwritten by the stale
-/// snapshot. Returns `Ok(true)` when the record was written, `Ok(false)`
-/// when the name was already taken.
-pub(crate) fn save_if_absent(root: &Path, worker: &Worker) -> Result<bool, String> {
-    let _lock = lock(root)?;
-    if find(root, &worker.name)?.is_some() {
-        return Ok(false);
-    }
-    save(root, worker)?;
-    Ok(true)
-}
-
 /// Write `replacement` only when the record on disk is still the
 /// incarnation `expected` describes, under the lock.
 ///
@@ -242,7 +225,7 @@ pub(crate) fn save_if_identity(
 /// Remove the record named by `expected` only when it is still that
 /// incarnation (session + created + incarnation token), under the lock.
 ///
-/// The launch-failure path in `worker::session` removes the record it
+/// The launch-failure path in `worker::spawn` removes the record it
 /// just wrote; between that write and the failure a concurrent
 /// forget + respawn may have put a *new* worker under the same name, and
 /// the blind [`remove`] would delete the new record. Returns `Ok(true)`

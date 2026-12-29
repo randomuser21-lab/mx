@@ -175,8 +175,11 @@ fn a_filtered_merge_leaves_other_workers_channels_alone() {
         "running".into()
     );
 
-    // A full listing owns the whole status directory and may drop a
-    // channel whose record is gone.
+    // A full listing may drop a channel whose record is gone, but a record
+    // file it left out (one that did not parse) is not gone.
+    merge_status_channels_into(&root, &mut only_alpha, true);
+    assert!(status_channel(&root, "beta").exists());
+    remove(&root, "beta").unwrap();
     merge_status_channels_into(&root, &mut only_alpha, true);
     assert!(!status_channel(&root, "beta").exists());
 }

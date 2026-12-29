@@ -17,7 +17,13 @@ use std::path::Path;
 // `SETTABLE_STATUSES`, not the wider persisted list: `killed` is a status a
 // record can carry but never one a worker may set, and accepting it here
 // turned a read of a worker literally named `killed` into a refused write.
+use crate::registry::result::{bounded_report, Stamp, MAX_REPORT};
 use crate::registry::SETTABLE_STATUSES;
+
+/// Most bytes of paths on one result line. With the two texts it keeps the line
+/// well under what one inbox read returns.
+const MAX_PATHS: usize = 256 << 10;
+
 /// The usage of `mx worker status`, printed for the shapes that are still
 /// ambiguous: no argument from the orchestrator, or an option in a positional
 /// slot.
@@ -221,43 +227,30 @@ fn check_artifact(value: &str) -> Result<String, String> {
     }
     Ok(value.to_string())
 }
-/// The refusal `worker::set_status` returns for a refused `Direct` write
-/// (mirrored here because that wording is private to `worker::status`,
-/// which stays the final judge under the registry lock).
-fn direct_transition_refusal(from: &str, to: &str) -> String {
-    let legal_exit = match from {
-        "pending" => "only approve, deny or the approval sweep can move a pending worker",
-        "done" | "error" | "paused" => {
-            "only an explicit restart can revive a done/error/paused worker"
-        }
-        "denied" | "killed" => "denied/killed are absorbing; no status write can move them",
-        _ => "only a running/waiting worker may change status this way",
-    };
-    format!(
-        "status transition `{}` -> `{}` refused via Direct: {legal_exit}",
-        util::display_safe(from, false),
-        util::display_safe(to, false)
-    )
-}
-
-/// Refuse a `Direct` transition before any side effect (the outbox append
-/// of `submit-result`): a refused submit leaves zero orphan lines.
-fn gate_direct_transition(from: &str, to: &str) -> Result<(), String> {
-    if registry::can_transition(from, to, registry::TransitionVia::Direct) {
-        Ok(())
-    } else {
-        Err(direct_transition_refusal(from, to))
+/// Text for one field of a result line: on one line, and no longer than what
+/// every reader can take.
+fn report_field(text: &str, flag: &str) -> String {
+    let text = fold_lines(text);
+    if text.len() > MAX_REPORT {
+        crate::log::warning(
+            "submit-result",
+            &format!(
+                "{flag} is {} bytes long; only its first {MAX_REPORT} are recorded. Write a long report to a file and pass it with --artifact",
+                text.len()
+            ),
+        );
     }
+    bounded_report(&text).into_owned()
 }
 
 /// `mx worker submit-result`: record a structured result and set the status.
 ///
 /// Two writes, in this order: the outbox line first, then the status. A
 /// status without a line would make `mx worker wait` return a worker whose
-/// result a parent can never read. The transition is gated *before* the
-/// append (under the registry lock when this caller can take it), so a
-/// refused transition leaves no orphan line; the status is only printed
-/// once the persisted record carries it, or reported as queued when
+/// result a parent can never read. A line without a status is only a line
+/// more: when the record refuses the transition, the result is kept and the
+/// command fails saying that the status did not change. The status is only
+/// printed once the persisted record carries it, or reported as queued when
 /// `set_status` could only queue it in the status channel.
 ///
 /// Exit code (CLI-04): 0 when the recorded result is `--ok`, 1 when it is
@@ -394,17 +387,18 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
         Caller::Orchestrator | Caller::NoTty { env_name: None } => {}
     }
     let target = if ok { "done" } else { "error" };
-    // Gate before any append. When this caller can take the registry
-    // lock, hold it across the gate, the append and the status write so
-    // no concurrent writer can settle the worker in between and turn
-    // the appended line into an orphan (`set_status` re-judges under
-    // its own nested acquisition of the same lock). A read-only caller
-    // cannot take the lock: it gates on the fresh snapshot and
-    // `set_status` re-judges before queueing or saving, as before.
+    let listed: usize = files.iter().chain(&artifact).map(String::len).sum();
+    if listed > MAX_PATHS {
+        return Err(format!(
+            "--files and --artifact name {listed} bytes of paths, more than the {MAX_PATHS} a result line holds; nothing was recorded. Write the list to a file and pass that file with --artifact"
+        ));
+    }
+    // When this caller can take the registry lock, hold it across the append
+    // and the status write: a `send` that reopens the worker then sees both or
+    // neither. A read-only caller cannot take it, and only queues its status.
     let _lock = registry::lock(root).ok();
     let worker = registry::find(root, &name)?
         .ok_or_else(|| format!("unknown worker `{}`", util::display_safe(&name, false)))?;
-    gate_direct_transition(worker.reported_status(), target)?;
     let summary = summary.unwrap_or_default();
     let blocked = blocked.unwrap_or_default();
     // The line format has no room for a newline: a second line would be read
@@ -412,13 +406,24 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
     let line = inbox::result_line(&inbox::ResultLine {
         ok,
         status: target,
-        summary: &fold_lines(&summary),
+        summary: &report_field(&summary, "--summary"),
         files: &files,
-        blocked: &fold_lines(&blocked),
+        blocked: &report_field(&blocked, "--blocked"),
         artifact: &artifact,
+        stamp: Some(&Stamp::of(root, &worker)),
     });
-    let path = inbox::append_line(&worker, &line)?;
-    let agent = worker::set_status(root, &name, target)?;
+    let path = if already_reported(&worker, &line) {
+        inbox::outbox_path(&worker)
+    } else {
+        inbox::append_line(&worker, &line)?
+    };
+    let agent = worker::set_status(root, &name, target).map_err(|e| {
+        format!(
+            "{e}\nthe result is recorded in {}, but the status of `{}` did not change",
+            util::display_safe(&path.display().to_string(), false),
+            util::display_safe(&name, false)
+        )
+    })?;
     // Affirm the status only once the persisted record carries it. In
     // the channel fallback the line is already durable and the report
     // queued for the host merge, but that merge may still refuse it:
@@ -454,6 +459,36 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
     // the caller can branch on `$?` without parsing the line just printed.
     Ok(i32::from(!ok))
 }
+/// Whether the last line of the outbox is this very report, written after the
+/// last change of the record: its status is still queued or could not be
+/// written, and the worker is retrying the whole command.
+fn already_reported(worker: &Worker, line: &str) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let last = || -> std::io::Result<String> {
+        let (mut file, meta) = util::open_regular(&inbox::outbox_path(worker))?;
+        // One byte more than the line can take: the newline before it.
+        let window = line.len() as u64 + 32;
+        file.seek(SeekFrom::Start(meta.len().saturating_sub(window)))?;
+        let mut tail = Vec::new();
+        file.take(window).read_to_end(&mut tail)?;
+        let tail = String::from_utf8_lossy(&tail).into_owned();
+        Ok(tail.lines().next_back().unwrap_or_default().to_string())
+    };
+    let (Ok(last), Some((start, _, end))) = (last(), split_at_stamp(line)) else {
+        return false;
+    };
+    split_at_stamp(&last).is_some_and(|(s, at, e)| (s, e) == (start, end) && at > worker.updated)
+}
+
+/// Split a result line around its `at` stamp, the part a retry changes. The
+/// last match is the real one: before it only quoted text could look like it,
+/// and there the quotes are escaped.
+fn split_at_stamp(line: &str) -> Option<(&str, u64, &str)> {
+    let (start, rest) = line.rsplit_once(",\"at\":")?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+    Some((start, rest[..digits].parse().ok()?, &rest[digits..]))
+}
+
 /// Anything that has to fit on one JSONL line cannot carry a line break.
 fn fold_lines(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")

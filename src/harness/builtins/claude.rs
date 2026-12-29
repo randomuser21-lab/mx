@@ -6,7 +6,7 @@
 //! of the per-worker wiring file an older mx left behind.
 use std::path::{Path, PathBuf};
 
-use crate::harness::ctx::HarnessDriver;
+use crate::harness::ctx::{has_flag, HarnessCtx, HarnessDriver, Saved, SpawnPlan};
 use crate::util::display_safe;
 
 use super::{Builtin, HarnessSpec};
@@ -38,10 +38,64 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 
 struct Driver;
 
+/// Flags of a user's own `args` that already choose the conversation.
+const CONVERSATION_FLAGS: &[&str] = &["--session-id", "--resume", "-r", "--continue", "-c"];
+
 impl HarnessDriver for Driver {
+    fn spawn_plan(&self, ctx: &HarnessCtx<'_>) -> Result<SpawnPlan, String> {
+        if ctx.conversation.is_empty() || has_flag(ctx.args, CONVERSATION_FLAGS) {
+            return Ok(SpawnPlan::default());
+        }
+        let flag = if ctx.resume {
+            "--resume"
+        } else {
+            "--session-id"
+        };
+        Ok(SpawnPlan {
+            args: vec![flag.to_string(), ctx.conversation.to_string()],
+        })
+    }
+
+    fn saved_conversation(&self, ctx: &HarnessCtx<'_>) -> Saved {
+        if has_flag(ctx.args, CONVERSATION_FLAGS) {
+            Saved::No("its configured args choose the conversation")
+        } else if ctx.conversation.is_empty() {
+            Saved::No("it was started by an mx that did not record its conversation")
+        } else if conversation_file(ctx.dir, ctx.conversation).is_some_and(|file| file.is_file()) {
+            Saved::Yes
+        } else {
+            // `--resume` with an unknown id exits at once.
+            Saved::No("Claude Code has no saved conversation for it")
+        }
+    }
+
     fn purge_per_worker(&self, root: &Path, worker: &str) -> Result<(), String> {
         purge_claude_mcp_config(root, worker)
     }
+}
+
+/// Where Claude Code keeps conversation `id` of a session started in `dir`. A
+/// very long `dir` gets another name there: it then reads as not saved.
+fn conversation_file(dir: &Path, id: &str) -> Option<PathBuf> {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::util::home_dir().map(|home| home.join(".claude")))?;
+    // One `-` for each UTF-16 unit, as its JavaScript replaces them.
+    let mut project = String::new();
+    for c in dir.to_str()?.chars() {
+        if c.is_ascii_alphanumeric() {
+            project.push(c);
+        } else {
+            project.extend(std::iter::repeat_n('-', c.len_utf16()));
+        }
+    }
+    Some(
+        config
+            .join("projects")
+            .join(project)
+            .join(format!("{id}.jsonl")),
+    )
 }
 
 /// The per-worker Claude Code MCP file a pre-removal mx wrote for `worker`

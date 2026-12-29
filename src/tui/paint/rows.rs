@@ -380,6 +380,7 @@ mod tests {
             depth: 0,
             socket: "".into(),
             model: "".into(),
+            launch: crate::registry::Launch::default(),
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,

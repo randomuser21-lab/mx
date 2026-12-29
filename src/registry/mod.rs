@@ -8,6 +8,7 @@
 //! - [`record_io`] — reading a record off disk (`Scan`, `read_worker`).
 //! - [`json`] — the materialising [`Json`] value and `json_string` helpers.
 //! - [`write`] — the record's JSON serialisation (`to_json`).
+//! - [`result`] — which outbox result line speaks for a worker.
 //! - [`tree`] — depth-first [`tree_order`].
 //! - [`snapshot`] — the listing pass and its per-record memo.
 //! - [`store`] — `find`/`save`/`update`/`remove`.
@@ -19,6 +20,7 @@ mod json;
 mod lock;
 mod record;
 mod record_io;
+pub(crate) mod result;
 mod scan;
 mod snapshot;
 mod status;
@@ -32,8 +34,9 @@ pub(crate) use lock::{ensure_state, lock, workers_dir, RegistryLock};
 #[cfg(test)]
 pub(crate) use lock::{reset_workers_dir_calls, workers_dir_calls};
 pub(crate) use record::{
-    can_transition, is_finished_status, is_terminal_status, new_incarnation_token, TransitionVia,
-    TurnRecheck, Worker, KNOWN_STATUSES, SETTABLE_STATUSES,
+    can_transition, is_finished_status, is_terminal_status, new_conversation_id,
+    new_incarnation_token, Launch, TransitionVia, TurnRecheck, Worker, KNOWN_STATUSES,
+    SETTABLE_STATUSES,
 };
 // Re-exported so every existing `registry::file_stem` call site keeps its
 // spelling; the derivation itself lives in `util` (`src/util/file_stem.rs`).
@@ -44,16 +47,9 @@ pub(crate) use record_io::read_record;
 pub(crate) use snapshot::{list, list_snapshot, Listing};
 pub(crate) use status::{merge_status_channels_into, status_channel, write_status_channel};
 pub(crate) use store::{
-    find, find_with_listing, may_have_record, remove, remove_if_identity, save, save_if_absent,
+    find, find_with_listing, may_have_record, remove, remove_if_identity, save, save_if_identity,
     update,
 };
-// `save_if_identity` has no caller outside the registry yet: `update`
-// is the conditional writer worker code uses, and it is built on this
-// primitive inside `store`. The registry unit tests exercise it
-// directly, so its re-export is test-only rather than a dead import
-// in the shipped binary.
-#[cfg(test)]
-pub(crate) use store::save_if_identity;
 pub(crate) use write::{to_json, to_json_line};
 
 #[cfg(test)]

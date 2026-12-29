@@ -2847,7 +2847,7 @@ fn status_channel_cannot_revive_a_terminal_worker_or_set_killed() {
 
 /// LC-01 (SPEC-01 §4 Direct column): a status write may not revive a
 /// settled/absorbing worker or move a `pending` one. `done`/`error`/
-/// `paused` revive only through an explicit restart, `denied`/`killed`
+/// `paused` revive only through a direct send or a restart, `denied`/`killed`
 /// through nothing, and `pending` only through approve/deny/sweep - the
 /// CLI `worker status` surface must refuse `-> running` from every one of
 /// those sources and leave the record untouched. An identity write on a
@@ -4062,11 +4062,10 @@ fn spec01_refresh_turn_failure_refuses_pending_and_unknown_error() {
 }
 
 /// TST-02b — sending to a `paused`/`error` worker whose pane is alive
-/// delivers the text but does not revive the record: `send_as` only poses
-/// `running` from non-terminal statuses (worker/status.rs:143-149,
-/// SPEC-01 Send `id` for terminal rows). GREEN today.
+/// delivers the text and reopens the record: the message asks for another turn,
+/// and only a running worker can report one.
 #[test]
-fn tst02_send_to_paused_and_error_live_workers_does_not_revive_them() {
+fn tst02_send_to_paused_and_error_live_workers_reopens_them() {
     let p = Project::new("tst02-send-terminal");
     write_config(&p.dir);
     spawn_one(&p, "sendpaused");
@@ -4087,13 +4086,13 @@ fn tst02_send_to_paused_and_error_live_workers_does_not_revive_them() {
         );
         assert_eq!(
             tst02_disk_status(&p, name),
-            settled,
-            "send revived a {settled} worker on disk"
+            "running",
+            "send left a {settled} worker settled on disk"
         );
         assert_eq!(
             tst02_listed_statuses(&p, &[name]),
-            [settled.to_string()],
-            "send revived a {settled} worker in list"
+            ["running"],
+            "send left a {settled} worker settled in list"
         );
     }
 }

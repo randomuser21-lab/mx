@@ -10,8 +10,9 @@ use crate::config::Config;
 use crate::inbox::ResultHead;
 use crate::log;
 use crate::registry;
+use crate::registry::result::{last_result, written_since, Stamp};
 use crate::tui::{self, App};
-use crate::util::{now_secs, O_NOFOLLOW, O_NONBLOCK};
+use crate::util::now_secs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -33,109 +34,62 @@ enum Outcome {
 /// draw path never touches the filesystem, and clipped there, so it never
 /// measures or trims. Every field is small and `Clone`, so absorbing a pass
 /// allocates only for a worker whose result actually changed.
-/// Cap on the bytes one result read touches: the last 4 KiB of an outbox is
-/// several hundred records, so a pass never walks a worker's history for this.
-const RESULT_TAIL_CAP: u64 = 4 << 10;
 /// Column budget for the summary and the artifact pointer on the row sub-line.
 const RESULT_SUMMARY_COLS: usize = 80;
 const RESULT_ARTIFACT_COLS: usize = 40;
 
-/// Open an outbox for reading without following a final-component symlink and
-/// without blocking on a FIFO swap. `O_NOFOLLOW` makes a planted symlink fail
-/// with `ELOOP`; `O_NONBLOCK` makes a planted FIFO open return immediately so
-/// the caller's `fstat` can refuse it instead of parking the refresh thread.
-#[cfg(unix)]
-fn open_outbox(path: &Path) -> Option<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(path)
-        .ok()
-}
-
-#[cfg(not(unix))]
-fn open_outbox(path: &Path) -> Option<std::fs::File> {
-    std::fs::File::open(path).ok()
-}
-
-/// Read the last `kind="result"` line of `path` without walking the file.
+/// The result `worker` reported last, for its row.
 ///
 /// The caller has already established that the outbox grew this pass, so this
 /// runs at most once per worker per pass that appended a line, and never on an
-/// idle pass. A tail that does not parse yields `None`: a worker mx does not
-/// own, or a record it cannot read, must never block or clear the row.
-fn read_result_head(path: &Path) -> Option<ResultHead> {
-    use std::fs;
-    use std::io::Read as _;
-    use std::io::Seek as _;
-    use std::io::SeekFrom;
-    // A worker controls its own outbox. If it swapped OUTBOX.jsonl for a FIFO
-    // (or a symlink to /dev/zero) between the scan and this read, opening it
-    // would block the refresh thread forever. Only the regular file mx's own
-    // writer appends to is read. The pre-check is only a fast reject: the
-    // authoritative checks are on the opened descriptor below (DB-09), so a
-    // swap between the check and the open cannot redirect or block the read.
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let mut file = open_outbox(path)?;
-    // `fstat` on the descriptor just opened: refuse anything that is not the
-    // regular file the check above saw, and bound the read by THIS length, so
-    // a racing replacement (different size, or grown without bound) cannot
-    // extend the tail past `RESULT_TAIL_CAP`.
-    let opened_meta = file.metadata().ok()?;
-    if !opened_meta.is_file() {
-        return None;
-    }
-    let len = opened_meta.len();
-    let start = len.saturating_sub(RESULT_TAIL_CAP);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut tail = Vec::with_capacity((len - start) as usize);
-    file.take(len - start).read_to_end(&mut tail).ok()?;
-    // A tail that begins mid-record would parse as garbage; drop that first
-    // fragment unless the read reached the head of the file.
-    let text = match tail.iter().position(|b| *b == b'\n') {
-        Some(i) if start > 0 => &tail[i + 1..],
-        _ => &tail[..],
-    };
-    let text = String::from_utf8_lossy(text);
-    for line in text.lines().rev() {
-        let Ok(registry::Json::Object(fields)) = registry::Json::parse(line) else {
-            continue;
-        };
-        let field = |key: &str| {
-            fields
-                .iter()
-                .find(|(k, _)| k == key)
-                .and_then(|(_, v)| v.as_str())
-                .unwrap_or("")
-        };
-        if field("kind") != "result" {
-            continue;
-        }
+/// idle pass. A line of another project or of an earlier run says nothing about
+/// this worker; an unstamped one counts unless it is older than the worker.
+fn read_result_head(root: &Path, worker: &registry::Worker) -> Option<ResultHead> {
+    let stamp = Stamp::of(root, worker);
+    let fields = last_result(&crate::inbox::outbox_path(worker), |line| {
+        stamp
+            .wrote(line)
+            .unwrap_or_else(|| written_since(line, registry::events::turn_began(root, worker)))
+    })?;
+    let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    // --artifact is repeatable: keep every pointer, joined, so the row
+    // reflects all of them before the column clip trims the tail.
+    let artifact = field("artifact")
+        .and_then(registry::Json::as_array_strings)
+        .map_or_default(|paths| paths.join(", "));
+    let summary = field("summary")
+        .and_then(registry::Json::as_str)
+        .unwrap_or("");
+    Some(ResultHead {
         // `ok` is written as a JSON bool, not a string.
-        let ok = fields
-            .iter()
-            .find(|(k, _)| k == "ok")
-            .and_then(|(_, v)| v.as_bool())
-            .unwrap_or(false);
-        // --artifact is repeatable: keep every pointer, joined, so the row
-        // reflects all of them before the column clip trims the tail. This is
-        // the same single read pass, so it adds no per-frame IO.
-        let artifact = fields
-            .iter()
-            .find(|(k, _)| k == "artifact")
-            .and_then(|(_, v)| v.as_array_strings())
-            .map_or_default(|paths| paths.join(", "));
-        return Some(ResultHead {
-            ok,
-            summary: crate::util::clip(field("summary"), RESULT_SUMMARY_COLS).into_boxed_str(),
-            artifact: crate::util::clip(&artifact, RESULT_ARTIFACT_COLS).into_boxed_str(),
-        });
+        ok: field("ok")
+            .and_then(registry::Json::as_bool)
+            .unwrap_or(false),
+        summary: crate::util::clip(summary, RESULT_SUMMARY_COLS).into_boxed_str(),
+        artifact: crate::util::clip(&artifact, RESULT_ARTIFACT_COLS).into_boxed_str(),
+    })
+}
+
+/// Drop the heads of workers that were restarted, or forgotten and spawned
+/// again, since the last pass: the result belongs to the run before.
+fn drop_replaced_heads(
+    results: &mut std::collections::HashMap<String, ResultHead>,
+    old: &[registry::Worker],
+    new: &[registry::Worker],
+) {
+    if results.is_empty() {
+        return;
     }
-    None
+    let new: std::collections::HashMap<&str, &registry::Worker> =
+        new.iter().map(|w| (&*w.name, w)).collect();
+    for before in old {
+        if new
+            .get(&*before.name)
+            .is_some_and(|now| !now.same_incarnation(before))
+        {
+            results.remove(&*before.name);
+        }
+    }
 }
 
 /// How long a refresh pass may stay in flight before the watchdog
@@ -338,7 +292,7 @@ fn spawn_helper(
                 let feed = counter.scan(&root, &listing.workers);
                 // The one read that is not a count: the last
                 // `kind="result"` line of each outbox that grew this
-                // pass, capped at 4 KiB. Growth comes from the
+                // pass, looked for in its tail. Growth comes from the
                 // counts the scan just took (`Feed::grew`), so an
                 // idle pass reads nothing and pays no syscall beyond
                 // the stats. The feed is built in worker order, so
@@ -350,8 +304,7 @@ fn spawn_helper(
                     .zip(feed.iter())
                     .filter(|(_, entry)| entry.grew)
                     .filter_map(|(worker, _)| {
-                        read_result_head(&crate::inbox::outbox_path(worker))
-                            .map(|head| (worker.name.to_string(), head))
+                        read_result_head(&root, worker).map(|head| (worker.name.to_string(), head))
                     })
                     .collect();
                 tui::Refresh {
@@ -539,6 +492,7 @@ impl RefreshThread {
                                 // (DB-07). Judging only the records backed the
                                 // cadence off around a changed badge or
                                 // result line.
+                                drop_replaced_heads(&mut app.results, &old, &app.workers);
                                 let unchanged = workers_unchanged(&old, &app.workers)
                                     && feed_unchanged(&app.feed, &refresh.feed);
                                 if !old.is_empty() {
@@ -703,7 +657,22 @@ mod tests {
             files: &[],
             blocked: "",
             artifact,
+            stamp: None,
         })
+    }
+
+    /// A worker that runs in `dir`, with the path its outbox has there.
+    fn worker_in(dir: &Path) -> (crate::registry::Worker, PathBuf) {
+        let mut w = worker_named("w");
+        w.dir = dir.into();
+        let path = crate::inbox::outbox_path(&w);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        (w, path)
+    }
+
+    fn head_of(dir: &Path, w: &crate::registry::Worker, lines: &str) -> Option<ResultHead> {
+        std::fs::write(crate::inbox::outbox_path(w), lines).unwrap();
+        read_result_head(dir, w)
     }
 
     #[test]
@@ -711,43 +680,37 @@ mod tests {
         // SELECTION: the last `kind:"result"` line wins; earlier ones and
         // non-result lines are ignored, and `ok` comes from the selected line.
         let dir = temp_dir("select");
-        let path = dir.join("OUTBOX.jsonl");
-        let mut buf = String::new();
-        buf.push_str("{\"kind\":\"message\",\"text\":\"hi\"}\n");
-        buf.push_str(&result(true, "first", &[]));
-        buf.push('\n');
-        buf.push_str(&result(false, "second", &[]));
-        buf.push('\n');
-        std::fs::write(&path, buf).unwrap();
-
-        let h = read_result_head(&path).unwrap();
+        let lines = format!(
+            "{{\"kind\":\"message\",\"text\":\"hi\"}}\n{}\n{}\n",
+            result(true, "first", &[]),
+            result(false, "second", &[])
+        );
+        let h = head_of(&dir, &worker_in(&dir).0, &lines).unwrap();
         assert_eq!(h.summary.as_ref(), "second");
         assert!(!h.ok);
     }
 
     #[test]
-    fn ignores_a_result_older_than_the_tail_cap() {
-        // CAP: a result before the last RESULT_TAIL_CAP bytes is not seen; a
-        // fresh result within the window is (the cap is a window, not a miss).
-        let dir = temp_dir("cap");
-        let path = dir.join("OUTBOX.jsonl");
-        let mut buf = String::new();
-        buf.push_str(&result(true, "old", &[]));
-        buf.push('\n');
-        // More than 4 KiB of filler after the result, so it falls out of the
-        // tail window read_result_head inspects.
-        let filler_line = format!("{{\"kind\":\"message\",\"text\":\"{}\"}}\n", "x".repeat(80));
-        while buf.len() < RESULT_TAIL_CAP as usize + 1024 {
-            buf.push_str(&filler_line);
-        }
-        std::fs::write(&path, &buf).unwrap();
-        assert!(read_result_head(&path).is_none());
-
-        // Positive control: a lone recent result is seen.
-        let fresh = dir.join("FRESH.jsonl");
-        std::fs::write(&fresh, format!("{}\n", result(true, "fresh", &[]))).unwrap();
-        let h = read_result_head(&fresh).unwrap();
-        assert_eq!(h.summary.as_ref(), "fresh");
+    fn ignores_the_result_of_another_run_and_of_an_older_worker() {
+        let dir = temp_dir("foreign");
+        let (mut w, _) = worker_in(&dir);
+        let mine = Stamp::of(&dir, &w);
+        w.incarnation = "next".into();
+        let stamped = crate::inbox::result_line(&crate::inbox::ResultLine {
+            ok: true,
+            status: "done",
+            summary: "previous run",
+            files: &[],
+            blocked: "",
+            artifact: &[],
+            stamp: Some(&mine),
+        });
+        assert_eq!(head_of(&dir, &w, &format!("{stamped}\n")), None);
+        // Without a stamp only the time can tell.
+        let old = "{\"kind\":\"result\",\"summary\":\"old\",\"at\":50}\n";
+        assert!(head_of(&dir, &w, old).is_some());
+        w.created = 100;
+        assert_eq!(head_of(&dir, &w, old), None);
     }
 
     #[test]
@@ -755,15 +718,27 @@ mod tests {
         // CLIPPING: summary and artifact are each clipped to their column
         // budget, never wider.
         let dir = temp_dir("clip");
-        let path = dir.join("OUTBOX.jsonl");
         let summary = "a".repeat(200);
         let artifact = vec!["b".repeat(100)];
-        std::fs::write(&path, format!("{}\n", result(true, &summary, &artifact))).unwrap();
-
-        let h = read_result_head(&path).unwrap();
+        let lines = format!("{}\n", result(true, &summary, &artifact));
+        let h = head_of(&dir, &worker_in(&dir).0, &lines).unwrap();
         assert_eq!(h.summary.chars().count(), RESULT_SUMMARY_COLS);
         assert_eq!(h.artifact.chars().count(), RESULT_ARTIFACT_COLS);
     }
+
+    #[test]
+    fn a_replaced_worker_loses_the_result_of_the_one_before() {
+        let old = [worker_named("kept"), worker_named("again")];
+        let mut new = old.clone();
+        new[1].incarnation = "next".into();
+        let mut results = std::collections::HashMap::from([
+            ("kept".to_string(), head("a")),
+            ("again".to_string(), head("b")),
+        ]);
+        drop_replaced_heads(&mut results, &old, &new);
+        assert_eq!(results.keys().collect::<Vec<_>>(), ["kept"]);
+    }
+
     fn head(summary: &str) -> ResultHead {
         ResultHead {
             ok: true,
@@ -801,6 +776,7 @@ mod tests {
             depth: 0,
             socket: "".into(),
             model: "".into(),
+            launch: crate::registry::Launch::default(),
             objective: "".into(),
             health: crate::worker::Health::Unknown,
             last_output_secs: None,
@@ -998,9 +974,9 @@ mod tests {
         let dir = temp_dir("symlink");
         let target = dir.join("target.jsonl");
         std::fs::write(&target, format!("{}\n", result(true, "linked", &[]))).unwrap();
-        let link = dir.join("OUTBOX.jsonl");
+        let (w, link) = worker_in(&dir);
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(read_result_head(&link).is_none());
+        assert!(read_result_head(&dir, &w).is_none());
     }
 
     #[cfg(unix)]
@@ -1010,13 +986,13 @@ mod tests {
         // refusal happens instead of parking the refresh thread forever.
         // (If the open blocked, this test would hang rather than fail.)
         let dir = temp_dir("fifo");
-        let fifo = dir.join("OUTBOX.jsonl");
+        let (w, fifo) = worker_in(&dir);
         let status = std::process::Command::new("mkfifo")
             .arg(&fifo)
             .status()
             .unwrap();
         assert!(status.success(), "mkfifo failed");
-        assert!(read_result_head(&fifo).is_none());
+        assert!(read_result_head(&dir, &w).is_none());
     }
 
     fn pass_outcome_feed(

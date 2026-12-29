@@ -52,7 +52,7 @@
 //!   Explicit `--since` cursors carry no generation and stay
 //!   generation-blind, exactly as before.
 
-use crate::registry::{self, Json, Worker};
+use crate::registry::{self, result::Stamp, Json, Worker};
 use crate::util::{display_safe, open_regular};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -145,13 +145,40 @@ pub(crate) fn read_pending_for_reader(
     reader: &ReaderKey,
 ) -> Result<PendingRead, String> {
     gc_cursors(root);
-    read_channel_pending(
+    let mut pending = read_channel_pending(
         root,
         &outbox_path(worker),
         &cursor_path_for_reader(root, &worker.name, reader),
         "inbox",
         options,
-    )
+    )?;
+    pending
+        .outcome
+        .warnings
+        .extend(foreign_results(root, worker, &pending.outcome.lines));
+    Ok(pending)
+}
+
+/// Name the result lines that are not about `worker` as it runs now. They are
+/// returned all the same, because the outbox is also its history.
+fn foreign_results(root: &Path, worker: &Worker, lines: &[InboxLine]) -> Option<String> {
+    let stamp = Stamp::of(root, worker);
+    let foreign: Vec<String> = lines
+        .iter()
+        .filter(|line| {
+            line.parsed
+                .as_ref()
+                .is_some_and(|value| stamp.is_foreign_value(value))
+        })
+        .map(|line| line.number.to_string())
+        .collect();
+    (!foreign.is_empty()).then(|| {
+        format!(
+            "{}: line {} of the outbox: a result of an earlier run of this worker, or of another project (see `incarnation` and `project` in the line)",
+            display_safe(&worker.name, false),
+            foreign.join(", ")
+        )
+    })
 }
 
 /// Scan complete lines since the cursor in `cursor_file` (or since

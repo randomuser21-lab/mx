@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 
 /// Why a Direct/Channel write `from -> to` was refused, naming the legal
 /// exit from `from` (SPEC-01 §8): `pending` leaves by approve/deny/sweep,
-/// settled workers revive only by an explicit restart, and
+/// settled workers revive by a message sent to them or by a restart, and
 /// `denied`/`killed` leave by no status write at all.
 fn transition_refusal(from: &str, to: &str, via: TransitionVia) -> String {
     let legal_exit = match from {
         "pending" => "only approve, deny or the approval sweep can move a pending worker",
         "done" | "error" | "paused" => {
-            "only an explicit restart can revive a done/error/paused worker"
+            "only `mx worker send` or a restart can reopen a done/error/paused worker"
         }
         "denied" | "killed" => "denied/killed are absorbing; no status write can move them",
         _ => "only a running/waiting worker may change status this way",
@@ -181,10 +181,35 @@ pub(crate) fn acquire_pane_send_lock(
     })
 }
 
-/// Send a prompt to a worker and mark it running, as one locked sequence.
+/// `mx worker send`: type a message into a worker and mark it running.
 ///
-/// `mx worker send` and `mx worker broadcast` both call this: doing
-/// `find` + `send_text` + `save` by hand could resurrect a record that a
+/// A settled worker (`done`, `error`, `paused`) is reopened: it is being asked
+/// for another turn, and only a running worker can report that turn, make
+/// `wait` wait for it and run the finish hook at its end.
+pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker, String> {
+    deliver(root, name, from, text, true)
+}
+
+/// One target of `mx worker broadcast`: like [`send_as`], but a settled worker
+/// stays settled, so that a word to a finished team does not un-finish it and
+/// hang every wait.
+pub(crate) fn send_without_reopening(
+    root: &Path,
+    name: &str,
+    from: &str,
+    text: &str,
+) -> Result<Worker, String> {
+    deliver(root, name, from, text, false)
+}
+
+/// Size of a worker's outbox, which every submitted result adds to.
+fn outbox_len(worker: &Worker) -> u64 {
+    std::fs::symlink_metadata(crate::inbox::outbox_path(worker)).map_or(0, |m| m.len())
+}
+
+/// Type a message and save what it does to the record, as one locked sequence.
+///
+/// Doing `find` + `send_text` + `save` by hand could resurrect a record that a
 /// concurrent kill removed in between. `from` names the sender (empty for an
 /// unattributed caller) so the message log tells children apart.
 ///
@@ -214,10 +239,18 @@ pub(crate) fn acquire_pane_send_lock(
 ///   same second, under the same session -- while typing is an `Err`,
 ///   never a resurrection.
 ///
-/// A settled worker stays settled: delivering a message to a done/error/
-/// paused/killed worker does not flip it back to running, so a broadcast to
-/// a finished team does not un-finish it and hang every wait.
-pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result<Worker, String> {
+/// The status is judged at the end, under the registry lock. A report that
+/// landed while the text was being typed stands: it may already be the answer,
+/// and reopening the worker then would leave it running with nothing to do. The
+/// worker loses no result either way, since `submit-result` always writes its
+/// line.
+fn deliver(
+    root: &Path,
+    name: &str,
+    from: &str,
+    text: &str,
+    reopen: bool,
+) -> Result<Worker, String> {
     // The recipient pane is a terminal, not a data channel: strip ESC
     // sequences and C0/C1/DEL controls (including an outgoing
     // bracketed-paste terminator) via the shared sanitizer before
@@ -233,7 +266,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
         return Err("message cannot be empty".to_string());
     }
     let snapshot = crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
-    // Delivery to a settled worker is legal - it must not revive it - so the
+    // Delivery to a settled worker is legal, so the
     // gate is pane liveness, not the record's status: a `done` worker whose
     // session is still up must still receive the text. The gate itself is
     // `locate_pane` below, under the pane lock.
@@ -256,7 +289,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     // name reused by a successor. Reads are atomic renames, so this
     // is a current snapshot; the incarnation checks around the
     // typing window catch a change that lands after it.
-    let current = crate::registry::find(root, name)?.ok_or_else(|| {
+    let mut current = crate::registry::find(root, name)?.ok_or_else(|| {
         format!(
             "worker `{}` was removed while the message was being delivered",
             display_safe(name, false)
@@ -270,6 +303,21 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
             display_safe(name, false)
         ));
     }
+    if current.is_starting() {
+        // The pane is still the inert placeholder, or not there at all.
+        return Err(format!(
+            "worker `{}` is still starting; message not sent, retry in a moment",
+            display_safe(name, false)
+        ));
+    }
+    // A report still queued in the status channel is older than this message:
+    // land it now, so it is neither taken for an answer to the message nor
+    // outranked by it.
+    let merge_queued = |worker: &mut Worker| {
+        crate::registry::merge_status_channels_into(root, std::slice::from_mut(worker), false);
+    };
+    merge_queued(&mut current);
+    let outbox_before = outbox_len(&current);
     let located = target
         .locate_pane(&session)
         .map_err(|e| format!("worker `{}` is not running: {e}", display_safe(name, false)))?;
@@ -321,15 +369,23 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
             display_safe(name, false)
         ));
     }
-    // A message to a settled worker is not a revival: done/error/paused/killed
-    // are terminal, and marking one running on delivery made a broadcast to a
-    // finished team un-finish every member and hang every wait. The worker may
-    // do the work; it is still the one that reports the new status.
-    if can_transition(&agent.status, "running", TransitionVia::Send) {
+    merge_queued(&mut agent);
+    let reported = agent.status != current.status
+        || agent.updated != current.updated
+        || outbox_len(&agent) != outbox_before;
+    // What a restart may revive, a message to that one worker may too.
+    let runs = can_transition(&agent.status, "running", TransitionVia::Send)
+        || (reopen
+            && !reported
+            && can_transition(&agent.status, "running", TransitionVia::Restart));
+    // A worker that is running already is left alone: a newer `updated` would
+    // only outrank a report another process is merging right now.
+    if runs && &*agent.status != "running" {
         agent.status = "running".into();
+        agent.turn_failures = 0;
+        agent.updated = crate::util::now_secs();
+        crate::registry::save(root, &agent)?;
     }
-    agent.updated = crate::util::now_secs();
-    crate::registry::save(root, &agent)?;
     // Only a landed send is logged, and the log line lands in the same
     // locked window as the save, so a kill cannot split them.
     if let Err(e) = crate::messages::append(root, name, from, &text) {

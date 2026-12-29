@@ -1,4 +1,4 @@
-use super::{is_finished_status, send_as, tmux_for};
+use super::{is_finished_status, send_without_reopening, tmux_for};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -98,15 +98,15 @@ pub(crate) fn scope_label(objective: Option<&str>, parent: Option<&str>) -> Stri
 /// Acting on the snapshot then would type into the wrong pane, revive
 /// a finished worker in all but status, or lose the target from the
 /// report entirely. The caller turns `Some(reason)` into the target's
-/// named `Failed:` entry without calling `send_as` at all, so nothing
+/// named `Failed:` entry without sending at all, so nothing
 /// is resurrected or saved on this path.
 ///
 /// Eligibility is not re-decided here: a worker already settled *in*
 /// the snapshot (done/error/paused/denied/killed with a live pane)
 /// was a settled target when the sender's scope was resolved, and
-/// `send_as`'s settled-delivery-without-revival semantics still
-/// apply to it. Only a transition *since* the snapshot — live at
-/// prescan, finished now — makes the snapshot stale for that target.
+/// a broadcast still delivers to it without reopening it. Only a
+/// transition *since* the snapshot — live at prescan, finished now —
+/// makes the snapshot stale for that target.
 fn snapshot_stale_reason(snapshot: &Worker, fresh: Option<&Worker>) -> Option<String> {
     let Some(fresh) = fresh else {
         return Some("disappeared since snapshot; not delivered".to_string());
@@ -169,7 +169,7 @@ fn snapshot_stale_reason(snapshot: &Worker, fresh: Option<&Worker>) -> Option<St
 /// failure, never a silent skip — when the record has disappeared,
 /// changed session/incarnation, or settled/been killed since the
 /// snapshot (see `snapshot_stale_reason`). The final report is built
-/// only from those per-target outcomes and the real `send_as` results,
+/// only from those per-target outcomes and the real send results,
 /// sorted, so a target lost to the race is named in `Failed:` rather
 /// than carried through as delivered on the snapshot's word.
 pub(crate) fn broadcast(
@@ -289,15 +289,15 @@ pub(crate) fn broadcast(
                     // before this target's send: the prescan is seconds
                     // and a queue wait old by the time a late thread
                     // reaches it. A stale target never reaches
-                    // `send_as`, so it cannot be typed into, saved or
+                    // the send, so it cannot be typed into, saved or
                     // resurrected here; it is reported by name below.
-                    // `send_as` keeps its own locked locate/save guard
+                    // The send keeps its own locked locate/save guard
                     // for races inside the send itself and stays the
                     // final arbiter of its outcome.
                     let outcome = match crate::registry::find(root, &w.name) {
                         Ok(fresh) => match snapshot_stale_reason(&w, fresh.as_ref()) {
                             Some(reason) => Err(reason),
-                            None => send_as(root, &w.name, &from, message),
+                            None => send_without_reopening(root, &w.name, &from, message),
                         },
                         // A record that cannot even be re-read is not a
                         // target to guess at: fail this send by name
@@ -346,6 +346,7 @@ mod tests {
             depth: usize::from(!parent.is_empty()),
             socket: "".into(),
             model: "".into(),
+            launch: crate::registry::Launch::default(),
             objective: crate::objective::slug(objective).into(),
             health: Health::Unknown,
             last_output_secs: None,
@@ -459,7 +460,7 @@ mod tests {
 
     #[test]
     fn a_target_settled_in_the_snapshot_itself_is_not_stale_for_that_alone() {
-        // Settled delivery without revival is `send_as` semantics: the
+        // A broadcast delivers to a settled worker without reopening it: the
         // re-check validates the snapshot, so an already-settled
         // snapshot target whose fresh record is still settled sends.
         let snapshot = {

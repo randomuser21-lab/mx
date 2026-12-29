@@ -409,11 +409,11 @@ pub(crate) const VERBS: &[Verb] = &[
         flags: &[flag("--fresh", false), flag("--model", true)],
         takes_free_text: false,
         fixed_positionals: 0,
-        one_line: "restart a worker; OMP resumes unless --fresh",
+        one_line: "restart a worker; resumes unless --fresh",
         example: "mx worker restart auth --fresh",
         usage: &[
             "worker restart NAME [--fresh] [--model NAME]",
-            "             restart; OMP resumes unless --fresh",
+            "             restart; resumes unless --fresh",
         ],
         page: WORKER_RESTART_HELP,
         in_index: true,

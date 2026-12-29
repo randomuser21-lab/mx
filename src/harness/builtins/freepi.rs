@@ -8,7 +8,7 @@
 //!
 //! Everything free-pi-specific lives here: the launch spec and the driver (task
 //! delivery, `mx install`, login check).
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::harness::ctx::{HarnessDriver, LoginCheck, TaskDelivery};
 
@@ -69,6 +69,10 @@ impl HarnessDriver for Driver {
         // seconds after the spawn. Ten presses at 1.1 s cover that window with
         // margin; every one after the successful submit is a no-op.
         10
+    }
+
+    fn shares_conversations(&self, dir: &Path, other: &Path) -> bool {
+        dir == other
     }
 
     fn login_check(&self) -> Option<LoginCheck> {

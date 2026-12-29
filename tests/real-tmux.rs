@@ -340,12 +340,18 @@ fn restart_kill_and_restore_after_the_server_died() {
     assert_eq!(lab.sessions(), "mx-a\n");
     assert_eq!(lab.status("b"), "absent");
 
+    // From here on this harness can resume, so the task is not sent again.
+    assert_eq!(lab.read("a", "task"), "x");
+    let config = state_dir_in(&lab.base.join("state"), &lab.project).join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text + "resume_args = [\"--continue\"]\n").unwrap();
     let server = lab.server();
     assert!(lab.tmux(&server, &["kill-server"]).0);
     while lab.tmux(&server, &["list-sessions"]).0 {}
     let said = lab.mx(&["restore"]);
     assert!(said.contains("restored"), "{said}");
     lab.wait_for("a", "starts", |text| text.lines().count() == 3);
+    assert_eq!(lab.read("a", "task"), "--continue");
     assert_eq!(lab.sessions(), "mx-a\n");
 }
 

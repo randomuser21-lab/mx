@@ -1,12 +1,8 @@
 //! `submit-result` coherence (T7 / comm06): a refused status transition
-//! must not leave an orphan outbox line behind, and a status is only
+//! is an error that keeps the result line, and a status is only
 //! affirmed once the registry record actually carries it.
 //!
-//! RED on the pre-fix tree, by reading `cmd_submit_result`: it appended
-//! the result line first and called `set_status` afterwards, so a worker
-//! already `done` submitting `--fail` got its refusal from `set_status`
-//! *after* a contradictory `error` line had landed in its outbox. The
-//! repli-canal cases pin the second half: when `set_status` can only
+//! The repli-canal cases pin the second half: when `set_status` can only
 //! queue the report in the status channel, the CLI used to print the
 //! requested status as already applied.
 
@@ -85,10 +81,10 @@ fn status_channel(p: &Project, record: &Path) -> PathBuf {
 
 /// A refused transition (`registry::record`: Direct writes may only move
 /// a running/waiting worker, or restate a settable status identically)
-/// appends nothing: no new outbox file, and a pre-existing legitimate
-/// line is byte-identical afterwards.
+/// loses no result: the line is appended after what is there, the command
+/// fails, and it says that the status did not change.
 #[test]
-fn submit_result_refused_transition_appends_no_outbox_line() {
+fn submit_result_refused_transition_keeps_the_result_line() {
     let p = Project::new("w2-submit-refused");
     write_config(&p.dir);
     let cases = [
@@ -111,7 +107,7 @@ fn submit_result_refused_transition_appends_no_outbox_line() {
             "",
         );
     }
-    // A legitimate earlier line: the refusal below must not add to it.
+    // An earlier line stays as it is.
     let prior = "{\"kind\":\"result\",\"ok\":true,\"status\":\"done\",\"summary\":\"first\"}\n";
     outbox_append(&p, "donw", prior);
 
@@ -129,7 +125,9 @@ fn submit_result_refused_transition_appends_no_outbox_line() {
             "{name} ({status}) submit {flag} must be refused: {out}"
         );
         assert!(
-            err.contains("status transition") && err.contains("refused"),
+            err.contains("status transition")
+                && err.contains("refused")
+                && err.contains("did not change"),
             "{name} refusal must name the transition: {err}"
         );
         assert!(
@@ -137,15 +135,11 @@ fn submit_result_refused_transition_appends_no_outbox_line() {
             "{name} record moved on a refused submit"
         );
         let outbox = p.dir.join("sandbox").join(name).join("OUTBOX.jsonl");
-        if name == "donw" {
-            assert_eq!(
-                fs::read_to_string(&outbox).unwrap(),
-                prior,
-                "refused submit appended an orphan line"
-            );
-        } else {
-            assert!(!outbox.exists(), "{name}: refused submit created an outbox");
-        }
+        let text = fs::read_to_string(&outbox).unwrap();
+        let before = if name == "donw" { prior } else { "" };
+        let added = text.strip_prefix(before).unwrap();
+        assert_eq!(added.lines().count(), 1, "{name}: {text}");
+        assert!(added.contains("\"summary\":\"contradictory\""), "{text}");
     }
 }
 
@@ -236,15 +230,24 @@ fn queued_submit_fallback_is_not_affirmed_until_the_merge() {
     spawn_one(&p, "qsubmit");
     let record = spawned_record(&p, "qsubmit");
     let channel = status_channel(&p, &record);
+    // The worker has been running for a while.
+    let text = fs::read_to_string(&record).unwrap();
+    let (head, tail) = text.split_once("\"updated\": ").unwrap();
+    let tail = tail.split_once(',').unwrap().1;
+    fs::write(&record, format!("{head}\"updated\": 1,{tail}")).unwrap();
     let lock = break_registry_lock(&p);
 
-    let (ok, out, err) = p.run(&[
+    let submit = [
         "worker",
         "submit-result",
         "qsubmit",
         "--summary",
         "queued result",
-    ]);
+    ];
+    // P0-03: `queued` can read as a failure, and the retry is the same report.
+    let (ok, _, err) = p.run(&submit);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&submit);
     fs::remove_dir(&lock).unwrap();
     assert!(ok, "{err}");
     assert!(out.contains("queued"), "{out}");
