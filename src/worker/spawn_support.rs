@@ -432,6 +432,7 @@ pub(crate) fn build_record(
         socket: socket.into(),
         objective: objective_slug.into(),
         model: request.model.trim().into(),
+        launch: crate::registry::Launch::default(),
         // Not in the record: a freshly spawned worker has not been judged yet.
         health: Health::Unknown,
         last_output_secs: None,

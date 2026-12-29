@@ -15,12 +15,15 @@ pub(crate) struct HarnessCtx<'a> {
     /// configuration relative to where they start.
     pub dir: &'a Path,
     /// Durable tmux session name, used to isolate per-worker state.
-    ///
-    /// Whether this launch resumes or starts fresh is not here: a driver never
-    /// decides it. `resume_args` (config) or [`HarnessDriver::continues_conversation`]
-    /// answers it for the whole spawn path, so a driver that gains a resume
-    /// channel does not also have to duplicate the rule.
     pub session: &'a str,
+    /// The harness's configured `args`: a user may already choose the
+    /// conversation there, and two such flags contradict each other.
+    pub args: &'a [String],
+    /// Id mx chose for this worker's conversation. Empty when there is none to
+    /// use: an older record, or `resume_args` that choose the conversation.
+    pub conversation: &'a str,
+    /// Continue that conversation rather than start it.
+    pub resume: bool,
 }
 
 /// The argv a driver contributes to a spawn. A driver that must also write a
@@ -32,6 +35,22 @@ pub(crate) struct SpawnPlan {
     /// replace the task prompt, so anything that must precede the prompt has to
     /// ride here.
     pub args: Vec<String>,
+}
+
+/// Whether the conversation of a worker can be continued.
+pub(crate) enum Saved {
+    Yes,
+    /// The harness continues it when it exists and starts it otherwise, and mx
+    /// cannot tell which: the prompt has to carry the task again.
+    Unknown,
+    /// Why not, for the warning.
+    No(&'static str),
+}
+
+/// Whether `args` already carry one of `flags`, as `--flag` or `--flag=value`.
+pub(super) fn has_flag(args: &[String], flags: &[&str]) -> bool {
+    args.iter()
+        .any(|arg| flags.contains(&arg.split('=').next().unwrap_or(arg)))
 }
 
 /// How a freshly spawned worker receives its task.
@@ -81,12 +100,17 @@ pub(crate) trait HarnessDriver: Sync {
         self.task_delivery() == TaskDelivery::Keys
     }
 
-    /// Whether a restart of this harness continues the conversation it already
-    /// has, so the task must not be sent twice. `resume_args` covers the
-    /// harnesses that resume through their own command line; OMP resumes through
-    /// a spawn-plan argument and overrides this. The default is false: a restart
+    /// Whether the conversation in `ctx` can be continued, for a harness
+    /// without `resume_args`. The default is a harness that cannot: a restart
     /// is then a new conversation and the task is delivered again.
-    fn continues_conversation(&self) -> bool {
+    fn saved_conversation(&self, _ctx: &HarnessCtx<'_>) -> Saved {
+        Saved::No("this harness cannot resume a conversation")
+    }
+
+    /// Whether two workers in these directories share the pool the built-in
+    /// `resume_args` pick the latest conversation from. A harness with one
+    /// directory per worker shares nothing.
+    fn shares_conversations(&self, _dir: &Path, _other: &Path) -> bool {
         false
     }
 

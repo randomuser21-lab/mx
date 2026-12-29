@@ -1,5 +1,5 @@
 use super::json::Json;
-use super::record::{Worker, KNOWN_STATUSES};
+use super::record::{Launch, Worker, KNOWN_STATUSES};
 use super::scan::{scan_literal, scan_number, scan_slice, scan_string, scan_string_into};
 use crate::util::{display_safe, O_NOFOLLOW, O_NONBLOCK};
 use std::collections::{HashMap, HashSet};
@@ -41,6 +41,8 @@ const KNOWN_RECORD_KEYS: &[&str] = &[
     "socket",
     "objective",
     "model",
+    "starting",
+    "conversation",
     "version",
     "turn_failures",
 ];
@@ -188,6 +190,8 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
     let mut socket = None;
     let mut objective = None;
     let mut model = None;
+    let mut starting = None;
+    let mut conversation = None;
     let mut turn_failures = None;
     // Schema version: absent means a legacy v0 record, which is tolerated
     // and upgraded to version 1 on rewrite. The value is not kept: this
@@ -238,6 +242,8 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
             "socket" if socket.is_none() => socket = Some(scan.string()?),
             "objective" if objective.is_none() => objective = Some(scan.string()?),
             "model" if model.is_none() => model = Some(scan.string()?),
+            "starting" if starting.is_none() => starting = scan.u64()?,
+            "conversation" if conversation.is_none() => conversation = Some(scan.string()?),
             "turn_failures" if turn_failures.is_none() => turn_failures = scan.u64()?,
             "version" if !version_seen => {
                 version_seen = true;
@@ -309,6 +315,10 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
         socket: intern(&socket.unwrap_or_default()),
         objective: objective.unwrap_or_default().into(),
         model: intern(&model.unwrap_or_default()),
+        launch: Launch {
+            starting,
+            conversation: conversation.unwrap_or_default().into(),
+        },
         // Present only on an error mx inferred.
         turn_failures: turn_failures.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
         // Not in the record: a parsed worker has not been judged yet.

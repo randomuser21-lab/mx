@@ -303,6 +303,13 @@ fn deliver(
             display_safe(name, false)
         ));
     }
+    if current.is_starting() {
+        // The pane is still the inert placeholder, or not there at all.
+        return Err(format!(
+            "worker `{}` is still starting; message not sent, retry in a moment",
+            display_safe(name, false)
+        ));
+    }
     // A report still queued in the status channel is older than this message:
     // land it now, so it is neither taken for an answer to the message nor
     // outranked by it.

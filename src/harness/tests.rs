@@ -44,8 +44,6 @@ fn a_custom_harness_stays_custom() {
     for name in ["company", "pilot", "pix", "code", "primes"] {
         assert_eq!(from_name(name).spec.name, "", "{name}");
     }
-    assert!(!from_name("company").continues_conversation());
-    assert!(from_name("omp").continues_conversation());
 }
 
 #[test]
@@ -81,30 +79,78 @@ fn a_harness_without_a_prompt_argument_receives_keys() {
 
 #[test]
 fn every_builtin_declares_whether_a_restart_keeps_its_conversation() {
-    // The rule `restart` applies is exactly this one: a harness with resume
-    // arguments, or a driver that says it continues its conversation, must not
-    // be handed the task again. Pinning the answer per built-in here keeps a
-    // new driver from inheriting the wrong side silently (a duplicated task on
-    // one side, an empty conversation on the other).
-    let continues = |b: &Builtin| b.continues_conversation() || !b.spec.resume_args.is_empty();
+    // Pinning the answer per built-in keeps a new driver from inheriting the
+    // wrong side silently (a duplicated task on one side, an empty
+    // conversation on the other). `resume_args` continue a conversation, and so
+    // does a driver that takes the id mx chose.
+    let root = crate::util::TempRoot::new("hresume");
     for (builtin, expected) in [
-        (&claude::BUILTIN, false),
+        (&claude::BUILTIN, true),
         (&codex::BUILTIN, false),
         (&freebuff::BUILTIN, true),
         (&omp::BUILTIN, true),
         (&pi::BUILTIN, false),
         (&freepi::BUILTIN, true),
-        (&opencode::BUILTIN, false),
+        (&opencode::BUILTIN, true),
         (&unharnessed::BUILTIN, true),
     ] {
-        assert_eq!(
-            continues(builtin),
-            expected,
-            "{}: restart {} resend the task",
-            builtin.spec.name,
-            if expected { "must not" } else { "must" }
-        );
+        let name = builtin.spec.name;
+        let by_args = !builtin.spec.resume_args.is_empty();
+        // Codex's plan writes under CODEX_HOME, which is the real one here.
+        let by_id = !by_args && !std::ptr::eq(builtin, &raw const codex::BUILTIN) && {
+            let ctx = HarnessCtx {
+                conversation: "ID-SENTINEL",
+                resume: true,
+                ..test_ctx(root.path())
+            };
+            let plan = builtin.driver.spawn_plan(&ctx).unwrap();
+            plan.args.iter().any(|arg| arg.contains("ID-SENTINEL"))
+        };
+        assert_eq!(by_args || by_id, expected, "{name}");
     }
+}
+
+fn test_ctx(root: &std::path::Path) -> HarnessCtx<'_> {
+    HarnessCtx {
+        worker: "w",
+        root,
+        dir: root,
+        session: "mx-w",
+        args: &[],
+        conversation: "",
+        resume: false,
+    }
+}
+
+/// P0-04, P1-07: the id mx chose is what a restart continues, and a user's own
+/// choice in `args` wins over it.
+#[test]
+fn claude_and_opencode_pin_the_conversation_of_their_worker() {
+    let root = crate::util::TempRoot::new("hpin");
+    let plan = |builtin: &Builtin, args: &[String], resume: bool| {
+        let ctx = HarnessCtx {
+            args,
+            conversation: "0b9e-id",
+            resume,
+            ..test_ctx(root.path())
+        };
+        builtin.driver.spawn_plan(&ctx).unwrap().args
+    };
+    let claude = |args: &[String], resume| plan(&claude::BUILTIN, args, resume);
+    assert_eq!(claude(&[], false), ["--session-id", "0b9e-id"]);
+    assert_eq!(claude(&[], true), ["--resume", "0b9e-id"]);
+    let own = ["--resume=mine".to_string()];
+    assert!(claude(&own, true).is_empty());
+
+    let first = plan(&opencode::BUILTIN, &[], false);
+    let key = crate::util::slugify(&crate::util::session_key("w", root.path()));
+    assert_eq!(
+        first,
+        ["--session".to_string(), format!("ses_{key}-0b9e-id")]
+    );
+    assert_eq!(first, plan(&opencode::BUILTIN, &[], true));
+    let own = ["-c".to_string()];
+    assert!(plan(&opencode::BUILTIN, &own, true).is_empty());
 }
 
 #[test]
@@ -121,14 +167,12 @@ fn freepi_gets_a_single_line_and_a_burst_of_enters() {
 
 #[test]
 fn opencode_delivers_its_task_in_argv_without_typing() {
-    // OpenCode 2.4.2 takes the task through `--prompt` and pins a stable
-    // `--session`, so nothing is typed and no Enter is pressed.
+    // OpenCode 2.4.2 takes the task through `--prompt`, so nothing is typed and
+    // no Enter is pressed.
     assert_eq!(opencode::BUILTIN.task_delivery(), TaskDelivery::Argv);
     assert_eq!(opencode::BUILTIN.submit_presses(), 0);
-    // A restart re-sends the task from argv (`resume_args` is empty and the
-    // driver does not claim to continue the conversation).
+    // A restart prompts it again, in the session the driver pins.
     assert!(opencode::BUILTIN.spec.resume_args.is_empty());
-    assert!(!opencode::BUILTIN.continues_conversation());
 }
 
 fn brief_vars(brief: &str) -> crate::config::Vars<'_> {
@@ -156,13 +200,13 @@ fn opencode_carries_the_brief_in_its_prompt_argv() {
     // HA-01 option F: no system-prompt flag
     // exists, so the per-worker brief rides in `--prompt` ahead of the
     // task (the free-pi user-text precedent, delivered by argv instead
-    // of keys). The exact command pins order and the stable session.
+    // of keys). The exact command pins the order.
     let cfg = crate::config::Config::default();
     let h = cfg.harness("opencode").unwrap();
     let cmd = h.build_command(&brief_vars("BRIEF-SENTINEL"));
     assert_eq!(
         cmd,
-        "opencode --prompt 'BRIEF-SENTINEL\n\nYour first task:\nTASK-SENTINEL' --session ses_mx-w"
+        "opencode --prompt 'BRIEF-SENTINEL\n\nYour first task:\nTASK-SENTINEL'"
     );
     // Brief disabled (`general.brief = false`): the brief expands empty
     // and only the label remains ahead of the task. Accepted and pinned
@@ -170,7 +214,7 @@ fn opencode_carries_the_brief_in_its_prompt_argv() {
     let cmd = h.build_command(&brief_vars(""));
     assert_eq!(
         cmd,
-        "opencode --prompt '\n\nYour first task:\nTASK-SENTINEL' --session ses_mx-w"
+        "opencode --prompt '\n\nYour first task:\nTASK-SENTINEL'"
     );
     assert!(!cmd.contains("BRIEF-SENTINEL"), "{cmd}");
 }
@@ -313,12 +357,7 @@ fn the_free_harnesses_and_opencode_report_a_login_file() {
 #[test]
 fn unharnessed_gets_a_private_session_directory_on_every_launch() {
     let root = crate::util::TempRoot::new("huh");
-    let ctx = HarnessCtx {
-        worker: "w",
-        root: root.path(),
-        dir: root.path(),
-        session: "mx-w",
-    };
+    let ctx = test_ctx(root.path());
     let plan = unharnessed::BUILTIN.driver.spawn_plan(&ctx).unwrap();
     assert_eq!(plan.args[0], "--session-dir");
     assert_eq!(
@@ -350,8 +389,7 @@ fn every_builtin_is_fully_wired() {
     // The static half of "perfectly supported": every built-in name
     // resolves to a non-Custom driver, round-trips through as_str, has a
     // default config entry with a non-empty command, and its spawn plan is
-    // well-formed on both a fresh launch and a resume (no panic, and a
-    // resume of an isolating harness carries --continue).
+    // well-formed (no panic, and no --continue in it).
     let cfg = crate::config::Config::default();
     for builtin in BUILTINS {
         let name = builtin.spec.name;
@@ -362,23 +400,14 @@ fn every_builtin_is_fully_wired() {
         assert!(!h.command.trim().is_empty(), "{name} command");
 
         let root = crate::util::TempRoot::new("wire");
-        let base = HarnessCtx {
-            worker: "w",
-            root: root.path(),
-            dir: root.path(),
-            session: "mx-w",
-        };
+        let base = test_ctx(root.path());
         // Codex's spawn plan writes a trust profile under CODEX_HOME (the
         // real home); the isolated integration suite covers it, so the
         // static check skips the plan for Codex to avoid touching $HOME.
         if std::ptr::eq(kind, &raw const codex::BUILTIN) {
             continue;
         }
-        let fresh = driver.spawn_plan(&base).expect("fresh spawn plan");
-        let resumed = driver.spawn_plan(&base).expect("resume spawn plan");
-        // The plan is the same either way: a resume is expressed by
-        // `resume_args` (or `continues_conversation`), never by plan arguments.
-        assert_eq!(fresh.args, resumed.args, "{name} plan differs on a resume");
+        let fresh = driver.spawn_plan(&base).expect("spawn plan");
         assert!(
             !fresh.args.contains(&"--continue".to_string()),
             "{name}: --continue belongs to resume_args, not the plan"

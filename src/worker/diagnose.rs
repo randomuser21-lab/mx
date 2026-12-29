@@ -36,6 +36,8 @@ struct Look {
 /// again without it, and the dashboard refreshes two lists in turn.
 #[derive(Default)]
 pub(crate) struct Observed {
+    /// tmux id of the pane all of this is about.
+    pane_id: Box<str>,
     look: Option<Look>,
     turn_failures: u32,
     turn_retry_at: Option<TurnRecheck>,
@@ -61,11 +63,18 @@ pub(crate) fn keep_observed(observed: ObservedMap) {
 }
 
 impl Observed {
-    /// Drop the last capture unless the pane still shows it. The stamp counts
+    /// Forget everything when the worker has another pane: a restore keeps the
+    /// incarnation. Else drop the last capture unless the pane still shows it. The stamp counts
     /// whole seconds, so it vouches only for a capture made in a later one.
     /// `alone`: the session has one pane, so the stamp is that of the pane
     /// `capture` reads.
-    pub(crate) fn begin(&mut self, pane: Option<&Pane>, alone: bool) {
+    pub(crate) fn begin(&mut self, pane_id: &str, pane: Option<&Pane>, alone: bool) {
+        if *self.pane_id != *pane_id {
+            *self = Observed {
+                pane_id: pane_id.into(),
+                ..Observed::default()
+            };
+        }
         let stamp = pane.map_or(0, |pane| pane.activity);
         self.look
             .take_if(|look| !(alone && stamp > 0 && look.activity == stamp && look.at > stamp));
@@ -379,8 +388,10 @@ mod tests {
 
     #[test]
     fn a_capture_is_kept_only_while_the_pane_shows_it() {
-        let kept = |at, stamp, alone| {
+        let kept = |id, at, stamp, alone| {
             let mut observed = Observed {
+                pane_id: "%1".into(),
+                turn_failures: 2,
                 look: Some(Look {
                     activity: 50,
                     at,
@@ -389,13 +400,21 @@ mod tests {
                 }),
                 ..Observed::default()
             };
-            observed.begin(Some(&pane(stamp)), alone);
+            observed.begin(id, Some(&pane(stamp)), alone);
+            assert_eq!(observed.turn_failures, if id == "%1" { 2 } else { 0 });
             observed.look.is_some()
         };
-        assert!(kept(51, 50, true));
-        assert!(!kept(51, 51, true), "the pane wrote since");
-        assert!(!kept(50, 50, true), "it may have written later that second");
-        assert!(!kept(51, 50, false), "the stamp may be another pane's");
+        assert!(kept("%1", 51, 50, true));
+        assert!(!kept("%1", 51, 51, true), "the pane wrote since");
+        assert!(
+            !kept("%1", 50, 50, true),
+            "it may have written later that second"
+        );
+        assert!(
+            !kept("%1", 51, 50, false),
+            "the stamp may be another pane's"
+        );
+        assert!(!kept("%2", 51, 50, true), "the worker was relaunched");
     }
 
     #[test]

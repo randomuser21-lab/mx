@@ -156,15 +156,6 @@ pub(crate) fn exact(name: &str) -> Option<&'static Builtin> {
 }
 
 impl Builtin {
-    /// Whether a restart continues this harness's conversation, so the task
-    /// must not be delivered twice (see the driver hook). Production code asks
-    /// [`continues_task`](Self::continues_task), which folds the config half in;
-    /// this is the driver's answer alone, which the harness tests pin.
-    #[cfg(test)]
-    pub(crate) fn continues_conversation(self) -> bool {
-        self.driver.continues_conversation()
-    }
-
     /// The per-worker conversation directory this harness owns, if any: created
     /// by its spawn plan, removed by `mx worker kill --forget`.
     pub(crate) fn session_state_dir(
@@ -187,17 +178,6 @@ impl Builtin {
     /// True for Codex only, alias included. Used where the Codex UI itself is
     /// the concern (doctor checks the flags that keep its pane observable),
     /// never for status decisions.
-    /// Whether a restart of this harness keeps the conversation, i.e. the
-    /// restarted worker does not need the task retyped. It is one rule with two
-    /// sources — the driver's `continues_conversation` hook and the spec's
-    /// `resume_args` — and callers must not spell the disjunction themselves:
-    /// `worker/restart.rs` had it twice and `harness/tests.rs` a third time, so
-    /// adding a harness that resumes one way but not the other could pass all
-    /// three by luck.
-    pub(crate) fn continues_task(self, resume_args: &[String]) -> bool {
-        self.driver.continues_conversation() || !resume_args.is_empty()
-    }
-
     pub(crate) fn is_codex(self) -> bool {
         self.spec.name == "codex"
     }

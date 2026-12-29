@@ -492,8 +492,9 @@ mx worker deny NAME [REASON]
 mx worker open NAME
 ```
 
-- `restart` restarts the harness in the same tmux session. OMP resumes its last
-  conversation; `--fresh` starts a new one. Omitted options keep the recorded
+- `restart` restarts the harness in the same tmux session. The worker resumes
+  its conversation when the harness can, and otherwise gets its task again;
+  `--fresh` starts a new one. Omitted options keep the recorded
   values, and `--model` pins a new model (an empty value clears it).
 - `kill` closes the session and prints `NAME closed`; the record stays listed
   until `--forget`, which prints `NAME removed`. Children of the worker are

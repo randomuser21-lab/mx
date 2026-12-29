@@ -95,6 +95,12 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
         field!("turn_failures", w.turn_failures.to_string());
     }
     if !presentation {
+        if let Some(at) = w.launch.starting {
+            field!("starting", at.to_string());
+        }
+        if !w.launch.conversation.is_empty() {
+            field_json!("conversation", &w.launch.conversation);
+        }
         // RG-01: re-emit the unknown pairs this process parsed off this
         // record, in the order it read them, so a downgrade rewrite cannot
         // silently drop a field a newer mx wrote.

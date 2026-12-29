@@ -66,8 +66,8 @@ impl Default for WaitRequest {
 /// incarnation than the one first seen (a same-name respawn: the
 /// session+created+token incarnation key differs). A brief absence that
 /// resolves to the same incarnation is not a disappearance:
-/// approve and restore remove and rewrite the record under the
-/// same token (a restart mints a new one), so an absence is given
+/// approve and restore rewrite the record under the
+/// same token (a restart mints a new one), and an absence is given
 /// the unknown-name
 /// grace to reappear before it can end the wait. A worker that was
 /// never seen is not listed here: a requested name that never
@@ -227,7 +227,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         // replacement keeps the original in `first_seen`, so it
         // still reads as disappeared at the end even if the new
         // incarnation finishes). Absent names start a grace clock:
-        // approve/restore remove and rewrite a record under the same
+        // approve/restore rewrite a record under the same
         // incarnation (token preserved), so a name that reappears
         // inside the grace clears its clock and is not a
         // disappearance -- a restart mints a new token, so its name
@@ -327,7 +327,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                 // "finished: none. pending: none" for a worker still
                 // awaiting approval. It is pending work until
                 // approve/deny/sweep moves it, never finished.
-                if &*w.status == "pending" {
+                if &*w.status == "pending" || w.is_starting() {
                     return true;
                 }
                 // A pane whose tail names a cause will not recover on its own.

@@ -19,6 +19,7 @@ fn json_round_trip() {
         depth: 0,
         socket: "".into(),
         model: "".into(),
+        launch: crate::registry::Launch::default(),
         objective: "".into(),
         health: crate::registry::Health::Unknown,
         last_output_secs: None,
@@ -50,7 +51,7 @@ fn json_round_trip() {
     );
 }
 
-/// The record is what `respawn_record` compares to detect a concurrent
+/// The record is what `restore` compares to detect a concurrent
 /// edit, so presentation-only liveness must not change a single byte of
 /// it — including across a write, read and second write.
 #[test]
@@ -219,6 +220,7 @@ pub(crate) fn sample(name: &str, updated: u64) -> Worker {
         depth: 0,
         socket: "".into(),
         model: "".into(),
+        launch: crate::registry::Launch::default(),
         objective: "".into(),
         health: crate::registry::Health::Unknown,
         last_output_secs: None,

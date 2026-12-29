@@ -73,12 +73,6 @@ impl HarnessDriver for Driver {
         Ok(SpawnPlan { args })
     }
 
-    fn continues_conversation(&self) -> bool {
-        // The per-worker session directory plus `resume_args`' `--continue`
-        // reloads this worker's last conversation.
-        true
-    }
-
     fn session_state_dir(&self, root: &Path, session: &str) -> Option<PathBuf> {
         Some(omp_session_dir(root, session))
     }
@@ -97,6 +91,9 @@ mod tests {
             root: root.path(),
             dir: root.path(),
             session: "mx-w",
+            args: &[],
+            conversation: "",
+            resume: false,
         };
         let plan = Driver.spawn_plan(&ctx).unwrap();
         assert_eq!(plan.args.first().map(String::as_str), Some("--session-dir"));
@@ -113,7 +110,6 @@ mod tests {
         // on a resume: one source for the resume rule.
         assert_eq!(Driver.spawn_plan(&ctx).unwrap().args, plan.args);
         assert_eq!(SPEC.resume_args, ["--continue"]);
-        assert!(Driver.continues_conversation());
         assert_eq!(
             Driver.session_state_dir(root.path(), "mx-w"),
             Some(omp_session_dir(root.path(), "mx-w"))
