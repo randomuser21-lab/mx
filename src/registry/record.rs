@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::sync::{
-    Arc, LazyLock, Mutex,
     atomic::{AtomicU64, Ordering},
+    Arc, LazyLock, Mutex,
 };
 
 /// Every status a record may carry on disk, in canonical order (SPEC-01 §1).
@@ -90,8 +90,7 @@ pub(crate) fn can_transition(from: &str, to: &str, via: TransitionVia) -> bool {
     const PERSISTED: &[&str] = RECORD_STATUSES;
     match via {
         TransitionVia::Direct | TransitionVia::Channel => {
-            SETTABLE_STATUSES.contains(&to)
-                && (from == to || matches!(from, "running" | "waiting"))
+            SETTABLE_STATUSES.contains(&to) && (from == to || matches!(from, "running" | "waiting"))
         }
         TransitionVia::Refresh => {
             (from == to && KNOWN.contains(&from))
@@ -111,17 +110,12 @@ pub(crate) fn can_transition(from: &str, to: &str, via: TransitionVia) -> bool {
                 )
         }
         TransitionVia::Restore => {
-            matches!(to, "running" | "waiting")
-                && matches!(from, "running" | "waiting" | "exited")
+            matches!(to, "running" | "waiting") && matches!(from, "running" | "waiting" | "exited")
         }
         TransitionVia::Approve => from == "pending" && matches!(to, "running" | "waiting"),
         TransitionVia::Deny | TransitionVia::Sweep => from == "pending" && to == "denied",
         TransitionVia::Kill => {
-            to == "killed"
-                && matches!(
-                    from,
-                    "running" | "waiting" | "done" | "error" | "paused"
-                )
+            to == "killed" && matches!(from, "running" | "waiting" | "done" | "error" | "paused")
         }
     }
 }
@@ -205,7 +199,9 @@ pub(crate) struct Worker {
 pub(crate) fn intern(text: &str) -> Arc<str> {
     static CACHE: LazyLock<Mutex<HashMap<Box<str>, Arc<str>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
-    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(existing) = cache.get(text) {
         return existing.clone();
     }
@@ -287,10 +283,7 @@ impl Worker {
         if self.session != other.session || self.created != other.created {
             return false;
         }
-        match (
-            self.incarnation.is_empty(),
-            other.incarnation.is_empty(),
-        ) {
+        match (self.incarnation.is_empty(), other.incarnation.is_empty()) {
             (false, false) => self.incarnation == other.incarnation,
             (true, true) => true,
             _ => false,
@@ -341,7 +334,9 @@ mod transition_tests {
     #[test]
     fn direct_and_channel_refuse_every_terminal_or_pending_revival() {
         for via in [TransitionVia::Direct, TransitionVia::Channel] {
-            for from in ["pending", "done", "error", "paused", "denied", "killed", "exited"] {
+            for from in [
+                "pending", "done", "error", "paused", "denied", "killed", "exited",
+            ] {
                 assert!(
                     !can_transition(from, "running", via),
                     "{from} -> running via {via:?} must be refused"
@@ -366,19 +361,34 @@ mod transition_tests {
     #[test]
     fn restart_revives_settled_workers_but_never_pending_denied_or_killed() {
         for from in ["running", "waiting", "done", "error", "paused", "exited"] {
-            assert!(can_transition(from, "running", TransitionVia::Restart), "{from}");
-            assert!(can_transition(from, "waiting", TransitionVia::Restart), "{from}");
+            assert!(
+                can_transition(from, "running", TransitionVia::Restart),
+                "{from}"
+            );
+            assert!(
+                can_transition(from, "waiting", TransitionVia::Restart),
+                "{from}"
+            );
         }
         for from in ["pending", "denied", "killed"] {
-            assert!(!can_transition(from, "running", TransitionVia::Restart), "{from}");
+            assert!(
+                !can_transition(from, "running", TransitionVia::Restart),
+                "{from}"
+            );
         }
         // Restore is narrower still: only living (or synthesized-exited)
         // workers automatic respawn, never a pending request (LC-02).
         for from in ["running", "waiting", "exited"] {
-            assert!(can_transition(from, "running", TransitionVia::Restore), "{from}");
+            assert!(
+                can_transition(from, "running", TransitionVia::Restore),
+                "{from}"
+            );
         }
         for from in ["pending", "done", "error", "paused", "denied", "killed"] {
-            assert!(!can_transition(from, "running", TransitionVia::Restore), "{from}");
+            assert!(
+                !can_transition(from, "running", TransitionVia::Restore),
+                "{from}"
+            );
         }
     }
 

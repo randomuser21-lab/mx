@@ -1,6 +1,6 @@
-use crate::tmux::Tmux;
 use super::{tmux_for, turn_failure_reason};
 use crate::registry::Worker;
+use crate::tmux::Tmux;
 // `Health` used to be defined here; the record field owns it now
 // (`registry/health.rs`), and this re-export keeps every `worker::Health`
 // spelling in the tree — and `super::Health` inside `worker` — unchanged.
@@ -83,11 +83,7 @@ pub(crate) fn set_health(worker: &mut Worker, pane: Option<&Pane>, now: u64) {
 ///
 /// The capture is the only thing that needs a live tmux; the matching itself
 /// is [`diagnose_tail`], kept pure so every branch is unit-testable.
-pub(crate) fn failing_tail(
-    tmux: &Tmux,
-    session: &str,
-    command: &str,
-) -> Option<String> {
+pub(crate) fn failing_tail(tmux: &Tmux, session: &str, command: &str) -> Option<String> {
     let text = tmux.capture(session, 40).ok()?;
     diagnose_tail(&text, command)
 }

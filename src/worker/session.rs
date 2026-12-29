@@ -1,3 +1,4 @@
+use super::is_terminal_status;
 use super::missing_harness_hint;
 use crate::config::Config;
 use crate::registry::Worker;
@@ -5,7 +6,6 @@ use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::Path;
 use std::time::Duration;
-use super::is_terminal_status;
 
 /// Combine a primary failure with a rollback that could not complete.
 ///
@@ -21,10 +21,7 @@ pub(crate) fn combined_error(scope: &str, action: &str, primary: &str, rollback:
     let note = format!("rollback of {action} {rollback}");
     crate::log::warning(
         scope,
-        &format!(
-            "{note}; primary error: {}",
-            display_safe(primary, false)
-        ),
+        &format!("{note}; primary error: {}", display_safe(primary, false)),
     );
     format!("{primary} ({note})")
 }
@@ -35,7 +32,10 @@ pub(crate) fn combined_error(scope: &str, action: &str, primary: &str, rollback:
 /// launch below starts the harness process and can block for seconds, and the
 /// flock must not cover it. A launch that fails leaves no record, no session
 /// and nothing left behind.
-#[expect(clippy::too_many_arguments, reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away"
+)]
 pub(crate) fn start_session(
     root: &Path,
     cfg: &Config,
@@ -85,8 +85,7 @@ pub(crate) fn start_session(
         Err(_) => {}
         // Same incarnation and not terminal: the ordinary spawn, keep going.
         Ok(Some(current))
-            if current.same_incarnation(agent)
-                && !is_terminal_status(&current.status) => {}
+            if current.same_incarnation(agent) && !is_terminal_status(&current.status) => {}
         Ok(Some(current)) if current.same_incarnation(agent) => {
             let primary = format!(
                 "worker `{}` was settled ({}) while it was starting",
@@ -131,7 +130,10 @@ pub(crate) fn start_session(
 /// CLI refuses a positional prompt — types the task into the pane. The task is
 /// skipped on a resume: the saved conversation already contains the original
 /// task, and typing it again would duplicate it.
-#[expect(clippy::too_many_arguments, reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away"
+)]
 pub(crate) fn post_session_warnings(
     root: &Path,
     cfg: &Config,
@@ -314,22 +316,14 @@ pub(crate) fn deliver_task_by_keys(
 /// last non-empty line is checked: a wrapped long prompt keeps its last
 /// characters at the cursor, while free-pi rotates an ad and a credit counter
 /// elsewhere on the screen.
-pub(crate) fn composer_holds(
-    tmux: &Tmux,
-    session: &str,
-    payload: &str,
-) -> bool {
+pub(crate) fn composer_holds(tmux: &Tmux, session: &str, payload: &str) -> bool {
     composer_holds_capture(tmux.capture(session, 12), payload)
 }
 
 /// `composer_holds` for one pane addressed by its immutable
 /// `pane_id` (`%N`): the check reads the incarnation the caller
 /// located, not a session's successor pane.
-pub(crate) fn composer_holds_pane(
-    tmux: &Tmux,
-    pane_id: &str,
-    payload: &str,
-) -> bool {
+pub(crate) fn composer_holds_pane(tmux: &Tmux, pane_id: &str, payload: &str) -> bool {
     composer_holds_capture(tmux.capture_pane(pane_id, 12), payload)
 }
 
@@ -404,9 +398,7 @@ fn confirm_submitted_inner(
         if !composer_holds() {
             crate::log::warning(
                 "send",
-                &format!(
-                    "message still parked in `{name}` after the submit; pressed Enter again"
-                ),
+                &format!("message still parked in `{name}` after the submit; pressed Enter again"),
             );
             return Ok(());
         }
@@ -450,11 +442,7 @@ pub(crate) fn collapse_to_one_line(text: &str) -> String {
 /// Wait until the pane stops changing, so the paste is fully applied before the
 /// Enter is sent. Bounded: a harness that animates forever must not hold the
 /// spawn.
-pub(crate) fn wait_for_pane_quiet(
-    tmux: &Tmux,
-    session: &str,
-    cap: std::time::Duration,
-) {
+pub(crate) fn wait_for_pane_quiet(tmux: &Tmux, session: &str, cap: std::time::Duration) {
     let started = std::time::Instant::now();
     let mut previous = String::new();
     while started.elapsed() < cap {

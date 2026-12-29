@@ -66,14 +66,11 @@ fn spawn_with_unknown_objective_warns_and_stays_pending() {
     ]);
     assert!(ok, "{err}");
     assert!(
-        err.contains(
-            "warning: objective `ghost-objective` has no document yet (not written yet)"
-        ),
+        err.contains("warning: objective `ghost-objective` has no document yet (not written yet)"),
         "{err}"
     );
     assert!(out.contains("pending approval"), "{out}");
-    let project_log =
-        fs::read_to_string(state_dir(&p.dir).join("mx.log")).unwrap_or_default();
+    let project_log = fs::read_to_string(state_dir(&p.dir).join("mx.log")).unwrap_or_default();
     assert!(
         project_log.contains("warn spawn objective `ghost-objective` has no document yet"),
         "the warning also reaches the project log: {project_log}"

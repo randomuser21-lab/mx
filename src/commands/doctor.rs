@@ -86,11 +86,13 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         // are each a single name here, exactly as `build_command` quotes them.
         let bin = crate::worker::harness_binary(h, root).unwrap_or_default();
         let required = h.name == cfg.general.default_harness;
-        if let Some(path) = which_cached(&bin) { println!(
-            "harness     {:<8} ok  {}",
-            util::display_safe(&h.name, false),
-            util::display_safe(&path.display().to_string(), false)
-        ); } else {
+        if let Some(path) = which_cached(&bin) {
+            println!(
+                "harness     {:<8} ok  {}",
+                util::display_safe(&h.name, false),
+                util::display_safe(&path.display().to_string(), false)
+            );
+        } else {
             println!(
                 "harness     {:<8} missing  {} (not installed{})",
                 util::display_safe(&h.name, false),

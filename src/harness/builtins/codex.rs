@@ -10,8 +10,8 @@
 //! plan and `mx install`) and the trust-profile writer.
 use std::path::{Path, PathBuf};
 
-use crate::util::toml_string;
 use crate::harness::ctx::{HarnessCtx, HarnessDriver, SpawnPlan};
+use crate::util::toml_string;
 use crate::util::{atomic_write_durable, display_safe, session_key};
 
 use super::{Builtin, HarnessSpec};
@@ -65,7 +65,6 @@ impl HarnessDriver for Driver {
             args: codex_profile_args(ctx.worker, ctx.root),
         })
     }
-
 }
 
 /// The `--profile` arguments that load the per-worker trust layer, empty when
@@ -82,9 +81,9 @@ fn codex_profile_args(worker: &str, root: &Path) -> Vec<String> {
 /// The purge path resolves the home this way: forgetting a worker must never
 /// create a `~/.codex` directory on a host where Codex was never launched.
 fn codex_home_path() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
-    })
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
 }
 
 /// `$CODEX_HOME`, or `~/.codex` when it is unset.
@@ -371,7 +370,10 @@ mod tests {
         let file_b = write_codex_profile_in(&home, &root_b, "reviewer", &root_b)
             .unwrap()
             .expect("a worker must get a profile");
-        assert_ne!(file_a, file_b, "two projects must not share one profile file");
+        assert_ne!(
+            file_a, file_b,
+            "two projects must not share one profile file"
+        );
         assert_eq!(std::fs::read_to_string(&file_a).unwrap(), body_for(&root_a));
         assert_eq!(std::fs::read_to_string(&file_b).unwrap(), body_for(&root_b));
         // Respawn in the same project regenerates the same scoped file.
@@ -395,7 +397,10 @@ mod tests {
         // file trusting B's root (the default pre-scoping spawn dir).
         purge_codex_profile_in(&home, &root_b, "reviewer").unwrap();
         assert!(!file_b.exists(), "forget B must purge B's scoped profile");
-        assert!(!legacy.exists(), "forget B must retire its own legacy profile");
+        assert!(
+            !legacy.exists(),
+            "forget B must retire its own legacy profile"
+        );
     }
 
     #[test]
@@ -436,8 +441,13 @@ mod tests {
             .expect("a worker must get a profile");
         assert_ne!(file_a, file_b);
         assert_eq!(std::fs::read_to_string(&file_b).unwrap(), body_for(&root_b));
-        assert!(!legacy.exists(), "spawn B must retire its own legacy profile");
-        assert!(file_a.is_file(), "spawn B must not disturb A's scoped profile");
+        assert!(
+            !legacy.exists(),
+            "spawn B must retire its own legacy profile"
+        );
+        assert!(
+            file_a.is_file(),
+            "spawn B must not disturb A's scoped profile"
+        );
     }
-
 }

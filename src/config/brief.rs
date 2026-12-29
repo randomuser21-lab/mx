@@ -6,40 +6,35 @@ pub(crate) fn default_config_text() -> String {
     let cfg = super::Config::default();
     let mut out = String::new();
     out.push_str("# Multiplexeur — mx workers, each in its own harness session\n");
-    out.push_str(
-        "# Layered over the global config. This file lives in the global\n",
-    );
-    out.push_str(
-        "# per-project store (see `mx config` for the path in effect).\n\n",
-    );
+    out.push_str("# Layered over the global config. This file lives in the global\n");
+    out.push_str("# per-project store (see `mx config` for the path in effect).\n\n");
     out.push_str("[general]\n");
-    let _ = writeln!(out, 
-        "default_harness = \"{}\"",
-        cfg.general.default_harness
-    );
-    let _ = writeln!(out, 
-        "session_prefix = \"{}\"",
-        cfg.general.session_prefix
-    );
-    let _ = writeln!(out, 
+    let _ = writeln!(out, "default_harness = \"{}\"", cfg.general.default_harness);
+    let _ = writeln!(out, "session_prefix = \"{}\"", cfg.general.session_prefix);
+    let _ = writeln!(
+        out,
         "return_key = \"{}\"   # prefix key in worker sessions",
         cfg.general.return_key
     );
     out.push_str("status_hint = true      # show a return hint in worker status bars\n");
-    out.push_str("brief = true            # tell each worker it is an mx worker, and how to report\n");
+    out.push_str(
+        "brief = true            # tell each worker it is an mx worker, and how to report\n",
+    );
     out.push_str("# brief_extra = \"Project-specific rules for every worker.\"\n");
     out.push_str("# restore_on_start = true   # recreate workers after a reboot\n");
     out.push_str("# orchestrator_session = \"main\"\n");
     out.push_str("# socket = \"default\"\n");
-    let _ = writeln!(out, 
+    let _ = writeln!(out,
         "turn_retry_max = {}          # re-check a failing turn this many times, then set status=error",
         cfg.general.turn_retry_max
     );
-    let _ = writeln!(out, 
+    let _ = writeln!(out,
         "turn_retry_backoff_ms = {}   # base backoff between re-checks (1s, 2s, 4s, capped at 30s)\n",
         cfg.general.turn_retry_backoff_ms
     );
-    out.push_str("# idle_timeout_secs = 1800   # surface a stuck `running` worker as `waiting` (0 = off)\n");
+    out.push_str(
+        "# idle_timeout_secs = 1800   # surface a stuck `running` worker as `waiting` (0 = off)\n",
+    );
     let _ = writeln!(
         out,
         "max_depth = {}             # how deep workers may spawn workers (0 = off)",
@@ -55,7 +50,9 @@ pub(crate) fn default_config_text() -> String {
         "approve_timeout_secs = {}   # deny an unanswered approval request (0 = wait forever)\n",
         cfg.general.approve_timeout_secs
     );
-    out.push_str("# [notifications]\n# on_worker_finish = \"tmux display-message 'worker done'\"\n\n");
+    out.push_str(
+        "# [notifications]\n# on_worker_finish = \"tmux display-message 'worker done'\"\n\n",
+    );
     for h in &cfg.harnesses {
         let _ = writeln!(out, "[harnesses.{}]", h.name);
         let _ = writeln!(out, "label = \"{}\"", h.label);
@@ -71,7 +68,8 @@ pub(crate) fn default_config_text() -> String {
         if h.prompt == "{task}" {
             out.push_str("prompt = \"{task}\"   # empty string = open interactively\n");
         } else {
-            let _ = writeln!(out, 
+            let _ = writeln!(
+                out,
                 "prompt = {}   # empty string = open interactively",
                 toml_string(&h.prompt)
             );
@@ -79,10 +77,7 @@ pub(crate) fn default_config_text() -> String {
         if h.brief_args.is_empty() {
             out.push_str("brief_args = []\n");
         } else {
-            let _ = writeln!(out, 
-                "brief_args = {}",
-                toml_string_array(&h.brief_args)
-            );
+            let _ = writeln!(out, "brief_args = {}", toml_string_array(&h.brief_args));
         }
         if !h.resume_args.is_empty() {
             let args = h
@@ -119,7 +114,6 @@ pub(super) fn toml_string_array(values: &[String]) -> String {
     let items: Vec<String> = values.iter().map(|a| toml_string(a)).collect();
     format!("[{}]", items.join(", "))
 }
-
 
 pub(crate) fn orchestrator_instructions() -> String {
     format!(
@@ -181,13 +175,15 @@ fn objective_block(vars: &Vars<'_>) -> String {
         // `read` answers `Some("")` for a document that exists and holds no
         // text, and `None` for one that was never written; the brief only gets
         // the text, so it must not claim the stronger of the two.
-        let _ = write!(out, 
+        let _ = write!(
+            out,
             "\n  Its document is {} (not written yet, or empty).",
             objective_path.display()
         );
         return out;
     }
-    let _ = write!(out, 
+    let _ = write!(
+        out,
         "\n  Objective `{}` ({}):",
         vars.objective,
         objective_path.display()

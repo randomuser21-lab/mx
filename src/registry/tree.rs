@@ -33,7 +33,9 @@ pub(crate) fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
             roots += 1;
             continue;
         }
-        let bucket = if let Some(&bucket) = by_parent.get(&*worker.parent) { bucket } else {
+        let bucket = if let Some(&bucket) = by_parent.get(&*worker.parent) {
+            bucket
+        } else {
             let bucket = counts.len();
             counts.push(0);
             by_parent.insert(&*worker.parent, bucket);
@@ -88,7 +90,14 @@ pub(crate) fn tree_order(workers: &[Worker]) -> Vec<(usize, usize)> {
     // lead the walk. The input index is the final tie-break, which makes
     // the order a pure function of the record set plus the caller's list
     // order for exact duplicates, never of enumeration order.
-    let sibling_key = |i: usize| (workers[i].created, &*workers[i].name, &*workers[i].session, i);
+    let sibling_key = |i: usize| {
+        (
+            workers[i].created,
+            &*workers[i].name,
+            &*workers[i].session,
+            i,
+        )
+    };
     for bucket in 1..counts.len() {
         let start = offsets[bucket];
         flat[start..start + counts[bucket]]

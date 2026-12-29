@@ -132,10 +132,7 @@ pub(super) fn poll_readable(_fd: core::ffi::c_int, _timeout: std::time::Duration
 /// the `SIGWINCH` self-pipe together, so a resize wakes the wait even
 /// though the tty itself has no input (TUI-04).
 #[cfg(target_os = "linux")]
-pub(super) fn poll_any_readable(
-    fds: &[core::ffi::c_int],
-    timeout: std::time::Duration,
-) -> bool {
+pub(super) fn poll_any_readable(fds: &[core::ffi::c_int], timeout: std::time::Duration) -> bool {
     if fds.is_empty() {
         return false;
     }
@@ -161,10 +158,7 @@ pub(super) fn poll_any_readable(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn poll_any_readable(
-    _fds: &[core::ffi::c_int],
-    _timeout: std::time::Duration,
-) -> bool {
+pub(super) fn poll_any_readable(_fds: &[core::ffi::c_int], _timeout: std::time::Duration) -> bool {
     false
 }
 
@@ -238,7 +232,6 @@ pub(super) fn tty_size(input: &File) -> Option<(usize, usize)> {
         None
     }
 }
-
 
 /// The kernel `struct termios` as the `TCGETS`/`TCSETS` ioctls carry it
 /// on Linux (asm-generic `termbits.h`): four `tcflag_t` words, `c_line`,
@@ -395,7 +388,11 @@ unsafe extern "C" {
     fn raise(signum: core::ffi::c_int) -> core::ffi::c_int;
     fn _exit(status: core::ffi::c_int) -> !;
     fn pipe2(fds: *mut core::ffi::c_int, flags: core::ffi::c_int) -> core::ffi::c_int;
-    fn fcntl(fd: core::ffi::c_int, cmd: core::ffi::c_int, arg: core::ffi::c_int) -> core::ffi::c_int;
+    fn fcntl(
+        fd: core::ffi::c_int,
+        cmd: core::ffi::c_int,
+        arg: core::ffi::c_int,
+    ) -> core::ffi::c_int;
 }
 
 /// Write all of `bytes` to `fd`, best effort. On Linux this is the raw
@@ -539,10 +536,9 @@ pub(super) fn winch_pipe() -> Option<(File, File)> {
             let _ = fcntl(fds[1], F_SETFL, flags | O_NONBLOCK);
         }
     }
-    Some((
-        unsafe { File::from_raw_fd(fds[0]) },
-        unsafe { File::from_raw_fd(fds[1]) },
-    ))
+    Some((unsafe { File::from_raw_fd(fds[0]) }, unsafe {
+        File::from_raw_fd(fds[1])
+    }))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -616,10 +612,7 @@ mod tests {
         let mut reader = unsafe { File::from_raw_fd(read_fd) };
         let mut buf = [0u8; 8];
         let _ = reader.read(&mut buf);
-        assert!(poll_readable(
-            reader.as_raw_fd(),
-            std::time::Duration::ZERO
-        ));
+        assert!(poll_readable(reader.as_raw_fd(), std::time::Duration::ZERO));
         assert!(poll_hung_up(reader.as_raw_fd()));
     }
 
@@ -684,7 +677,10 @@ mod tests {
         assert!(!poll_any_readable(&[read_fd], std::time::Duration::ZERO));
         assert!(!poll_hung_up(read_fd));
         writer.write_all(b"x").unwrap();
-        assert!(poll_any_readable(&[read_fd], std::time::Duration::from_millis(100)));
+        assert!(poll_any_readable(
+            &[read_fd],
+            std::time::Duration::from_millis(100)
+        ));
         assert!(!poll_hung_up(read_fd));
         drop(writer);
         // Peer closed: hangup is provable even though a read would
@@ -736,7 +732,10 @@ mod tests {
         register_restore_state(-1, None, Some(write_fd));
         assert!(!winch_pending_take());
         winch_signal_handler(SIGWINCH);
-        assert!(winch_pending_take(), "pending flag must latch for a wait that starts after the signal");
+        assert!(
+            winch_pending_take(),
+            "pending flag must latch for a wait that starts after the signal"
+        );
         assert!(!winch_pending_take());
         assert!(poll_readable(read_fd, std::time::Duration::ZERO));
         let mut reader = unsafe { File::from_raw_fd(read_fd) };

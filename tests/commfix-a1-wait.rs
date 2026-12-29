@@ -69,7 +69,10 @@ fn wedged_wait_ends_early_on_the_reason_and_stays_a_success() {
         &["worker", "wait", "a15wedged", "--timeout", "10"],
         &[("MX_FAKE_ACTIVITY", &old), ("MX_FAKE_PANE", tail)],
     );
-    assert!(ok, "a wedged worker settles the wait as a success: {err}\n{out}");
+    assert!(
+        ok,
+        "a wedged worker settles the wait as a success: {err}\n{out}"
+    );
     assert!(out.contains("errors: a15wedged ("), "{out}");
     assert!(out.contains("deepseek-v4.1-flash-1017"), "{out}");
     assert!(out.contains("a15wedged (error)=running"), "{out}");

@@ -515,10 +515,7 @@ fn session_key_scopes_a_named_worker_by_project_root() {
     );
     assert_eq!(
         session_key("", &root_a),
-        format!(
-            "project-{}",
-            fnv1a(&root_a.display().to_string())
-        ),
+        format!("project-{}", fnv1a(&root_a.display().to_string())),
         "blank-worker legacy spelling must stay byte-for-byte"
     );
     assert_ne!(session_key("", &root_a), session_key("", &root_b));
@@ -538,7 +535,10 @@ fn atomic_write_sweeps_abandoned_temporaries_only() {
     std::fs::write(&fresh, "in flight").unwrap();
     // Age the abandoned one past the one-minute threshold.
     let old = SystemTime::now() - Duration::from_secs(3600);
-    let file = std::fs::OpenOptions::new().write(true).open(&stale).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale)
+        .unwrap();
     file.set_times(std::fs::FileTimes::new().set_modified(old))
         .unwrap();
     drop(file);

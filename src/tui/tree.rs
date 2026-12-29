@@ -1,7 +1,7 @@
 //! The worker tree: ancestry, sibling guides and the per-generation cache the
 //! painters read. The rows are built in one O(n) pass and memoized on refresh.
 
-use super::{App, snap_selection};
+use super::{snap_selection, App};
 use crate::registry::Worker;
 use std::collections::HashSet;
 
@@ -115,9 +115,8 @@ pub(crate) fn build_tree_index(workers: &[Worker]) -> TreeIndex {
     // and is dropped as soon as every worker has one. Retaining it (as a
     // `HashMap<String, usize>`) was the reason every worker also kept a second
     // allocation of its own name.
-    let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(
-        workers.len(),
-    );
+    let mut at: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(workers.len());
     for (i, w) in workers.iter().enumerate() {
         at.insert(&w.name, i);
     }
@@ -186,11 +185,7 @@ pub(crate) fn objective_count(app: &App) -> usize {
 /// ancestry and `last_child_of` for sibling guides. The single row builder
 /// shared by the cached list path and the filtered shown-set path; only the
 /// lookups behind the two closures differ.
-fn tree_rows_by<F, G, I>(
-    parent_of: F,
-    last_child_of: G,
-    indices: I,
-) -> Vec<TreeRow>
+fn tree_rows_by<F, G, I>(parent_of: F, last_child_of: G, indices: I) -> Vec<TreeRow>
 where
     F: Fn(usize) -> Option<usize>,
     G: Fn(usize) -> bool,
@@ -229,11 +224,7 @@ pub(crate) fn tree_rows<I>(index: &TreeIndex, indices: I) -> Vec<TreeRow>
 where
     I: Iterator<Item = usize>,
 {
-    tree_rows_by(
-        |i| index.parent_of(i),
-        |i| index.last_child_of(i),
-        indices,
-    )
+    tree_rows_by(|i| index.parent_of(i), |i| index.last_child_of(i), indices)
 }
 
 /// Ancestry over the shown rows only. Design choice: a filtered row whose
@@ -246,9 +237,8 @@ pub(crate) fn tree_rows_filtered(
     start: usize,
     end: usize,
 ) -> Vec<TreeRow> {
-    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(
-        shown.len(),
-    );
+    let mut index: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(shown.len());
     for &i in shown {
         index.insert(&*workers[i].name, i);
     }
@@ -362,7 +352,10 @@ mod tests {
 
         let mut reobjective = workers.clone();
         reobjective[1].objective = "obj-b".into();
-        assert!(!index.is_valid_for(&reobjective), "objective change must miss");
+        assert!(
+            !index.is_valid_for(&reobjective),
+            "objective change must miss"
+        );
 
         let mut renamed = workers.clone();
         renamed[1].name = "other".into();

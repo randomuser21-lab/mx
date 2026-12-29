@@ -150,7 +150,9 @@ fn generated_config_round_trips_through_the_parser() {
     assert_eq!(omp.models_json_key, "selector");
     assert!(omp.enabled);
     // A general key the file writes is the value that comes back.
-    assert!(cfg.general.default_approve == crate::config::Config::default().general.default_approve);
+    assert!(
+        cfg.general.default_approve == crate::config::Config::default().general.default_approve
+    );
     assert_eq!(
         cfg.general.max_depth,
         crate::config::Config::default().general.max_depth
@@ -266,7 +268,10 @@ fn every_escape_the_writer_emits_reads_back() {
     // A lone `\u` that is not a full escape stays literal, as before.
     let literal = format!("[harnesses.x]\nargs = [{}]\n", toml_string("a\\u12"));
     let layer = parse(&literal).unwrap();
-    assert_eq!(layer.harnesses[0].args.as_deref(), Some(&["a\\u12".to_string()][..]));
+    assert_eq!(
+        layer.harnesses[0].args.as_deref(),
+        Some(&["a\\u12".to_string()][..])
+    );
 }
 
 /// The `unknown key` message is the only place a user learns the key names, and
@@ -274,10 +279,7 @@ fn every_escape_the_writer_emits_reads_back() {
 /// name back through the parser: a name the message prints must be accepted.
 #[test]
 fn the_unknown_key_message_lists_keys_the_parser_accepts() {
-    for (section, keys) in [
-        ("[general]", "general"),
-        ("[harnesses.x]", "harness"),
-    ] {
+    for (section, keys) in [("[general]", "general"), ("[harnesses.x]", "harness")] {
         let err = parse(&format!("{section}\nnot_a_key = 1\n")).unwrap_err();
         let (_, known) = err.split_once("(known: ").expect("a known list");
         let known = known.trim_end_matches(')');
@@ -286,9 +288,7 @@ fn the_unknown_key_message_lists_keys_the_parser_accepts() {
             // A value of the wrong *type* is a different error; the point here
             // is only that the key itself is recognized.
             let probe = parse(&format!("{section}\n{key} = 1\n"));
-            let unknown = probe
-                .err()
-                .is_some_and(|e| e.contains("unknown key"));
+            let unknown = probe.err().is_some_and(|e| e.contains("unknown key"));
             assert!(!unknown, "{keys}: `{key}` is advertised but rejected");
         }
     }
@@ -308,7 +308,9 @@ fn a_declared_alias_names_the_configured_harness() {
         ("un-harnessed", "unharnessed"),
         ("Claude", "claude"),
     ] {
-        let h = cfg.harness(alias).unwrap_or_else(|| panic!("{alias} not found"));
+        let h = cfg
+            .harness(alias)
+            .unwrap_or_else(|| panic!("{alias} not found"));
         assert_eq!(h.name, canonical, "{alias}");
     }
     // A custom entry keeps its own identity, even when a built-in naming
@@ -516,7 +518,10 @@ fn duplicate_key_in_general_is_rejected_at_the_second_line() {
     let err = parse("[general]\ndefault_harness = \"codex\"\ndefault_harness = \"claude\"\n")
         .unwrap_err();
     assert!(err.starts_with("line 3:"), "got: {err}");
-    assert!(err.contains("duplicate key `default_harness`"), "got: {err}");
+    assert!(
+        err.contains("duplicate key `default_harness`"),
+        "got: {err}"
+    );
     assert!(err.contains("[general]"), "got: {err}");
     assert!(err.contains("first defined at line 2"), "got: {err}");
 }
@@ -541,10 +546,9 @@ fn duplicate_key_in_a_harness_section_is_rejected_at_the_second_line() {
     assert!(err.contains("duplicate key `command`"), "got: {err}");
 
     // The same key in two different harness sections is not a duplicate.
-    let layer = parse(
-        "[harnesses.claude]\ncommand = \"a\"\n\n[harnesses.codex]\ncommand = \"b\"\n",
-    )
-    .unwrap();
+    let layer =
+        parse("[harnesses.claude]\ncommand = \"a\"\n\n[harnesses.codex]\ncommand = \"b\"\n")
+            .unwrap();
     assert_eq!(layer.harnesses.len(), 2);
 }
 
@@ -570,8 +574,9 @@ fn duplicate_harness_section_is_rejected_at_the_second_header() {
 
     // Quoting the name does not dodge the check: `[harnesses."claude"]`
     // is the same section as `[harnesses.claude]`.
-    let err = parse("[harnesses.claude]\ncommand = \"echo\"\n[harnesses.\"claude\"]\nlabel = \"x\"\n")
-        .unwrap_err();
+    let err =
+        parse("[harnesses.claude]\ncommand = \"echo\"\n[harnesses.\"claude\"]\nlabel = \"x\"\n")
+            .unwrap_err();
     assert!(err.starts_with("line 3:"), "got: {err}");
     assert!(
         err.contains("duplicate section [harnesses.claude]"),
@@ -585,7 +590,10 @@ fn junk_after_a_section_header_is_rejected_with_its_line() {
     // like trailing text after a closing quote, for both section kinds.
     for (text, header) in [
         ("[general] junk\ndefault_harness = \"codex\"\n", "[general]"),
-        ("[harnesses.claude] extra\ncommand = \"echo\"\n", "[harnesses.claude]"),
+        (
+            "[harnesses.claude] extra\ncommand = \"echo\"\n",
+            "[harnesses.claude]",
+        ),
         ("[general]]\ndefault_harness = \"codex\"\n", "[general]"),
     ] {
         let err = parse(text).unwrap_err();

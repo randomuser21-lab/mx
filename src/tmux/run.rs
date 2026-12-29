@@ -72,7 +72,11 @@ pub(super) fn drive(child: std::process::Child) -> Result<Output, String> {
 /// 5 s wait. `first_arg` is the subcommand the timeout message names
 /// (`tmux capture-pane timed out after 5s`), so the operator knows which call
 /// wedged; empty when the caller spawned no argv (never in production).
-fn drive_until(mut child: std::process::Child, timeout: Duration, first_arg: &str) -> Result<Output, String> {
+fn drive_until(
+    mut child: std::process::Child,
+    timeout: Duration,
+    first_arg: &str,
+) -> Result<Output, String> {
     let stdout_rx = spawn_reader(child.stdout.take());
     let stderr_rx = spawn_reader(child.stderr.take());
     // Bound every round-trip: a wedged server must not hang the caller
@@ -92,10 +96,7 @@ fn drive_until(mut child: std::process::Child, timeout: Duration, first_arg: &st
                 return Err(if first_arg.is_empty() {
                     format!("tmux timed out after {}s", timeout.as_secs())
                 } else {
-                    format!(
-                        "tmux {first_arg} timed out after {}s",
-                        timeout.as_secs()
-                    )
+                    format!("tmux {first_arg} timed out after {}s", timeout.as_secs())
                 });
             }
             Ok(None) => {
@@ -274,6 +275,9 @@ mod tests {
         let err = super::stderr_of(&out);
         assert!(err.contains("red") && err.contains("plain"), "{err:?}");
         assert!(!err.contains('\x1b'), "ESC survived: {err:?}");
-        assert!(err.contains('\u{fffd}'), "0xff lossy marker expected: {err:?}");
+        assert!(
+            err.contains('\u{fffd}'),
+            "0xff lossy marker expected: {err:?}"
+        );
     }
 }

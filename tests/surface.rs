@@ -77,7 +77,10 @@ fn every_advertised_verb_refuses_an_unknown_flag() {
     let mut verbs = indexed_verbs(&p);
     verbs.sort();
     verbs.dedup();
-    assert!(verbs.len() >= 15, "the index parse found too few verbs: {verbs:?}");
+    assert!(
+        verbs.len() >= 15,
+        "the index parse found too few verbs: {verbs:?}"
+    );
 
     let mut accepted = Vec::new();
     for verb in &verbs {
@@ -92,10 +95,7 @@ fn every_advertised_verb_refuses_an_unknown_flag() {
         if !named {
             // A verb can refuse earlier for another reason (a missing name, no
             // tty); say so rather than pretending the flag was the problem.
-            accepted.push(format!(
-                "mx {} failed without naming the flag: {err}",
-                verb
-            ));
+            accepted.push(format!("mx {} failed without naming the flag: {err}", verb));
         }
     }
     assert!(

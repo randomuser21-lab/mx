@@ -103,19 +103,9 @@ fn every_key_in_the_help_table_is_bound_in_browse() {
     for (keys, meaning) in HELP_ROWS {
         for token in key_tokens(keys) {
             let mut app = browse_app();
-            let before = (
-                app.selected,
-                app.filtering,
-                app.input,
-                screen_id(&app),
-            );
+            let before = (app.selected, app.filtering, app.input, screen_id(&app));
             let action = handle_key(&mut app, key_for(&token));
-            let after = (
-                app.selected,
-                app.filtering,
-                app.input,
-                screen_id(&app),
-            );
+            let after = (app.selected, app.filtering, app.input, screen_id(&app));
             assert!(
                 action.is_some_and(|action| action != Action::None) || before != after,
                 "HELP_ROWS promises {token:?} ({meaning:?}), but Browse ignores it"
@@ -200,10 +190,7 @@ fn x_is_described_with_one_verb_in_every_copy() {
             vec![canonical.as_str()],
             "{copy} describes x with {verbs:?}, HELP_ROWS with {canonical:?}: {text:?}"
         );
-        assert!(
-            !text.trim().is_empty(),
-            "{copy} has no text for x"
-        );
+        assert!(!text.trim().is_empty(), "{copy} has no text for x");
     }
     assert_eq!(
         first_word(&footer),

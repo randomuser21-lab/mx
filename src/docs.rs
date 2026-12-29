@@ -76,7 +76,11 @@ fn lookup(word: &str) -> Option<&'static Doc> {
 fn print_index() {
     println!("mx docs — the project documentation, compiled into this binary\n");
     for doc in DOCS {
-        let marker = if doc.topic == DEFAULT_TOPIC { " (default)" } else { "" };
+        let marker = if doc.topic == DEFAULT_TOPIC {
+            " (default)"
+        } else {
+            ""
+        };
         println!("  {:<14} {}{}", doc.topic, doc.summary, marker);
     }
     println!("\ntopics: {}", topics_line());

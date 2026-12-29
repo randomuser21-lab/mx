@@ -1,5 +1,4 @@
 #![warn(unfulfilled_lint_expectations)]
-
 // Long scenario functions are the shape of these suites: one test, one
 // documented story. The length is the documentation, not a smell.
 #![expect(clippy::too_many_lines)]
@@ -369,10 +368,7 @@ fn a_declared_alias_names_the_harness() {
     for alias in ["free-pi", "Free_Pi", "un-harnessed"] {
         let (ok, out, err) = p.run(&["models", alias]);
         assert!(ok, "[{alias}] mx models refused a declared alias: {err}");
-        assert!(
-            !out.contains("no harness"),
-            "[{alias}] not resolved: {out}"
-        );
+        assert!(!out.contains("no harness"), "[{alias}] not resolved: {out}");
     }
     // A name the registry does not know is still an error that lists the
     // configured harnesses, so a typo stays visible.
@@ -398,9 +394,6 @@ fn every_builtin_installs() {
         let p = Project::new(&format!("harness-install-{name}"));
         let (ok, out, err) = run_iso(&p, &["install", name]);
         assert!(ok, "[{name}] install failed: {err}");
-        assert!(
-            !out.trim().is_empty(),
-            "[{name}] install summary"
-        );
+        assert!(!out.trim().is_empty(), "[{name}] install summary");
     }
 }

@@ -2,15 +2,15 @@
 //! record's state, and recording a structured result (outbox line first, then
 //! the status, so a reported worker always has a result to read).
 
-use std::fmt::Write as _;
 use super::named_in;
 use super::ArgCursor;
 use crate::config::Config;
-use crate::worker::refresh_statuses;
 use crate::inbox;
 use crate::registry::{self, Worker};
 use crate::util::{self, human_age};
+use crate::worker::refresh_statuses;
 use crate::worker::{self, Caller};
+use std::fmt::Write as _;
 use std::path::Path;
 // The status vocabulary has one definition, in `registry::record`. The
 // self-write shorthand below parses a *writable* state, so it reads
@@ -101,10 +101,7 @@ pub(crate) fn cmd_status(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut positionals: Vec<String> = Vec::new();
     let mut cursor = ArgCursor::new(args);
     while let Some(arg) = cursor.next() {
-        if ArgCursor::looks_like_option(arg)
-            && arg.len() > 1
-            && !named_in(&mut listed, root, arg)
-        {
+        if ArgCursor::looks_like_option(arg) && arg.len() > 1 && !named_in(&mut listed, root, arg) {
             return Err(format!(
                 "`{}` is an option, not a worker name or a status\n\n{}",
                 util::display_safe(arg, false),
@@ -229,9 +226,7 @@ fn check_artifact(value: &str) -> Result<String, String> {
 /// which stays the final judge under the registry lock).
 fn direct_transition_refusal(from: &str, to: &str) -> String {
     let legal_exit = match from {
-        "pending" => {
-            "only approve, deny or the approval sweep can move a pending worker"
-        }
+        "pending" => "only approve, deny or the approval sweep can move a pending worker",
         "done" | "error" | "paused" => {
             "only an explicit restart can revive a done/error/paused worker"
         }
@@ -336,7 +331,7 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
                     "unknown submit-result option `{}`\n\n{}",
                     util::display_safe(other, false),
                     USAGE
-                ))
+                ));
             }
             other => {
                 if name.is_some() {

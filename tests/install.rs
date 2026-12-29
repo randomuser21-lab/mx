@@ -263,7 +263,8 @@ fn freepi_spawn_pastes_a_task_too_long_for_one_send_keys() {
     let log = p.logged();
     // Nothing that large travels as one `send-keys` payload ...
     assert!(
-        !log.lines().any(|l| l.starts_with("send-keys") && l.contains("payload-payload-")),
+        !log.lines()
+            .any(|l| l.starts_with("send-keys") && l.contains("payload-payload-")),
         "an oversized payload still went through send-keys:\n{log}"
     );
     // ... it is pasted through a tmux buffer instead, without the bracketed
@@ -272,9 +273,16 @@ fn freepi_spawn_pastes_a_task_too_long_for_one_send_keys() {
         .lines()
         .find(|l| l.starts_with("paste-buffer"))
         .unwrap_or_else(|| panic!("no paste-buffer call:\n{log}"));
-    assert!(!paste.contains(" -p "), "single-line text must not be bracketed: {paste}");
+    assert!(
+        !paste.contains(" -p "),
+        "single-line text must not be bracketed: {paste}"
+    );
     let buffers = fs::read_to_string(p.dir.join("buffers.log")).unwrap_or_default();
-    assert!(buffers.len() >= task.len(), "buffer holds {} bytes", buffers.len());
+    assert!(
+        buffers.len() >= task.len(),
+        "buffer holds {} bytes",
+        buffers.len()
+    );
     assert!(
         buffers.contains("tailmarker"),
         "the whole task must reach the buffer"
@@ -312,7 +320,10 @@ fn a_task_that_cannot_be_typed_is_reported_and_logged() {
     assert!(err.contains("could not type the task"), "{err}");
     let log = fs::read_to_string(state_dir(&p.dir).join("mx.log")).unwrap_or_default();
     assert!(log.contains("could not type the task"), "{log}");
-    assert!(log.contains("error"), "the failure must be logged as an error: {log}");
+    assert!(
+        log.contains("error"),
+        "the failure must be logged as an error: {log}"
+    );
 }
 
 /// `OpenCode` takes the brief and the task in `--prompt` (with a stable
@@ -435,7 +446,11 @@ fn unharnessed_spawn_resumes_its_session() {
     // tmux logs a command per line, so the brief is disabled here to keep the
     // task on the same logged line. The default config is otherwise used.
     fs::create_dir_all(state_dir(&p.dir)).unwrap();
-    fs::write(state_dir(&p.dir).join("config.toml"), "[general]\nbrief = false\n").unwrap();
+    fs::write(
+        state_dir(&p.dir).join("config.toml"),
+        "[general]\nbrief = false\n",
+    )
+    .unwrap();
     let task = "tune the scheduler";
     let (ok, _, err) = p.run(&[
         "worker",

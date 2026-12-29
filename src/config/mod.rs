@@ -7,15 +7,13 @@ pub(crate) use socket::socket_for;
 mod spec;
 mod value;
 
+pub(crate) use crate::util::toml_string;
 pub(crate) use brief::{brief, default_config_text, orchestrator_instructions};
 pub(crate) use build::expand;
-pub(crate) use crate::util::toml_string;
 
 use self::parse::parse_file;
 use self::spec::builtin_harnesses;
-use crate::util::{
-    display_safe, global_config_path, project_config_path,
-};
+use crate::util::{display_safe, global_config_path, project_config_path};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -205,7 +203,12 @@ fn overlay<T>(target: &mut T, layer: Option<T>) {
 /// brief verbatim, so neither is a template and neither is checked.
 fn validate_placeholder_templates(h: &Harness) -> Result<(), String> {
     build::validate_template_placeholders(&h.command, &h.name, "command")?;
-    for template in h.args.iter().chain(h.brief_args.iter()).chain(h.resume_args.iter()) {
+    for template in h
+        .args
+        .iter()
+        .chain(h.brief_args.iter())
+        .chain(h.resume_args.iter())
+    {
         // The field name in the error is informational only; naming the
         // exact list would need three near-identical loops for no extra
         // diagnostic value beyond the harness and placeholder.
@@ -329,9 +332,7 @@ impl Config {
                     display_safe(&h.name, false)
                 ));
             }
-            if !h.model_args.is_empty()
-                && !h.model_args.iter().any(|a| a.contains("{model}"))
-            {
+            if !h.model_args.is_empty() && !h.model_args.iter().any(|a| a.contains("{model}")) {
                 return Err(format!(
                     "harness `{}` has model_args without a {{model}} placeholder; the model would be silently dropped",
                     display_safe(&h.name, false)

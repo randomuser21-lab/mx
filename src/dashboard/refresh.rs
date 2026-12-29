@@ -7,8 +7,8 @@
 
 use super::{refresh_statuses, LoopState};
 use crate::config::Config;
-use crate::log;
 use crate::inbox::ResultHead;
+use crate::log;
 use crate::registry;
 use crate::tui::{self, App};
 use crate::util::{now_secs, O_NOFOLLOW, O_NONBLOCK};
@@ -39,7 +39,6 @@ const RESULT_TAIL_CAP: u64 = 4 << 10;
 /// Column budget for the summary and the artifact pointer on the row sub-line.
 const RESULT_SUMMARY_COLS: usize = 80;
 const RESULT_ARTIFACT_COLS: usize = 40;
-
 
 /// Open an outbox for reading without following a final-component symlink and
 /// without blocking on a FIFO swap. `O_NOFOLLOW` makes a planted symlink fail
@@ -184,8 +183,7 @@ where
 
 /// Whether a refresh pass has been in flight at least `REFRESH_WATCHDOG`.
 fn watchdog_due(refreshing: bool, since: Option<Instant>, now: Instant) -> bool {
-    refreshing
-        && since.is_some_and(|started| now.duration_since(started) >= REFRESH_WATCHDOG)
+    refreshing && since.is_some_and(|started| now.duration_since(started) >= REFRESH_WATCHDOG)
 }
 
 /// Whether a dead helper may be respawned at `now`: never respawned before,
@@ -227,10 +225,7 @@ fn merge_results(
 /// compared and no longer stored: it moves on every byte a harness
 /// writes, which would reset the idle backoff forever for a worker that
 /// is merely talking to nobody visible.
-fn workers_unchanged(
-    old: &[crate::registry::Worker],
-    new: &[crate::registry::Worker],
-) -> bool {
+fn workers_unchanged(old: &[crate::registry::Worker], new: &[crate::registry::Worker]) -> bool {
     old.len() == new.len()
         && old.iter().zip(new.iter()).all(|(a, b)| {
             a.name == b.name
@@ -337,35 +332,34 @@ fn spawn_helper(
                 crate::util::release_free_memory();
             }
             let outcome = snapshot.map(|mut listing| {
-                    let warning =
-                        refresh_statuses(&root, Some(&cfg), &mut listing.workers, true);
-                    let feed = counter.scan(&root, &listing.workers);
-                    // The one read that is not a count: the last
-                    // `kind="result"` line of each outbox that grew this
-                    // pass, capped at 4 KiB. Growth comes from the
-                    // counts the scan just took (`Feed::grew`), so an
-                    // idle pass reads nothing and pays no syscall beyond
-                    // the stats. The feed is built in worker order, so
-                    // the zip pairs each worker with its own entry in
-                    // one pass instead of a scan per worker.
-                    let results = listing
-                        .workers
-                        .iter()
-                        .zip(feed.iter())
-                        .filter(|(_, entry)| entry.grew)
-                        .filter_map(|(worker, _)| {
-                            read_result_head(&crate::inbox::outbox_path(worker))
-                                .map(|head| (worker.name.to_string(), head))
-                        })
-                        .collect();
-                    tui::Refresh {
-                        pass: listing.pass,
-                        workers: listing.workers,
-                        warning,
-                        feed,
-                        results,
-                    }
-                });
+                let warning = refresh_statuses(&root, Some(&cfg), &mut listing.workers, true);
+                let feed = counter.scan(&root, &listing.workers);
+                // The one read that is not a count: the last
+                // `kind="result"` line of each outbox that grew this
+                // pass, capped at 4 KiB. Growth comes from the
+                // counts the scan just took (`Feed::grew`), so an
+                // idle pass reads nothing and pays no syscall beyond
+                // the stats. The feed is built in worker order, so
+                // the zip pairs each worker with its own entry in
+                // one pass instead of a scan per worker.
+                let results = listing
+                    .workers
+                    .iter()
+                    .zip(feed.iter())
+                    .filter(|(_, entry)| entry.grew)
+                    .filter_map(|(worker, _)| {
+                        read_result_head(&crate::inbox::outbox_path(worker))
+                            .map(|head| (worker.name.to_string(), head))
+                    })
+                    .collect();
+                tui::Refresh {
+                    pass: listing.pass,
+                    workers: listing.workers,
+                    warning,
+                    feed,
+                    results,
+                }
+            });
             if result_tx.send(Outcome::Pass(outcome)).is_err() {
                 break;
             }
@@ -438,8 +432,7 @@ pub(super) struct RefreshThread {
 
 impl RefreshThread {
     pub(super) fn start(root: PathBuf, cfg: Config) -> Self {
-        let (request_tx, recycle_tx, result_rx, handle) =
-            spawn_helper(root.clone(), cfg.clone());
+        let (request_tx, recycle_tx, result_rx, handle) = spawn_helper(root.clone(), cfg.clone());
         Self {
             inner: std::sync::Mutex::new(RefreshInner {
                 request_tx: Some(request_tx),
@@ -777,7 +770,10 @@ mod tests {
         }
     }
 
-    fn pass_outcome(workers: Vec<crate::registry::Worker>, results: Vec<(String, ResultHead)>) -> Outcome {
+    fn pass_outcome(
+        workers: Vec<crate::registry::Worker>,
+        results: Vec<(String, ResultHead)>,
+    ) -> Outcome {
         Outcome::Pass(Ok(tui::Refresh {
             pass: 1,
             workers,
@@ -840,8 +836,7 @@ mod tests {
     /// retained root/config, so a disconnect never respawns here.
     fn test_thread() -> (RefreshThread, std::sync::mpsc::Sender<Outcome>) {
         let (request_tx, _request_rx) = std::sync::mpsc::channel::<Msg>();
-        let (recycle_tx, _recycle_rx) =
-            std::sync::mpsc::sync_channel::<registry::Listing>(1);
+        let (recycle_tx, _recycle_rx) = std::sync::mpsc::sync_channel::<registry::Listing>(1);
         let (result_tx, result_rx) = std::sync::mpsc::channel::<Outcome>();
         let thread = RefreshThread {
             inner: std::sync::Mutex::new(RefreshInner {
@@ -901,10 +896,16 @@ mod tests {
         assert_eq!(end, DrainEnd::Empty);
         assert!(seen.is_empty());
 
-        result_tx.send(pass_outcome(Vec::new(), Vec::new())).unwrap();
+        result_tx
+            .send(pass_outcome(Vec::new(), Vec::new()))
+            .unwrap();
         let end = drain_outcomes(&result_rx, &mut |o| seen.push(o));
         assert_eq!(end, DrainEnd::Empty);
-        assert_eq!(seen.len(), 1, "the outcome sent after the empty drain is kept");
+        assert_eq!(
+            seen.len(),
+            1,
+            "the outcome sent after the empty drain is kept"
+        );
     }
 
     #[test]
@@ -929,7 +930,10 @@ mod tests {
             Some("done thing"),
             "idle pass must not blank the retained head"
         );
-        assert!(!app.results.contains_key("gone"), "departed worker's head dropped");
+        assert!(
+            !app.results.contains_key("gone"),
+            "departed worker's head dropped"
+        );
     }
 
     #[test]
@@ -942,7 +946,10 @@ mod tests {
         let merged = merge_results(
             retained,
             &live,
-            vec![("b".to_string(), head("new b")), ("a".to_string(), head("new a"))],
+            vec![
+                ("b".to_string(), head("new b")),
+                ("a".to_string(), head("new a")),
+            ],
         );
         assert_eq!(merged.len(), 2);
         assert_eq!(merged.get("a").unwrap().summary.as_ref(), "new a");
@@ -954,11 +961,21 @@ mod tests {
         let now = Instant::now();
         let at_bound = now.checked_sub(REFRESH_WATCHDOG).unwrap();
         let inside = now
-            .checked_sub(REFRESH_WATCHDOG.checked_sub(Duration::from_secs(1)).unwrap())
+            .checked_sub(
+                REFRESH_WATCHDOG
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap(),
+            )
             .unwrap();
-        assert!(watchdog_due(true, Some(at_bound), now), "equality trips (>=)");
+        assert!(
+            watchdog_due(true, Some(at_bound), now),
+            "equality trips (>=)"
+        );
         assert!(!watchdog_due(true, Some(inside), now));
-        assert!(!watchdog_due(false, Some(at_bound), now), "no flight, no watchdog");
+        assert!(
+            !watchdog_due(false, Some(at_bound), now),
+            "no flight, no watchdog"
+        );
         assert!(!watchdog_due(true, None, now));
     }
 
@@ -1042,11 +1059,7 @@ mod tests {
     }
 
     fn same_pass(results: Vec<(String, ResultHead)>) -> Outcome {
-        pass_outcome_feed(
-            vec![worker_named("w1")],
-            vec![feed_entry("w1", 3)],
-            results,
-        )
+        pass_outcome_feed(vec![worker_named("w1")], vec![feed_entry("w1", 3)], results)
     }
 
     #[test]
@@ -1055,8 +1068,15 @@ mod tests {
         // heads is idle — the cadence backs off and no repaint is
         // forced around an unchanged screen.
         let (mut app, mut tick) = backed_off_app();
-        drain_one(&mut app, &mut tick, same_pass(vec![("w1".to_string(), head("same"))]));
-        assert_eq!(tick.idle_passes, 3, "identical pass backs off one more step");
+        drain_one(
+            &mut app,
+            &mut tick,
+            same_pass(vec![("w1".to_string(), head("same"))]),
+        );
+        assert_eq!(
+            tick.idle_passes, 3,
+            "identical pass backs off one more step"
+        );
         assert!(!tick.dirty, "identical pass must not force a recompose");
     }
 
@@ -1066,7 +1086,11 @@ mod tests {
         // name/status/updated predicate called this idle and backed off
         // to 10 s / 30 s around a visibly changed result line.
         let (mut app, mut tick) = backed_off_app();
-        drain_one(&mut app, &mut tick, same_pass(vec![("w1".to_string(), head("new"))]));
+        drain_one(
+            &mut app,
+            &mut tick,
+            same_pass(vec![("w1".to_string(), head("new"))]),
+        );
         assert_eq!(tick.idle_passes, 0, "a result-head change is a change");
         assert!(tick.dirty, "a result-head change repaints");
         assert_eq!(app.results.get("w1").map(|h| &*h.summary), Some("new"));
@@ -1160,14 +1184,11 @@ mod tests {
         drain_one(
             &mut app,
             &mut tick,
-            pass_outcome(vec![
-                worker_named("x"),
-                worker_named("a"),
-                worker_named("b"),
-            ], Vec::new()),
+            pass_outcome(
+                vec![worker_named("x"), worker_named("a"), worker_named("b")],
+                Vec::new(),
+            ),
         );
         assert_eq!(app.workers[app.selected].name.as_ref(), "b");
     }
-
 }
-

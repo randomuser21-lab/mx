@@ -149,7 +149,9 @@ fn help_overlay_does_not_announce_scrolling_when_the_table_fits() {
         .collect();
     for (key, meaning) in HELP_ROWS {
         assert!(
-            plain.iter().any(|row| row.contains(key) && row.contains(meaning)),
+            plain
+                .iter()
+                .any(|row| row.contains(key) && row.contains(meaning)),
             "{key:?} missing at 100x30: {plain:?}"
         );
     }

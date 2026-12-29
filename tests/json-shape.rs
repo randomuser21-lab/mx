@@ -29,18 +29,35 @@ fn the_listing_outputs_are_json() {
     // A task with a quote, a backslash and a newline is the case a substring
     // assertion cannot police.
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "quoted", "--task", "say \"hi\" \\ ok\nnext",
+        "worker",
+        "spawn",
+        "--name",
+        "quoted",
+        "--task",
+        "say \"hi\" \\ ok\nnext",
     ]);
     assert!(ok, "{err}");
-    let list = json_of(&p, "worker list --json (quoted task)", &["worker", "list", "--json"]);
+    let list = json_of(
+        &p,
+        "worker list --json (quoted task)",
+        &["worker", "list", "--json"],
+    );
     assert!(list.contains("quoted"), "{list}");
     // `worker status` answers in prose; the machine copy of one record is the
     // one-record listing.
-    json_of(&p, "worker list --name --json", &["worker", "list", "--name", "alpha", "--json"]);
+    json_of(
+        &p,
+        "worker list --name --json",
+        &["worker", "list", "--name", "alpha", "--json"],
+    );
     // An empty listing is a document too: `[]`, not nothing and not `{}`.
     let p2 = Project::new("json-empty");
     write_config(&p2.dir);
-    let empty = json_of(&p2, "worker list --json (empty)", &["worker", "list", "--json"]);
+    let empty = json_of(
+        &p2,
+        "worker list --json (empty)",
+        &["worker", "list", "--json"],
+    );
     assert_eq!(empty.trim(), "[]");
 }
 
@@ -58,12 +75,26 @@ fn the_team_and_inbox_outputs_are_json() {
     assert!(ok, "{err}\n{out}");
     // The team report is its own JSON document, warnings included.
     assert_json_wellformed("spawn-team report", &out);
-    json_of(&p, "worker list -O --json", &[
-        "worker", "list", "--objective", "release", "--json",
-    ]);
-    json_of(&p, "objective list --json", &["objective", "list", "--json"]);
-    json_of(&p, "worker inbox --json", &["worker", "inbox", "alpha", "--json"]);
-    json_of(&p, "worker children --json", &["worker", "children", "alpha", "--json"]);
+    json_of(
+        &p,
+        "worker list -O --json",
+        &["worker", "list", "--objective", "release", "--json"],
+    );
+    json_of(
+        &p,
+        "objective list --json",
+        &["objective", "list", "--json"],
+    );
+    json_of(
+        &p,
+        "worker inbox --json",
+        &["worker", "inbox", "alpha", "--json"],
+    );
+    json_of(
+        &p,
+        "worker children --json",
+        &["worker", "children", "alpha", "--json"],
+    );
 }
 
 #[test]
@@ -93,7 +124,11 @@ fn the_documents_are_json() {
     // the machine copy of that prose.
     let (ok, _out, err) = p.run(&["objective", "write", "release", "ship it"]);
     assert!(ok, "{err}");
-    json_of(&p, "objective list --json", &["objective", "list", "--json"]);
+    json_of(
+        &p,
+        "objective list --json",
+        &["objective", "list", "--json"],
+    );
     // `show` prints the document itself, which is Markdown by design: its
     // answer is the file, not a projection of it.
     let (ok, out, err) = p.run(&["objective", "show", "release"]);

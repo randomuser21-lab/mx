@@ -1,5 +1,5 @@
-use std::fmt::Write as _;
 use super::scan::{scan_literal, scan_number, scan_string};
+use std::fmt::Write as _;
 
 pub(crate) fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);

@@ -35,10 +35,7 @@ fn inbox_caller(root: &Path) -> Option<String> {
 /// `--all` invocation used to make (the scope walk, `subtree`, then the
 /// drain loop). `None` means unrestricted: the orchestrator and a caller no
 /// record owns keep reading everything.
-pub(crate) fn readable_workers_from(
-    all: &[Worker],
-    caller: &str,
-) -> Option<HashSet<String>> {
+pub(crate) fn readable_workers_from(all: &[Worker], caller: &str) -> Option<HashSet<String>> {
     let caller = caller.trim();
     if caller.is_empty() || !all.iter().any(|w| &*w.name == caller) {
         return None;
@@ -120,9 +117,7 @@ impl Channel {
     ) -> Result<inbox::PendingRead, String> {
         match self {
             Channel::Inbox => inbox::read_pending_for_reader(root, worker, options, reader),
-            Channel::Messages => {
-                messages::read_pending_for_reader(root, worker, options, reader)
-            }
+            Channel::Messages => messages::read_pending_for_reader(root, worker, options, reader),
         }
     }
 }
@@ -169,7 +164,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
                     label,
                     util::display_safe(other, false),
                     label
-                ))
+                ));
             }
             other => {
                 if name.is_some() {
@@ -192,9 +187,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     if name.is_some() && all {
         // Silently ignoring the name would read every worker while the caller
         // believes it asked for one.
-        return Err(format!(
-            "mx worker {label} takes a name or --all, not both"
-        ));
+        return Err(format!("mx worker {label} takes a name or --all, not both"));
     }
     if since.is_some() && reset {
         return Err("--since and --reset both choose a starting point; use one".to_string());
@@ -253,7 +246,8 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
                     pending
                         .outcome
                         .cursor
-                        .as_ref().map_or_else(|| "null".to_string(), |c| registry::json_string(c)),
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), |c| registry::json_string(c)),
                     pending.outcome.lines_json(),
                     pending.outcome.skipped
                 )
@@ -281,9 +275,7 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
         // Inside a worker the natural default is its own channel: the CLI is
         // how a worker reads back what it reported, and requiring a name it
         // already carries in MX_AGENT was a papercut.
-        None => {
-            caller.ok_or_else(|| format!("mx worker {label} needs a worker name or --all"))?
-        }
+        None => caller.ok_or_else(|| format!("mx worker {label} needs a worker name or --all"))?,
     };
     // Same snapshot the scope above used: a single-worker read must not
     // re-parse the registry it already holds.
@@ -307,7 +299,8 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
             pending
                 .outcome
                 .cursor
-                .as_ref().map_or_else(|| "null".to_string(), |c| registry::json_string(c)),
+                .as_ref()
+                .map_or_else(|| "null".to_string(), |c| registry::json_string(c)),
             pending.outcome.lines_json(),
             pending.outcome.skipped
         );
@@ -379,8 +372,7 @@ fn print_inbox_lines(
         let text = crate::util::display_safe(&line.text, false);
         match line.json_text() {
             Some(json) => {
-                writeln!(out, "{}:{}  {}", name, line.number, json)
-                    .map_err(|e| e.to_string())?;
+                writeln!(out, "{}:{}  {}", name, line.number, json).map_err(|e| e.to_string())?;
             }
             None => {
                 writeln!(out, "{}:{}  invalid JSON: {}", name, line.number, text)
@@ -431,7 +423,7 @@ pub(crate) fn cmd_broadcast(root: &Path, args: &[String]) -> Result<i32, String>
                 return Err(format!(
                     "unknown broadcast option `{}`\n\nusage: mx worker broadcast --objective NAME|--parent NAME MESSAGE",
                     util::display_safe(other, false)
-                ))
+                ));
             }
             other => {
                 message.push(other.to_string());

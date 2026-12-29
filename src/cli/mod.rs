@@ -9,4 +9,3 @@ mod globals;
 mod resolve_root;
 
 pub(crate) use dispatch::run;
-

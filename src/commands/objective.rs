@@ -2,9 +2,9 @@
 //! workers answers to, written by the orchestrator and read at spawn time.
 
 use super::{unknown_option, write_json_array, ArgCursor};
-use crate::vocabulary::help::OBJECTIVE_HELP;
 use crate::registry;
 use crate::util::{self, shorten_path};
+use crate::vocabulary::help::OBJECTIVE_HELP;
 use std::io::Write;
 use std::path::Path;
 /// The shared objective document a team of workers answers to. Written by the

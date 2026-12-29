@@ -1,9 +1,9 @@
 use super::lock::{lock, workers_dir};
 use super::record::Worker;
 use super::record_io::read_worker;
-use crate::util::file_stem;
 use super::snapshot::list;
 use super::write::to_json;
+use crate::util::file_stem;
 use crate::util::{atomic_write, display_safe};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -66,7 +66,11 @@ fn save_path(root: &Path, name: &str) -> PathBuf {
 /// zeroes when the directory does not exist.
 fn dir_stamp(dir: &Path) -> (u64, u64, SystemTime) {
     match fs::metadata(dir) {
-        Ok(meta) => (meta.ino(), meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)),
+        Ok(meta) => (
+            meta.ino(),
+            meta.len(),
+            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        ),
         Err(_) => (0, 0, SystemTime::UNIX_EPOCH),
     }
 }
@@ -93,12 +97,10 @@ fn indexed_record_path(root: &Path, name: &str) -> Option<PathBuf> {
         let stale = index.get(root).is_none_or(|entry| entry.stamp != stamp);
         if stale {
             let paths = match record_paths(root) {
-                Ok(found) => found
-                    .into_iter()
-                    .fold(HashMap::new(), |mut map, (n, p)| {
-                        map.entry(n).or_insert(p);
-                        map
-                    }),
+                Ok(found) => found.into_iter().fold(HashMap::new(), |mut map, (n, p)| {
+                    map.entry(n).or_insert(p);
+                    map
+                }),
                 Err(_) => HashMap::new(),
             };
             index.insert(
@@ -172,7 +174,6 @@ pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
         )
     })
 }
-
 
 /// Write `worker` only when no record carries its name, under the lock.
 ///

@@ -79,7 +79,6 @@ impl HarnessDriver for Driver {
         Some(unharnessed_session_dir(root, session))
     }
 
-
     fn login_check(&self) -> Option<LoginCheck> {
         Some(LoginCheck {
             path: unharnessed_agent_dir().join("auth.json"),

@@ -183,5 +183,3 @@ pub(crate) fn result_line(result: &ResultLine<'_>) -> String {
     out.push('}');
     out
 }
-
-

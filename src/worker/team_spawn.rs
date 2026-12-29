@@ -1,4 +1,8 @@
-use super::{refresh_statuses, is_finished_status, SpawnRequest, StreamBudget, TeamSpawned, MAX_TEAM, check_name, resolve_working_dir, session_name, session_slug, depth_in, plan_stream, StreamPlan, ready_to_start, spawn};
+use super::{
+    check_name, depth_in, is_finished_status, plan_stream, ready_to_start, refresh_statuses,
+    resolve_working_dir, session_name, session_slug, spawn, SpawnRequest, StreamBudget, StreamPlan,
+    TeamSpawned, MAX_TEAM,
+};
 use crate::config::Config;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -28,9 +32,7 @@ pub(crate) fn settle_any(
     let mut prev: Option<crate::registry::Listing> = None;
     loop {
         let Ok(crate::registry::Listing {
-            pass,
-            mut workers,
-            ..
+            pass, mut workers, ..
         }) = crate::registry::list_snapshot(root, prev.take())
         else {
             // A registry that cannot be read is not an empty one: retrying is

@@ -1,5 +1,5 @@
 use super::json::Json;
-use super::record::{KNOWN_STATUSES, Worker};
+use super::record::{Worker, KNOWN_STATUSES};
 use super::scan::{scan_literal, scan_number, scan_slice, scan_string, scan_string_into};
 use crate::util::{display_safe, O_NOFOLLOW, O_NONBLOCK};
 use std::collections::{HashMap, HashSet};
@@ -21,7 +21,6 @@ pub(crate) fn read_record(path: &Path) -> Result<Worker, String> {
 /// Largest record accepted on read, in bytes: records are written by mx
 /// and are a few hundred bytes, so anything larger is hostile or corrupt.
 const MAX_RECORD_BYTES: u64 = 1 << 20;
-
 
 /// Keys this build understands, including the schema `version`. A repeated
 /// known key falls through the parser's match arms and is discarded there;
@@ -87,9 +86,7 @@ fn remember_unknown_fields(worker: &Worker, unknown: Vec<(String, Json)>) {
 
 /// The unknown fields remembered for this worker's incarnation, if the
 /// record this process parsed for it carried any. Used by the writer.
-pub(crate) fn preserved_unknown_fields(
-    worker: &Worker,
-) -> Option<PreservedFields> {
+pub(crate) fn preserved_unknown_fields(worker: &Worker) -> Option<PreservedFields> {
     let map = PRESERVED_UNKNOWN_FIELDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -123,10 +120,7 @@ pub(crate) fn read_worker(path: &Path) -> Result<Worker, String> {
         .read_to_string(&mut text)
         .map_err(|e| e.to_string())?;
     if text.len() as u64 > MAX_RECORD_BYTES {
-        return Err(format!(
-            "record is too large ({} bytes)",
-            text.len()
-        ));
+        return Err(format!("record is too large ({} bytes)", text.len()));
     }
     read_worker_text(&text, path).map_err(|e| {
         format!(
@@ -251,9 +245,7 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
                 let _ = scan.u64()?;
             }
             _ => {
-                if KNOWN_RECORD_KEYS.contains(&key.as_str())
-                    || unknown_seen.contains(&key)
-                {
+                if KNOWN_RECORD_KEYS.contains(&key.as_str()) || unknown_seen.contains(&key) {
                     // A duplicated known key, or a repeated unknown one:
                     // the first occurrence already won, discard this one.
                     scan.skip_value(0)?;
@@ -466,9 +458,9 @@ impl<'a> Scan<'a> {
                 self.literal(b"null")?;
                 Ok(Json::Null)
             }
-            Some(byte) if byte == b'-' || byte.is_ascii_digit() => {
-                Ok(Json::Number(scan_number(self.b, &mut self.pos)?.to_string()))
-            }
+            Some(byte) if byte == b'-' || byte.is_ascii_digit() => Ok(Json::Number(
+                scan_number(self.b, &mut self.pos)?.to_string(),
+            )),
             Some(byte) => Err(format!(
                 "unexpected `{}` at char {}",
                 char::from(byte),

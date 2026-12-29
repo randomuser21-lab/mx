@@ -453,10 +453,7 @@ mod tests {
         assert!(p.push(b"\x1b[20").is_empty());
         assert!(p.push(b"0~rest\x1b[2").is_empty());
         // The content before the split end marker survives intact.
-        assert_eq!(
-            p.push(b"01~"),
-            vec![Key::Paste("rest".to_string())]
-        );
+        assert_eq!(p.push(b"01~"), vec![Key::Paste("rest".to_string())]);
         assert_eq!(p.push(b"k"), vec![Key::Char('k')]);
     }
 
@@ -582,9 +579,7 @@ mod tests {
             "at the timeout the held ESC resolves as Key::Esc"
         );
         // And it resolves once only.
-        assert!(p
-            .flush_expired_at(since + ESC_TIMEOUT * 4)
-            .is_empty());
+        assert!(p.flush_expired_at(since + ESC_TIMEOUT * 4).is_empty());
         // After the flush, a following `[A` is literal, not a sequence:
         // that is the escape-time tradeoff, documented on ESC_TIMEOUT.
         assert_eq!(p.push(b"[A"), vec![Key::Char('['), Key::Char('A')]);
@@ -596,7 +591,9 @@ mod tests {
         // Nothing held: no deadline to wake for.
         assert_eq!(p.esc_deadline(), None);
         assert!(p.push(b"\x1b").is_empty());
-        let d = p.esc_deadline().expect("a held lone ESC carries a deadline");
+        let d = p
+            .esc_deadline()
+            .expect("a held lone ESC carries a deadline");
         assert!(d <= ESC_TIMEOUT, "{d:?} must not exceed the timeout");
         // Once flush_expired_at resolves it, the deadline is gone.
         let since = p.esc_since.expect("held ESC carries a timestamp");

@@ -11,7 +11,6 @@ mod actions;
 mod draw;
 mod refresh;
 
-
 use crate::config::Config;
 use crate::registry::{self, Worker};
 use crate::term::{Key, KeyParser, Terminal};
@@ -212,7 +211,9 @@ impl LoopState {
             refresh_failed_logged: false,
             // The timer starts long expired so the first tick refreshes
             // without waiting out a full period.
-            last_refresh: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now),
+            last_refresh: Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
             now,
             idle_passes: 0,
             held_pass: 0,

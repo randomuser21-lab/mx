@@ -49,10 +49,12 @@ impl HarnessDriver for Driver {
 /// purger, so forget removes exactly the file an older spawn created, never a
 /// neighbour.
 fn claude_mcp_file(root: &Path, worker: &str) -> PathBuf {
-    crate::util::project_state_dir(root).join("mcp").join(format!(
-        "claude-{}.json",
-        crate::util::slugify(&crate::util::session_key(worker, root))
-    ))
+    crate::util::project_state_dir(root)
+        .join("mcp")
+        .join(format!(
+            "claude-{}.json",
+            crate::util::slugify(&crate::util::session_key(worker, root))
+        ))
 }
 
 /// Remove the per-worker Claude MCP json an older mx wrote for this worker

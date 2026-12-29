@@ -1,5 +1,4 @@
 #![warn(unfulfilled_lint_expectations)]
-
 // Long scenario functions are the shape of these suites: one test, one
 // documented story. The length is the documentation, not a smell.
 #![expect(clippy::too_many_lines)]
@@ -66,7 +65,8 @@ fn send_keeps_text_and_enter_in_separate_reads() {
     assert!(ok, "{err}");
     let log = p.logged();
     assert!(
-        log.lines().any(|l| l.starts_with("send-keys -t %") && l.ends_with("-l -- ping")),
+        log.lines()
+            .any(|l| l.starts_with("send-keys -t %") && l.ends_with("-l -- ping")),
         "the text must be typed by pane_id, not by session name: {log}"
     );
     let lines = stamps(&p.dir);
@@ -330,10 +330,7 @@ fn a_send_whose_locks_cannot_be_taken_fails_before_typing() {
     fs::set_permissions(&workers, fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert!(
-        !ok,
-        "a send that cannot take its locks must not exit 0"
-    );
+    assert!(!ok, "a send that cannot take its locks must not exit 0");
     assert!(err.contains("lock"), "{err}");
     assert!(err.contains("not sent"), "{err}");
     let log = p.logged();
@@ -440,7 +437,10 @@ prompt = "{task}"
     assert!(err.contains("definitely-not-installed-mx"), "{err}");
     assert!(err.contains("installed: claude"), "{err}");
     let log = p.logged();
-    assert!(!log.contains("new-session"), "no session may be created: {log}");
+    assert!(
+        !log.contains("new-session"),
+        "no session may be created: {log}"
+    );
     assert!(
         !state_dir(&p.dir).join("workers/ghost.json").exists(),
         "a missing harness must leave no worker record"
@@ -486,16 +486,18 @@ fn restart_refuses_pending_and_denied_before_any_kill() {
     assert!(sessions.contains("mx-denw"), "{sessions}");
     assert!(sessions.contains("mx-penw"), "{sessions}");
     for (name, status) in [("denw", "denied"), ("penw", "pending")] {
-        let on_disk =
-            fs::read_to_string(state_dir(&p.dir).join("workers").join(format!("{name}.json")))
-                .unwrap();
+        let on_disk = fs::read_to_string(
+            state_dir(&p.dir)
+                .join("workers")
+                .join(format!("{name}.json")),
+        )
+        .unwrap();
         assert!(
             on_disk.contains(&format!("\"status\":\"{status}\"")),
             "{name} record moved: {on_disk}"
         );
     }
 }
-
 
 /// P3 incarnation: read one string field out of a pretty on-disk record
 /// without depending on any internal API, so these tests also run (and
@@ -558,7 +560,10 @@ fn spawn_successor_same_name_gets_a_distinct_incarnation() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "phoenix", "--task", "first"]);
     assert!(ok, "{err}");
     let first = record_text_field(&p, "phoenix", "incarnation");
-    assert!(!first.is_empty(), "a fresh spawn must carry an incarnation token");
+    assert!(
+        !first.is_empty(),
+        "a fresh spawn must carry an incarnation token"
+    );
     let (ok, _, err) = p.run(&["worker", "kill", "phoenix", "--forget"]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "phoenix", "--task", "second"]);
@@ -624,23 +629,22 @@ fn legacy_record_without_incarnation_loads_and_restart_mints_one() {
     let p = Project::new("incarnation-legacy");
     write_config(&p.dir);
     write_record(
-        &p.dir,
-        "old.json",
-        "old",
-        "mx-old",
-        "claude",
-        "waiting",
-        "x",
-        "",
+        &p.dir, "old.json", "old", "mx-old", "claude", "waiting", "x", "",
     );
     fs::write(p.dir.join("sessions"), "mx-old\n").unwrap();
     let (ok, out, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
-    assert!(out.contains("\"name\":\"old\""), "legacy record must list: {out}");
+    assert!(
+        out.contains("\"name\":\"old\""),
+        "legacy record must list: {out}"
+    );
     let (ok, _, err) = p.run(&["worker", "restart", "old"]);
     assert!(ok, "{err}");
     let minted = record_text_field(&p, "old", "incarnation");
-    assert!(!minted.is_empty(), "restart of a legacy record must mint a token");
+    assert!(
+        !minted.is_empty(),
+        "restart of a legacy record must mint a token"
+    );
 }
 
 #[test]
@@ -723,8 +727,7 @@ fn list_json_exposes_the_parent_tree_shape() {
         )
         .env("MX_AGENT", "lead")
         .env("MX_PROJECT", &p.dir)
-        
-            .env("MX_STATE_HOME", p.dir.join("state-home"))
+        .env("MX_STATE_HOME", p.dir.join("state-home"))
         .output()
         .unwrap();
     assert!(
@@ -764,8 +767,7 @@ fn status_done_can_infer_agent_from_environment() {
         .env_remove("MX_TMUX_SOCKET")
         .env("MX_AGENT", "envagent")
         .env("MX_PROJECT", &p.dir)
-        
-            .env("MX_STATE_HOME", p.dir.join("state-home"))
+        .env("MX_STATE_HOME", p.dir.join("state-home"))
         .env(
             "PATH",
             format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
@@ -800,11 +802,15 @@ fn kill_without_forget_keeps_the_record_and_forget_removes_it() {
     assert!(ok, "{err}");
     let (_, out, _) = p.run(&["list", "--json"]);
     assert!(!out.contains("\"name\":\"gone2\""));
-    assert!(!state_dir(&p.dir).join("workers").read_dir().unwrap().any(|e| {
-        e.ok()
-            .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("gone2")))
-            .unwrap_or(false)
-    }));
+    assert!(!state_dir(&p.dir)
+        .join("workers")
+        .read_dir()
+        .unwrap()
+        .any(|e| {
+            e.ok()
+                .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("gone2")))
+                .unwrap_or(false)
+        }));
 }
 
 #[test]
@@ -824,7 +830,6 @@ fn deleting_a_parent_deletes_its_children() {
                 format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap()),
             )
             .env("MX_PROJECT", &p.dir)
-            
             .env("MX_STATE_HOME", p.dir.join("state-home"))
             .env("MX_AGENT", if name == "child" { "lead" } else { "child" });
         let _ = &parent_env;
@@ -977,10 +982,14 @@ fn kill_flag_before_the_name_still_forgets() {
     let (_, out, _) = p.run(&["worker", "list", "--json"]);
     assert!(!out.contains("\"name\":\"ghost\""), "{out}");
     assert!(
-        !state_dir(&p.dir).join("workers").read_dir().unwrap().any(|e| e
-            .ok()
-            .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("ghost")))
-            .unwrap_or(false)),
+        !state_dir(&p.dir)
+            .join("workers")
+            .read_dir()
+            .unwrap()
+            .any(|e| e
+                .ok()
+                .and_then(|e| e.file_name().to_str().map(|s| s.starts_with("ghost")))
+                .unwrap_or(false)),
         "the record file survived"
     );
 }
@@ -1069,32 +1078,17 @@ fn prune_bulk_removes_done_and_failed_and_dry_run_removes_nothing() {
 fn prune_without_yes_refuses_and_removes_nothing() {
     let p = Project::new("prune-yes-gate");
     write_config(&p.dir);
-    write_record(
-        &p.dir,
-        "d1.json",
-        "d1",
-        "mx-d1",
-        "claude",
-        "done",
-        "x",
-        "",
-    );
-    write_record(
-        &p.dir,
-        "e1.json",
-        "e1",
-        "mx-e1",
-        "claude",
-        "error",
-        "x",
-        "",
-    );
+    write_record(&p.dir, "d1.json", "d1", "mx-d1", "claude", "done", "x", "");
+    write_record(&p.dir, "e1.json", "e1", "mx-e1", "claude", "error", "x", "");
 
     // Bare prune refuses explicitly and removes nothing.
     let (ok, out, err) = p.run(&["worker", "prune"]);
     assert!(!ok, "bare prune must refuse without --yes: {out} {err}");
     assert!(err.contains("--yes"), "refusal must name --yes: {err}");
-    assert!(err.contains("--dry-run"), "refusal must name --dry-run: {err}");
+    assert!(
+        err.contains("--dry-run"),
+        "refusal must name --dry-run: {err}"
+    );
     // A filtered prune without --yes refuses the same way.
     let (ok, _, err) = p.run(&["worker", "prune", "--failed"]);
     assert!(!ok, "prune --failed without --yes must refuse: {err}");
@@ -1118,7 +1112,10 @@ fn prune_without_yes_refuses_and_removes_nothing() {
         assert!(ok, "{err}");
         assert!(out.contains("would prune 1 worker(s):"), "{out}");
         assert!(out.contains("d1"), "{out}");
-        assert!(state_dir(&p.dir).join("workers/d1.json").exists(), "dry run removed d1");
+        assert!(
+            state_dir(&p.dir).join("workers/d1.json").exists(),
+            "dry run removed d1"
+        );
     }
 
     // --yes alone executes the default (done) prune.
@@ -1129,7 +1126,10 @@ fn prune_without_yes_refuses_and_removes_nothing() {
     assert!(!state_dir(&p.dir).join("workers/d1.json").exists());
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(!json.contains("\"name\":\"d1\""), "{json}");
-    assert!(json.contains("\"name\":\"e1\""), "default prune took e1: {json}");
+    assert!(
+        json.contains("\"name\":\"e1\""),
+        "default prune took e1: {json}"
+    );
 }
 
 /// LC-06: a done parent with a still-running child -- the dry-run lists
@@ -1166,7 +1166,8 @@ fn prune_excludes_and_names_a_living_descendant_of_a_done_parent() {
             .flatten()
             .map(|entry| entry.path())
             .find(|path| {
-                fs::read_to_string(path).is_ok_and(|text| text.contains(&format!("\"name\": \"{name}\"")))
+                fs::read_to_string(path)
+                    .is_ok_and(|text| text.contains(&format!("\"name\": \"{name}\"")))
             })
             .expect("child record must exist");
         let text = fs::read_to_string(&record).unwrap();
@@ -1185,12 +1186,18 @@ fn prune_excludes_and_names_a_living_descendant_of_a_done_parent() {
         .unwrap_or_else(|| panic!("dry-run must name skipped descendants: {out}"));
     assert!(affected.contains("parent"), "{out}");
     assert!(affected.contains("donekid"), "{out}");
-    assert!(!affected.contains("child"), "dry-run listed the living child as affected: {out}");
+    assert!(
+        !affected.contains("child"),
+        "dry-run listed the living child as affected: {out}"
+    );
     assert!(skipped.contains("child (running)"), "{out}");
     // Nothing was removed by the preview.
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     for name in ["parent", "child", "donekid"] {
-        assert!(json.contains(&format!("\"name\":\"{name}\"")), "dry-run removed {name}: {json}");
+        assert!(
+            json.contains(&format!("\"name\":\"{name}\"")),
+            "dry-run removed {name}: {json}"
+        );
     }
 
     let (ok, out, err) = p.run(&["worker", "prune", "--yes"]);
@@ -1207,10 +1214,16 @@ fn prune_excludes_and_names_a_living_descendant_of_a_done_parent() {
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(!json.contains("\"name\":\"parent\""), "{json}");
     assert!(!json.contains("\"name\":\"donekid\""), "{json}");
-    assert!(json.contains("\"name\":\"child\""), "prune took the living child: {json}");
+    assert!(
+        json.contains("\"name\":\"child\""),
+        "prune took the living child: {json}"
+    );
     // The living descendant's session was never closed.
     let sessions = p.fake_sessions();
-    assert!(sessions.contains("mx-child"), "living descendant session closed: {sessions}");
+    assert!(
+        sessions.contains("mx-child"),
+        "living descendant session closed: {sessions}"
+    );
     assert!(!sessions.contains("mx-parent"), "{sessions}");
 }
 
@@ -1234,7 +1247,10 @@ fn forget_on_a_corrupt_record_errors_before_removing_anything() {
     let (ok, out, err) = p.run(&["worker", "kill", "broken", "--forget"]);
     assert!(!ok, "forget over a corrupt record must fail: {out} {err}");
     assert!(err.contains("corrupt"), "{err}");
-    assert!(!out.contains("removed"), "a lying success was printed: {out}");
+    assert!(
+        !out.contains("removed"),
+        "a lying success was printed: {out}"
+    );
     // Neither the record nor the session was touched.
     assert_eq!(fs::read_to_string(&record).unwrap(), "{not json");
     assert!(
@@ -1284,11 +1300,18 @@ fn forget_without_a_record_still_refuses_the_callers_own_session() {
         &["worker", "kill", "lead", "--forget"],
         &[("MX_WORKER", "kid")],
     );
-    assert!(!ok, "a descendant must not forget its ancestor's derived session");
+    assert!(
+        !ok,
+        "a descendant must not forget its ancestor's derived session"
+    );
     assert!(err.contains("refusing to close `lead`"), "{err}");
     assert!(err.contains("kid"), "{err}");
     assert_eq!(p.logged(), before, "{}", p.logged());
-    assert!(p.fake_sessions().contains("mx-lead"), "{}", p.fake_sessions());
+    assert!(
+        p.fake_sessions().contains("mx-lead"),
+        "{}",
+        p.fake_sessions()
+    );
 
     let (ok, out, err) = p.run_env(
         &["worker", "kill", "lead", "--forget", "--force"],
@@ -1296,8 +1319,16 @@ fn forget_without_a_record_still_refuses_the_callers_own_session() {
     );
     assert!(ok, "{err}");
     assert!(out.contains("lead removed"), "{out}");
-    assert!(!p.fake_sessions().contains("mx-lead"), "{}", p.fake_sessions());
-    assert!(p.fake_sessions().contains("mx-kid"), "{}", p.fake_sessions());
+    assert!(
+        !p.fake_sessions().contains("mx-lead"),
+        "{}",
+        p.fake_sessions()
+    );
+    assert!(
+        p.fake_sessions().contains("mx-kid"),
+        "{}",
+        p.fake_sessions()
+    );
 }
 
 /// LC-08: the caller==target arm of the no-record forget path. `MX_WORKER`
@@ -1327,7 +1358,11 @@ fn submit_forget_respawn_same_name_starts_with_an_empty_inbox() {
     write_config(&p.dir);
     spawn_one(&p, "phoenix");
     let (ok, out, err) = p.run(&[
-        "worker", "submit-result", "phoenix", "--summary", "first life",
+        "worker",
+        "submit-result",
+        "phoenix",
+        "--summary",
+        "first life",
     ]);
     assert!(ok, "{err}");
     assert!(out.contains("phoenix done"), "{out}");
@@ -1342,11 +1377,18 @@ fn submit_forget_respawn_same_name_starts_with_an_empty_inbox() {
     spawn_one(&p, "phoenix");
     let (ok, out, err) = p.run(&["worker", "inbox", "phoenix", "--json"]);
     assert!(ok, "{err}");
-    assert!(out.contains("\"lines\":[]"), "successor replayed its predecessor: {out}");
+    assert!(
+        out.contains("\"lines\":[]"),
+        "successor replayed its predecessor: {out}"
+    );
     assert!(!out.contains("first life"), "{out}");
 
     let (ok, _, err) = p.run(&[
-        "worker", "submit-result", "phoenix", "--summary", "second life",
+        "worker",
+        "submit-result",
+        "phoenix",
+        "--summary",
+        "second life",
     ]);
     assert!(ok, "{err}");
     let (ok, out, err) = p.run(&["worker", "inbox", "phoenix", "--json"]);
@@ -1365,13 +1407,23 @@ fn kill_clears_the_approval_deadline_and_forget_purges_the_status_channel() {
     let p = Project::new("kill-sidecars");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "pendingone", "--approve", "--approve-timeout", "60",
-        "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "pendingone",
+        "--approve",
+        "--approve-timeout",
+        "60",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     fs::write(p.dir.join("sessions"), "").unwrap();
     let sidecar = tst02_sidecar(&p, "pendingone");
-    assert!(sidecar.is_file(), "pending spawn must write its deadline sidecar");
+    assert!(
+        sidecar.is_file(),
+        "pending spawn must write its deadline sidecar"
+    );
     let record = fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
@@ -1379,7 +1431,9 @@ fn kill_clears_the_approval_deadline_and_forget_purges_the_status_channel() {
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .expect("pending spawn must write a record");
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = state_dir(&p.dir).join("status").join(format!("{stem}.status"));
+    let channel = state_dir(&p.dir)
+        .join("status")
+        .join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     fs::write(&channel, "done\n9999999999\n").unwrap();
 
@@ -1395,8 +1449,15 @@ fn kill_clears_the_approval_deadline_and_forget_purges_the_status_channel() {
     // legal exit. The documented route is deny then `kill --forget`
     // (deletion, not a status write), which removes record and sidecar.
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "pendingtwo", "--approve", "--approve-timeout", "60",
-        "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "pendingtwo",
+        "--approve",
+        "--approve-timeout",
+        "60",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let sidecar = tst02_sidecar(&p, "pendingtwo");
@@ -1406,7 +1467,10 @@ fn kill_clears_the_approval_deadline_and_forget_purges_the_status_channel() {
     assert!(err.contains("pending"), "{err}");
     assert!(err.contains("deny"), "{err}");
     assert!(err.contains("--forget"), "{err}");
-    assert!(sidecar.is_file(), "a refused plain kill cleared the deadline");
+    assert!(
+        sidecar.is_file(),
+        "a refused plain kill cleared the deadline"
+    );
     assert_eq!(
         tst02_disk_status(&p, "pendingtwo"),
         "pending",
@@ -1418,7 +1482,10 @@ fn kill_clears_the_approval_deadline_and_forget_purges_the_status_channel() {
     assert_eq!(tst02_disk_status(&p, "pendingtwo"), "denied");
     let (ok, _, err) = p.run(&["worker", "kill", "pendingtwo", "--forget"]);
     assert!(ok, "{err}");
-    assert!(!sidecar.exists(), "deadline sidecar survived deny + --forget");
+    assert!(
+        !sidecar.exists(),
+        "deadline sidecar survived deny + --forget"
+    );
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(!json.contains("\"name\":\"pendingtwo\""), "{json}");
 
@@ -1447,8 +1514,15 @@ fn spec01_kill_plain_refuses_denied_and_forget_still_removes_it() {
     let p = Project::new("spec01-kill-denied");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "deniedkill", "--approve", "--approve-timeout", "3600",
-        "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "deniedkill",
+        "--approve",
+        "--approve-timeout",
+        "3600",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "deny", "deniedkill", "no"]);
@@ -1472,8 +1546,15 @@ fn spec01_kill_plain_refuses_denied_and_forget_still_removes_it() {
 
     // Direct forget of a still-pending request: deletion, no deny needed.
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "pendforget", "--approve", "--approve-timeout", "3600",
-        "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "pendforget",
+        "--approve",
+        "--approve-timeout",
+        "3600",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "kill", "pendforget", "--forget"]);
@@ -1522,8 +1603,15 @@ fn spec01_kill_plain_refuses_subtree_with_pending_descendant_without_closing_it(
     spawn_one(&p, "treemain");
     let (ok, _, err) = p.run_env(
         &[
-            "worker", "spawn", "--name", "treechild", "--approve", "--approve-timeout",
-            "3600", "--task", "x",
+            "worker",
+            "spawn",
+            "--name",
+            "treechild",
+            "--approve",
+            "--approve-timeout",
+            "3600",
+            "--task",
+            "x",
         ],
         &[("MX_AGENT", "treemain")],
     );
@@ -1787,7 +1875,10 @@ fn a_worker_drives_the_cli_before_and_after_a_restart() {
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "quiet", "--task", "x"]);
     assert!(ok, "{err}");
     let log = p.logged();
-    assert!(log.contains("MX_AGENT quiet"), "the launch names the worker: {log}");
+    assert!(
+        log.contains("MX_AGENT quiet"),
+        "the launch names the worker: {log}"
+    );
     assert!(log.contains("MX_WORKER quiet"), "{log}");
 
     let env = [("MX_AGENT", "quiet")];
@@ -1808,13 +1899,7 @@ fn a_spawn_pins_the_requested_socket_for_the_env_and_the_lifecycle() {
     let p = Project::new("socket-pin");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&[
-        "--socket",
-        "probe",
-        "spawn",
-        "--name",
-        "pinned",
-        "--task",
-        "x",
+        "--socket", "probe", "spawn", "--name", "pinned", "--task", "x",
     ]);
     assert!(ok, "{err}");
     let log = p.logged();
@@ -1826,10 +1911,18 @@ fn a_spawn_pins_the_requested_socket_for_the_env_and_the_lifecycle() {
         p.fake_sessions().contains("mx-pinned"),
         "the session was not created on the named server"
     );
-    let before = p.socket_log().lines().filter(|line| *line == "probe").count();
+    let before = p
+        .socket_log()
+        .lines()
+        .filter(|line| *line == "probe")
+        .count();
     let (ok, _, err) = p.run(&["worker", "kill", "pinned"]);
     assert!(ok, "{err}");
-    let after = p.socket_log().lines().filter(|line| *line == "probe").count();
+    let after = p
+        .socket_log()
+        .lines()
+        .filter(|line| *line == "probe")
+        .count();
     assert!(
         after > before,
         "the kill did not follow the socket recorded on the worker"
@@ -1861,7 +1954,10 @@ fn failed_restart_validates_before_stopping_and_keeps_the_record() {
 /// plus a hash, never just the worker name), located by content.
 fn spawned_record_text(dir: &Path, name: &str) -> String {
     let needle = format!("\"name\": \"{name}\"");
-    for entry in fs::read_dir(state_dir(dir).join("workers")).unwrap().flatten() {
+    for entry in fs::read_dir(state_dir(dir).join("workers"))
+        .unwrap()
+        .flatten()
+    {
         let text = fs::read_to_string(entry.path()).unwrap_or_default();
         if text.contains(&needle) {
             return text;
@@ -1937,7 +2033,10 @@ fn restart_new_session_failure_says_the_old_harness_was_stopped() {
         "the stopped old session must stay stopped: {sessions}"
     );
     let restored = spawned_record_text(&p.dir, "worker");
-    assert_eq!(restored, record_before, "the previous record was not restored");
+    assert_eq!(
+        restored, record_before,
+        "the previous record was not restored"
+    );
 }
 
 #[test]
@@ -2043,16 +2142,21 @@ fn restore_skips_a_pending_worker_and_spawns_nothing_for_it() {
 
     let (ok, out, err) = p.run(&["restore"]);
     assert!(ok, "{err}\n{out}");
-    assert!(!out.contains("pendw"), "restore reported the pending worker: {out}");
+    assert!(
+        !out.contains("pendw"),
+        "restore reported the pending worker: {out}"
+    );
     let sessions = fs::read_to_string(p.dir.join("sessions")).unwrap();
     assert!(
         !sessions.contains("mx-pendw"),
         "restore created a session for a pending worker: {sessions}"
     );
-    assert!(out.contains("runw"), "restore skipped the running control: {out}");
+    assert!(
+        out.contains("runw"),
+        "restore skipped the running control: {out}"
+    );
     assert!(sessions.contains("mx-runw"), "{sessions}");
-    let on_disk =
-        fs::read_to_string(state_dir(&p.dir).join("workers/pendw.json")).unwrap();
+    let on_disk = fs::read_to_string(state_dir(&p.dir).join("workers/pendw.json")).unwrap();
     assert!(
         on_disk.contains("\"status\":\"pending\""),
         "pending record moved: {on_disk}"
@@ -2121,7 +2225,13 @@ fn wait_reports_a_pending_worker_as_pending_approval_not_finished() {
     let p = Project::new("wait-pending");
     write_config(&p.dir);
     let (ok, _out, err) = p.run(&[
-        "worker", "spawn", "--name", "migrate", "--approve", "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "migrate",
+        "--approve",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let started = std::time::Instant::now();
@@ -2189,13 +2299,23 @@ fn wait_unblocks_when_a_pending_worker_is_denied() {
     let p = Project::new("wait-pending-deny");
     write_config(&p.dir);
     let (ok, _out, err) = p.run(&[
-        "worker", "spawn", "--name", "migrate", "--approve", "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "migrate",
+        "--approve",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let dir = p.dir.clone();
     let handle = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+        let path = format!(
+            "{}:{}",
+            dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let mut command = Command::new(mx());
         command
             .args(["worker", "deny", "migrate"])
@@ -2228,7 +2348,13 @@ fn wait_unblocks_when_a_pending_worker_is_approved_and_finishes() {
     let p = Project::new("wait-pending-approve");
     write_config(&p.dir);
     let (ok, _out, err) = p.run(&[
-        "worker", "spawn", "--name", "migrate", "--approve", "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "migrate",
+        "--approve",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let dir = p.dir.clone();
@@ -2242,7 +2368,7 @@ fn wait_unblocks_when_a_pending_worker_is_approved_and_finishes() {
             let mut command = Command::new(mx());
             command.args(args).current_dir(&dir).env("PATH", &path);
             scrub_worker_env(&mut command);
-                command.env("MX_STATE_HOME", dir.join("state-home"));
+            command.env("MX_STATE_HOME", dir.join("state-home"));
             command.env("HOME", dir.join("test-home"));
             let out = command.output().unwrap();
             assert!(
@@ -2682,7 +2808,9 @@ fn status_channel_cannot_revive_a_terminal_worker_or_set_killed() {
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .unwrap();
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = state_dir(&p.dir).join("status").join(format!("{stem}.status"));
+    let channel = state_dir(&p.dir)
+        .join("status")
+        .join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     fs::write(&channel, "running\n9999999999\n").unwrap();
 
@@ -2701,12 +2829,12 @@ fn status_channel_cannot_revive_a_terminal_worker_or_set_killed() {
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
-        .find(|path| {
-            fs::read_to_string(path).is_ok_and(|text| text.contains("\"chank\""))
-        })
+        .find(|path| fs::read_to_string(path).is_ok_and(|text| text.contains("\"chank\"")))
         .unwrap();
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = state_dir(&p.dir).join("status").join(format!("{stem}.status"));
+    let channel = state_dir(&p.dir)
+        .join("status")
+        .join(format!("{stem}.status"));
     fs::write(&channel, "killed\n9999999999\n").unwrap();
     let (ok, json, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
@@ -2757,8 +2885,12 @@ fn status_writes_cannot_revive_terminal_or_pending_workers() {
             err.contains("refused"),
             "{name} -> running refusal must name the transition: {err}"
         );
-        let on_disk = fs::read_to_string(state_dir(&p.dir).join("workers").join(format!("{name}.json")))
-            .unwrap();
+        let on_disk = fs::read_to_string(
+            state_dir(&p.dir)
+                .join("workers")
+                .join(format!("{name}.json")),
+        )
+        .unwrap();
         assert!(
             on_disk.contains(&format!("\"status\":\"{status}\"")),
             "{name} record moved to {on_disk}"
@@ -2947,7 +3079,7 @@ fn idle_timeout_surfaces_a_stuck_worker_as_waiting() {
         .unwrap()
         .as_secs()
         + 30)
-    .to_string();
+        .to_string();
     let (_, out, err) = p.run_env(
         &["worker", "list", "--json"],
         &[("MX_FAKE_ACTIVITY", &fresh)],
@@ -3224,7 +3356,9 @@ fn restart_clears_a_leftover_status_channel() {
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .unwrap();
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = state_dir(&p.dir).join("status").join(format!("{stem}.status"));
+    let channel = state_dir(&p.dir)
+        .join("status")
+        .join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     // The report the earlier incarnation wrote, stamped past the record.
     fs::write(&channel, "done\n9999999999\n").unwrap();
@@ -3451,7 +3585,6 @@ fn an_approve_timeout_past_u64_max_does_not_panic() {
     assert!(json.contains("pending"), "{json}");
 }
 
-
 // ---------------------------------------------------------------------------
 // TST-02b / TST-02c (Phase 1, slug tst02bc-matrix) — matrix tests coding the
 // frozen SPEC-01 target and the
@@ -3474,7 +3607,10 @@ fn an_approve_timeout_past_u64_max_does_not_panic() {
 /// colon, `write_record` fixtures without; compare space-free).
 fn tst02_record_path(p: &Project, name: &str) -> std::path::PathBuf {
     let needle = format!("\"name\":\"{name}\"");
-    for entry in fs::read_dir(state_dir(&p.dir).join("workers")).unwrap().flatten() {
+    for entry in fs::read_dir(state_dir(&p.dir).join("workers"))
+        .unwrap()
+        .flatten()
+    {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
@@ -3544,7 +3680,10 @@ fn tst02_add_general_config(p: &Project, line: &str) {
 fn tst02_listed_statuses(p: &Project, names: &[&str]) -> Vec<String> {
     let (ok, json, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
-    names.iter().map(|n| tst02_listed_status(&json, n)).collect()
+    names
+        .iter()
+        .map(|n| tst02_listed_status(&json, n))
+        .collect()
 }
 
 /// TST-02b — a dead pane in the sweep reads `exited`, from both live
@@ -3771,8 +3910,7 @@ fn tst02_send_to_paused_and_error_live_workers_does_not_revive_them() {
         assert!(ok, "send to live {settled} worker must deliver: {err}");
         let after = p.logged();
         assert!(
-            after.len() > before.len()
-                && after[before.len()..].contains("send-keys -t %"),
+            after.len() > before.len() && after[before.len()..].contains("send-keys -t %"),
             "send-keys never targeted {name} by pane_id: {after}"
         );
         assert_eq!(
@@ -3804,10 +3942,7 @@ fn tst02_deny_refuses_a_worker_who_is_not_pending() {
     for name in ["denyrun", "denydone"] {
         let (ok, _, err) = p.run(&["worker", "deny", name, "too late"]);
         assert!(!ok, "deny of non-pending {name} must be refused");
-        assert!(
-            err.contains("only a pending worker can be denied"),
-            "{err}"
-        );
+        assert!(err.contains("only a pending worker can be denied"), "{err}");
     }
     assert_eq!(
         tst02_listed_statuses(&p, &["denyrun", "denydone"]),
@@ -3816,7 +3951,13 @@ fn tst02_deny_refuses_a_worker_who_is_not_pending() {
 
     // Re-denying a denied record is the same refusal, not a second deny.
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "denyagain", "--approve", "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "denyagain",
+        "--approve",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "deny", "denyagain", "no"]);
@@ -3858,7 +3999,10 @@ fn tst02_approve_removes_the_deadline_sidecar() {
 
     let (ok, _, err) = p.run(&["worker", "approve", "sideok"]);
     assert!(ok, "{err}");
-    assert!(!sidecar.exists(), "approve left the deadline sidecar behind");
+    assert!(
+        !sidecar.exists(),
+        "approve left the deadline sidecar behind"
+    );
     assert_eq!(
         tst02_listed_statuses(&p, &["sideok"]),
         ["running".to_string()]
@@ -3948,7 +4092,13 @@ fn tst02_sweep_uses_the_config_fallback_when_the_sidecar_is_absent() {
     write_config(&p.dir);
     tst02_add_general_config(&p, "approve_timeout_secs = 1");
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "fallbackgone", "--approve", "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "fallbackgone",
+        "--approve",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let sidecar = tst02_sidecar(&p, "fallbackgone");
@@ -3961,14 +4111,23 @@ fn tst02_sweep_uses_the_config_fallback_when_the_sidecar_is_absent() {
         ["denied".to_string()],
         "config fallback must deny once updated+fallback has passed"
     );
-    assert!(!sidecar.exists(), "sweep deny must not recreate the sidecar");
+    assert!(
+        !sidecar.exists(),
+        "sweep deny must not recreate the sidecar"
+    );
 
     // Future fallback: 3600 s, deleted sidecar, request stays pending.
     let p = Project::new("tst02-sweep-fallback-future");
     write_config(&p.dir);
     tst02_add_general_config(&p, "approve_timeout_secs = 3600");
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "fallbackkept", "--approve", "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "fallbackkept",
+        "--approve",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let sidecar = tst02_sidecar(&p, "fallbackkept");
@@ -3992,7 +4151,13 @@ fn tst02_sweep_treats_a_malformed_sidecar_as_absent() {
     write_config(&p.dir);
     tst02_add_general_config(&p, "approve_timeout_secs = 1");
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "malformedgone", "--approve", "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "malformedgone",
+        "--approve",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     let sidecar = tst02_sidecar(&p, "malformedgone");
@@ -4003,7 +4168,10 @@ fn tst02_sweep_treats_a_malformed_sidecar_as_absent() {
         ["denied".to_string()],
         "malformed sidecar must fall back to the expired config deadline"
     );
-    assert!(!sidecar.exists(), "sweep deny removes the malformed sidecar");
+    assert!(
+        !sidecar.exists(),
+        "sweep deny removes the malformed sidecar"
+    );
 
     let p = Project::new("tst02-sweep-malformed-nofallback");
     write_config(&p.dir);
@@ -4037,7 +4205,13 @@ fn tst02_wait_on_a_denied_worker_finishes_promptly() {
     let p = Project::new("tst02-wait-denied");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "waitdenied", "--approve", "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "waitdenied",
+        "--approve",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     // An empty fake-server state file: a pending spawn never calls
@@ -4099,17 +4273,20 @@ fn tst02_wait_on_pending_blocks_until_mid_wait_approval() {
     let p = Project::new("tst02-wait-pending-midwait");
     write_config(&p.dir);
     let (ok, _, err) = p.run(&[
-        "worker", "spawn", "--name", "waitpending", "--approve", "--task", "x",
+        "worker",
+        "spawn",
+        "--name",
+        "waitpending",
+        "--approve",
+        "--task",
+        "x",
     ]);
     assert!(ok, "{err}");
     // Empty fake-server state file, as in the denied-wait test above: the
     // wait loop must reach the pending logic, not a fake transport error.
     fs::write(p.dir.join("sessions"), "").unwrap();
 
-    let mut child = tst02_spawn_wait(
-        &p,
-        &["worker", "wait", "waitpending", "--timeout", "20"],
-    );
+    let mut child = tst02_spawn_wait(&p, &["worker", "wait", "waitpending", "--timeout", "20"]);
     // Give the wait several ticks: a correct wait is still blocked on the
     // undecided request; today's wait has already exited by now.
     std::thread::sleep(std::time::Duration::from_secs(2));
@@ -4166,19 +4343,13 @@ fn worker_children_named_parent_is_scoped_to_the_caller_subtree() {
     assert!(ok, "{err}");
 
     // The child naming its own parent is outside its subtree.
-    let (ok, _, err) = p.run_env(
-        &["worker", "children", "lead"],
-        &[("MX_AGENT", "child")],
-    );
+    let (ok, _, err) = p.run_env(&["worker", "children", "lead"], &[("MX_AGENT", "child")]);
     assert!(!ok, "a worker listed a parent outside its subtree");
     assert!(err.contains("outside your subtree"), "{err}");
     assert!(err.contains("lead"), "{err}");
 
     // The lead naming its descendant is in scope (an empty tree is fine).
-    let (ok, json, err) = p.run_env(
-        &["worker", "children", "child", "--json"],
-        &lead,
-    );
+    let (ok, json, err) = p.run_env(&["worker", "children", "child", "--json"], &lead);
     assert!(ok, "{err}");
     assert!(json.contains("[]"), "{json}");
 
@@ -4218,14 +4389,7 @@ fn legacy_socket_record_drives_the_default_socket_explicitly() {
     let p = Project::new("legacy-socket");
     write_config(&p.dir);
     write_record(
-        &p.dir,
-        "old.json",
-        "old",
-        "mx-old",
-        "claude",
-        "waiting",
-        "x",
-        "",
+        &p.dir, "old.json", "old", "mx-old", "claude", "waiting", "x", "",
     );
     // The legacy server holds the session: a capture that answered "no
     // session" would prove the call landed somewhere else.
@@ -4261,11 +4425,8 @@ fn parked_task_recovery_probes_both_capture_shapes() {
     );
     assert!(!ok, "a parked message must fail the send: {err}");
     let log = p.logged();
-    let is_probe =
-        |l: &str| l.starts_with("capture-pane") && l.contains("-t %");
-    let tail_probes = log
-        .lines()
-        .filter(|l| is_probe(l) && l.contains("-S -"));
+    let is_probe = |l: &str| l.starts_with("capture-pane") && l.contains("-t %");
+    let tail_probes = log.lines().filter(|l| is_probe(l) && l.contains("-S -"));
     let alt_probes = log
         .lines()
         .filter(|l| is_probe(l) && l.split_whitespace().any(|t| t == "-a"));
@@ -4301,10 +4462,7 @@ fn list_sweep_survives_a_truncated_row_and_still_reads_pane_dead() {
     // A full-width row that reports dead=1 flips a running worker to
     // exited: the flag must ride the true column, not a positional
     // guess off a truncated row.
-    let dead = [
-        ("MX_FAKE_PANE_DEAD", "1"),
-        ("MX_FAKE_NO_PANE_ID", "1"),
-    ];
+    let dead = [("MX_FAKE_PANE_DEAD", "1"), ("MX_FAKE_NO_PANE_ID", "1")];
     let (ok, out, err) = p.run_env(&["worker", "list"], &dead);
     assert!(ok, "{err}");
     assert!(
@@ -4351,7 +4509,10 @@ fn list_filters_and_says_which_filter_matched_nothing() {
     // A filter that matches nothing says so, and names the filter.
     let (ok, out, err) = p.run(&["worker", "list", "--objective", "nope"]);
     assert!(ok, "{err}");
-    assert!(out.contains("No worker matches --objective `nope`"), "{out}");
+    assert!(
+        out.contains("No worker matches --objective `nope`"),
+        "{out}"
+    );
     assert!(!out.contains("No workers yet"), "{out}");
 }
 
@@ -4440,7 +4601,10 @@ fn spawn_team_open_survives_a_fully_pending_team() {
     fs::write(p.dir.join("spec.json"), spec).unwrap();
     let (ok, out, err) = p.run(&["worker", "spawn-team", "--file", "spec.json", "--open"]);
     assert!(ok, "a pending batch must not fail on --open: {err}");
-    assert!(!err.contains("restart"), "the old suggestion was unactionable: {err}");
+    assert!(
+        !err.contains("restart"),
+        "the old suggestion was unactionable: {err}"
+    );
     // Both members are recorded and waiting, with no session to attach to.
     let (_, list, _) = p.run(&["worker", "list", "--json"]);
     assert_eq!(list.matches("\"status\":\"pending\"").count(), 2, "{list}");
@@ -4534,7 +4698,12 @@ fn a_record_less_forget_seeds_the_cursor_instead_of_dropping_it() {
     let offset = saved
         .split("\"byte_offset\":")
         .nth(1)
-        .map(|rest| rest.trim_start().chars().take_while(char::is_ascii_digit).collect::<String>())
+        .map(|rest| {
+            rest.trim_start()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
         .unwrap_or_default();
     assert_eq!(
         offset,

@@ -17,7 +17,14 @@ fn feedback_value_that_looks_like_a_global_flag_stays_payload() {
 
     // The proven case: feedback is the literal `--root`, ctx stays context.
     let (ok, out, err) = p.run_env(
-        &["feedback", "report", "--feedback", "--root", "--context", "ctx"],
+        &[
+            "feedback",
+            "report",
+            "--feedback",
+            "--root",
+            "--context",
+            "ctx",
+        ],
         &env,
     );
     assert!(ok, "{err}\n{out}");
@@ -34,7 +41,14 @@ fn feedback_value_that_looks_like_a_global_flag_stays_payload() {
     // always following so a strip that eats one token too many shows.
     for value in ["--root=/tmp/other", "--socket=elsewhere", "--socket", "-C"] {
         let (ok, out, err) = p.run_env(
-            &["feedback", "report", "--feedback", value, "--context", "ctx-v"],
+            &[
+                "feedback",
+                "report",
+                "--feedback",
+                value,
+                "--context",
+                "ctx-v",
+            ],
             &env,
         );
         assert!(ok, "{value}: {err}\n{out}");
@@ -49,7 +63,14 @@ fn feedback_value_that_looks_like_a_global_flag_stays_payload() {
     // Reversed order: the shield belongs to whichever flag consumed the
     // token, `--context` here, and `--feedback` still parses after it.
     let (ok, out, err) = p.run_env(
-        &["feedback", "report", "--context", "--root", "--feedback", "hello"],
+        &[
+            "feedback",
+            "report",
+            "--context",
+            "--root",
+            "--feedback",
+            "hello",
+        ],
         &env,
     );
     assert!(ok, "{err}\n{out}");
@@ -136,14 +157,7 @@ fn inbox_since_value_that_looks_like_a_global_flag_stays_payload() {
     let p = Project::new("cli-parsing-inbox-since-value");
     write_config(&p.dir);
     spawn_one(&p, "reporter");
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "inbox",
-        "reporter",
-        "--since",
-        "--root",
-        "--json",
-    ]);
+    let (ok, _, err) = p.run(&["worker", "inbox", "reporter", "--since", "--root", "--json"]);
     assert!(!ok);
     assert!(err.contains("invalid cursor"), "{err}");
 }
@@ -270,7 +284,10 @@ fn back_and_kill_refuse_a_second_positional() {
     ] {
         let (ok, _, err) = p.run(args);
         assert!(!ok, "{args:?}");
-        assert!(err.contains("unexpected argument `extra`"), "{args:?}: {err}");
+        assert!(
+            err.contains("unexpected argument `extra`"),
+            "{args:?}: {err}"
+        );
     }
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(json.contains("\"name\":\"victim2\""), "{json}");
@@ -301,7 +318,6 @@ fn feedback_path_refuses_an_extra_positional() {
     let (ok, out, err) = p.run(&["feedback", "path"]);
     assert!(ok, "{err}");
     assert!(!out.trim().is_empty(), "no path printed: {out:?}");
-
 }
 
 /// The index promises "a bare `mx worker` is `mx worker list`". A flag in the
@@ -353,7 +369,11 @@ broadcast|status|submit-result|wait|watch|restart|kill|prune|approve|deny"
 fn feedback_answers_with_a_broken_config() {
     let p = Project::new("cli-parsing-feedback-broken-config");
     fs::create_dir_all(state_dir(&p.dir)).unwrap();
-    fs::write(state_dir(&p.dir).join("config.toml"), "this is = not toml [[\n").unwrap();
+    fs::write(
+        state_dir(&p.dir).join("config.toml"),
+        "this is = not toml [[\n",
+    )
+    .unwrap();
     let box_file = p.dir.join("feedback.jsonl");
     let env = [("MX_FEEDBACK_FILE", box_file.to_str().unwrap())];
 
@@ -361,7 +381,10 @@ fn feedback_answers_with_a_broken_config() {
         &["feedback", "report", "--feedback", "config is broken"],
         &env,
     );
-    assert!(ok, "the one human channel must survive a broken config: {err}\n{out}");
+    assert!(
+        ok,
+        "the one human channel must survive a broken config: {err}\n{out}"
+    );
     let raw = fs::read_to_string(&box_file).unwrap();
     assert!(raw.contains("config is broken"), "{raw}");
     // The read side answers too, so the owner can still inspect the box.
@@ -370,7 +393,10 @@ fn feedback_answers_with_a_broken_config() {
     assert!(out.contains("feedback.jsonl"), "{out}");
     // Anything that genuinely needs the config still refuses it.
     let (ok, _, err) = p.run(&["worker", "list"]);
-    assert!(!ok, "a broken config must still stop the commands that need it");
+    assert!(
+        !ok,
+        "a broken config must still stop the commands that need it"
+    );
     assert!(err.contains("config.toml"), "{err}");
 }
 

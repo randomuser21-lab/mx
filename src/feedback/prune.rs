@@ -21,24 +21,24 @@ pub(crate) fn prune<F: Fn(&Entry) -> bool>(path: &Path, keep: F) -> Result<(usiz
     // between the read and the rename was acknowledged to its agent and then
     // silently dropped, because the rewrite writes back only what it read.
     super::with_box_lock(path, || {
-    let entries = read(path);
-    let kept: Vec<&Entry> = entries.iter().filter(|entry| keep(entry)).collect();
-    let dropped = entries.len() - kept.len();
-    if dropped == 0 {
-        return Ok((kept.len(), 0));
-    }
-    let mut text = String::new();
-    for entry in &kept {
-        text.push_str(&entry.to_json_line());
-        text.push('\n');
-    }
-    crate::util::atomic_write(path, &text).map_err(|e| {
-        format!(
-            "cannot rewrite {}: {}",
-            display_safe(&path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
-    Ok((kept.len(), dropped))
+        let entries = read(path);
+        let kept: Vec<&Entry> = entries.iter().filter(|entry| keep(entry)).collect();
+        let dropped = entries.len() - kept.len();
+        if dropped == 0 {
+            return Ok((kept.len(), 0));
+        }
+        let mut text = String::new();
+        for entry in &kept {
+            text.push_str(&entry.to_json_line());
+            text.push('\n');
+        }
+        crate::util::atomic_write(path, &text).map_err(|e| {
+            format!(
+                "cannot rewrite {}: {}",
+                display_safe(&path.display().to_string(), false),
+                display_safe(&e.to_string(), false)
+            )
+        })?;
+        Ok((kept.len(), dropped))
     })
 }

@@ -27,7 +27,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
     for (i, ca) in a.iter().enumerate() {
         let mut next = vec![i + 1];
         for (j, cb) in b.iter().enumerate() {
-            next.push((next[j] + 1).min(row[j + 1] + 1).min(row[j] + usize::from(ca != cb)));
+            next.push(
+                (next[j] + 1)
+                    .min(row[j + 1] + 1)
+                    .min(row[j] + usize::from(ca != cb)),
+            );
         }
         row = next;
     }

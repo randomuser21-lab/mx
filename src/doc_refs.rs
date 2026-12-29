@@ -205,7 +205,8 @@ fn uses(text: &str) -> Uses {
         if let Some(source) = clause.trim_end().strip_suffix("::*") {
             out.globs.push(source.trim().to_string());
         }
-        out.names.extend(ident_tokens(clause).into_iter().map(str::to_string));
+        out.names
+            .extend(ident_tokens(clause).into_iter().map(str::to_string));
     }
     out
 }
@@ -258,7 +259,9 @@ fn resolves(module: &str, target: &str, known: &HashSet<String>) -> bool {
                 continue;
             }
             "super" => {
-                cur = cur.rsplit_once("::").map_or(String::new(), |(head, _)| head.to_string());
+                cur = cur
+                    .rsplit_once("::")
+                    .map_or(String::new(), |(head, _)| head.to_string());
                 continue;
             }
             "self" => continue,

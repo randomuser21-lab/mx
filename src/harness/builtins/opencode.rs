@@ -64,7 +64,6 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
-
     fn submit_presses(&self) -> u8 {
         // Unused: the task is delivered in argv, so no Enter is pressed.
         0

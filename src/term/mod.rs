@@ -13,10 +13,9 @@ use std::io::{self, Read, Write};
 
 use flush::{strip_private_modes, FLUSH_PENDING_MAX};
 use sys::{
-    capture_termios, drain_ready, install_panic_hook, install_signal_handlers,
-    poll_any_readable, poll_hung_up, poll_readable, register_restore_state,
-    stty, stty_save, suspend_restore_state, tty_size, winch_pending_take, winch_pipe,
-    SavedTermios,
+    capture_termios, drain_ready, install_panic_hook, install_signal_handlers, poll_any_readable,
+    poll_hung_up, poll_readable, register_restore_state, stty, stty_save, suspend_restore_state,
+    tty_size, winch_pending_take, winch_pipe, SavedTermios,
 };
 
 pub(crate) struct Terminal {
@@ -54,8 +53,7 @@ const BRACKETED_PASTE_ON: &[u8] = b"\x1b[?2004h";
 /// shared by the normal path ([`Terminal::leave_screen`]) and by the
 /// signal/panic restore in [`sys`], which writes it with raw `write(2)`
 /// from inside a handler where the two-write version would do.
-pub(super) const RESTORE_SEQ: &[u8] =
-    b"\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
+pub(super) const RESTORE_SEQ: &[u8] = b"\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
 
 impl Terminal {
     pub(crate) fn new() -> Result<Terminal, String> {
@@ -85,9 +83,7 @@ impl Terminal {
                 saved_termios.as_ref(),
                 winch_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
             );
-            if !install_signal_handlers(
-                winch_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
-            ) {
+            if !install_signal_handlers(winch_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd)) {
                 crate::log::warning(
                     "term",
                     "cannot install terminal signal handlers; tty will not be restored on SIGINT/SIGTERM/SIGHUP",
@@ -99,11 +95,7 @@ impl Terminal {
             // No signal handlers off Linux (documented platform limit);
             // the panic hook below still restores the screen escapes.
             use std::os::unix::io::AsRawFd;
-            register_restore_state(
-                input.as_raw_fd(),
-                saved_termios.as_ref(),
-                None,
-            );
+            register_restore_state(input.as_raw_fd(), saved_termios.as_ref(), None);
         }
         install_panic_hook();
         let mut term = Terminal {
@@ -156,9 +148,7 @@ impl Terminal {
         if let Err(e) = stty(&["raw", "-echo", "min", "0", "time", "0"]) {
             crate::log::warning(
                 "term",
-                &format!(
-                    "cannot enter raw mode (stty failed: {e}); tty stays cooked"
-                ),
+                &format!("cannot enter raw mode (stty failed: {e}); tty stays cooked"),
             );
             return;
         }
@@ -257,7 +247,9 @@ impl Terminal {
             register_restore_state(
                 self.input.as_raw_fd(),
                 self.saved_termios.as_ref(),
-                self.winch_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+                self.winch_write
+                    .as_ref()
+                    .map(std::os::fd::AsRawFd::as_raw_fd),
             );
         }
         #[cfg(not(target_os = "linux"))]
@@ -320,7 +312,10 @@ impl Terminal {
                 Vec::new()
             }
             Ok(n) => buf[..n].to_vec(),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
                 Vec::new()
             }
             Err(_) => {

@@ -6,10 +6,10 @@
 //! cursor. `--since` starts from an earlier sequence number or unix timestamp
 //! instead of the current end of the log.
 
-use super::{ArgCursor, unknown_option};
+use super::{unknown_option, ArgCursor};
 use crate::config::Config;
-use crate::registry::events::{self, Event};
 use crate::registry;
+use crate::registry::events::{self, Event};
 use crate::util::display_safe;
 use crate::worker;
 use std::io::Write;
@@ -60,9 +60,7 @@ pub(crate) fn cmd_watch(root: &Path, cfg: &Config, args: &[String]) -> Result<i3
     let mut prev: Option<registry::Listing> = None;
     loop {
         let registry::Listing {
-            pass,
-            mut workers,
-            ..
+            pass, mut workers, ..
         } = registry::list_snapshot(root, prev.take())?;
         let _ = worker::refresh_statuses_full(root, Some(cfg), &mut workers, true);
 

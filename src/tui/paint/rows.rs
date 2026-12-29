@@ -3,7 +3,11 @@
 //! frame with the pane's own width.
 
 use super::forms::field_line;
-use super::{App, blank_unwritten, tree_rows_filtered, Line, display_width, FAINT, put_row, ACCENT, BOLD, objective_count, MUTED, TreeRow, SEL_BG, status_style, human_age, unread_for, tree_rows, build_tree_index};
+use super::{
+    blank_unwritten, build_tree_index, display_width, human_age, objective_count, put_row,
+    status_style, tree_rows, tree_rows_filtered, unread_for, App, Line, TreeRow, ACCENT, BOLD,
+    FAINT, MUTED, SEL_BG,
+};
 use crate::registry::Worker;
 
 /// Columns a worker's name starts at on the first list row: the margin, the
@@ -234,7 +238,9 @@ fn draw_workers_row(
     // row. U+2502/U+2514 render cleanly even in narrow panes.
     let depth = info.map_or(0, |r| r.depth);
     if depth > 0 {
-        for continues in info.map_or_default(|r| r.guides[..r.depth.min(crate::tui::MAX_TREE_DEPTH)].iter()) {
+        for continues in
+            info.map_or_default(|r| r.guides[..r.depth.min(crate::tui::MAX_TREE_DEPTH)].iter())
+        {
             line.push(&[bg, FAINT], if *continues { "│  " } else { "   " });
         }
         let is_last = info.is_none_or(|r| r.is_last);
@@ -409,10 +415,7 @@ mod tests {
         // DB-07: an inline replacement at the same length that reparents a
         // worker must not keep serving the cached guides. `cached_tree_rows`
         // is the validity gate; the fingerprint (not the length) decides.
-        let mut app = test_app(vec![
-            test_worker("root", ""),
-            test_worker("child", "root"),
-        ]);
+        let mut app = test_app(vec![test_worker("root", ""), test_worker("child", "root")]);
         crate::tui::rebuild_tree_cache(&mut app);
         let rows = cached_tree_rows(&app, 0, 2);
         assert_eq!(rows[1].depth, 1, "child starts nested under root");

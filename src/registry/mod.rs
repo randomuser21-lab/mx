@@ -13,10 +13,10 @@
 //! - [`store`] — `find`/`save`/`update`/`remove`.
 //! - [`status`] — the per-worker status channel and its merge.
 
-mod json;
 pub(crate) mod events;
-mod lock;
 mod health;
+mod json;
+mod lock;
 mod record;
 mod record_io;
 mod scan;
@@ -26,11 +26,11 @@ mod store;
 mod tree;
 mod write;
 
+pub(crate) use health::Health;
 pub(crate) use json::{json_string, json_string_into, Json};
 pub(crate) use lock::{ensure_state, lock, workers_dir, RegistryLock};
 #[cfg(test)]
 pub(crate) use lock::{reset_workers_dir_calls, workers_dir_calls};
-pub(crate) use health::Health;
 pub(crate) use record::{
     can_transition, is_finished_status, is_terminal_status, new_incarnation_token, TransitionVia,
     Worker, KNOWN_STATUSES, SETTABLE_STATUSES,
@@ -38,12 +38,14 @@ pub(crate) use record::{
 // Re-exported so every existing `registry::file_stem` call site keeps its
 // spelling; the derivation itself lives in `util` (`src/util/file_stem.rs`).
 pub(crate) use crate::util::{file_stem, file_stem_into};
-pub(crate) use record_io::read_record;
 #[cfg(test)]
 pub(crate) use crate::util::{file_stem_derivations, reset_file_stem_derivations};
+pub(crate) use record_io::read_record;
 pub(crate) use snapshot::{list, list_snapshot, Listing};
 pub(crate) use status::{merge_status_channels_into, status_channel, write_status_channel};
-pub(crate) use store::{find, find_with_listing, remove, remove_if_identity, save, save_if_absent, update};
+pub(crate) use store::{
+    find, find_with_listing, remove, remove_if_identity, save, save_if_absent, update,
+};
 // `save_if_identity` has no caller outside the registry yet: `update`
 // is the conditional writer worker code uses, and it is built on this
 // primitive inside `store`. The registry unit tests exercise it

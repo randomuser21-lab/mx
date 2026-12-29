@@ -165,7 +165,9 @@ fn setting_a_status_on_the_host_clears_a_stale_channel() {
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .unwrap();
     let stem = record.file_stem().unwrap().to_str().unwrap().to_string();
-    let channel = state_dir(&p.dir).join("status").join(format!("{stem}.status"));
+    let channel = state_dir(&p.dir)
+        .join("status")
+        .join(format!("{stem}.status"));
     fs::create_dir_all(channel.parent().unwrap()).unwrap();
     fs::write(&channel, "waiting\n1\n").unwrap();
     let (ok, _, err) = p.run(&["worker", "status", "quiet", "done"]);

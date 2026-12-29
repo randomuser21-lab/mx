@@ -354,8 +354,8 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
                     continue;
                 };
                 let Routed { to, text } = routed;
-                let known = known
-                    .get_or_insert_with(|| workers.iter().map(|w| w.name.as_ref()).collect());
+                let known =
+                    known.get_or_insert_with(|| workers.iter().map(|w| w.name.as_ref()).collect());
                 let is_known = known.contains(to.as_str());
                 if !is_known && whole_registry {
                     dropped += 1;
@@ -371,13 +371,13 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
                     // longer. Counting `raw` under-counted the rotation budget
                     // by the same factor and let one pass rotate a recipient's
                     // log twice, overwriting `.1` and losing the earlier lines.
-                    let written = u64::try_from(crate::messages::line(&to, &worker.name, &text).len())
-                        .unwrap_or(u64::MAX)
-                        + 1;
-                    if delivered_bytes
-                        .get(to.as_str())
-                        .is_some_and(|seen| *seen + written > crate::messages::append::MESSAGE_LOG_MAX)
-                    {
+                    let written =
+                        u64::try_from(crate::messages::line(&to, &worker.name, &text).len())
+                            .unwrap_or(u64::MAX)
+                            + 1;
+                    if delivered_bytes.get(to.as_str()).is_some_and(|seen| {
+                        *seen + written > crate::messages::append::MESSAGE_LOG_MAX
+                    }) {
                         // This recipient's log would rotate a second time in
                         // this pass, overwriting `.1` and losing lines
                         // delivered earlier in the same pass: requeue the line
@@ -453,9 +453,7 @@ pub(crate) fn drain_maildrops(root: &Path, workers: &[Worker], complete: bool) -
         // and a failure cannot leave a partial subset at `path` for a later
         // reclaim to duplicate.
         if requeued {
-            let empty = requeue_file
-                .metadata()
-                .map_or(true, |m| m.len() == 0);
+            let empty = requeue_file.metadata().map_or(true, |m| m.len() == 0);
             drop(requeue_file);
             if empty {
                 let _ = fs::remove_file(&requeue_tmp);

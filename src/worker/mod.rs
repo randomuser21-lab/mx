@@ -67,11 +67,11 @@ mod team_spawn;
 mod tree;
 mod wait;
 
+pub(crate) use crate::identity::*;
 pub(crate) use approve::*;
 pub(crate) use broadcast::*;
 pub(crate) use diagnose::*;
 pub(crate) use health::*;
-pub(crate) use crate::identity::*;
 pub(crate) use kill::*;
 pub(crate) use refresh::*;
 pub(crate) use restart::*;

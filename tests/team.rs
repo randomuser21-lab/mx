@@ -47,10 +47,7 @@ fn spawn_team_starts_every_member_from_one_spec() {
     let (ok, listed, err) = p.run(&["worker", "list", "--json"]);
     assert!(ok, "{err}");
     for name in ["api", "cli", "docs"] {
-        assert!(
-            listed.contains(&format!("\"name\":\"{name}\"")),
-            "{listed}"
-        );
+        assert!(listed.contains(&format!("\"name\":\"{name}\"")), "{listed}");
     }
     assert_eq!(
         listed.matches("\"objective\":\"de-risk-mx\"").count(),
@@ -164,7 +161,10 @@ fn children_depth_reaches_the_whole_subtree() {
     let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "leaf", "--task", "y"], &lead);
     assert!(ok, "{err}");
     let leaf_env = [("MX_AGENT", "leaf"), ("MX_PARENT", "lead")];
-    let (ok, _, err) = p.run_env(&["worker", "spawn", "--name", "bud", "--task", "z"], &leaf_env);
+    let (ok, _, err) = p.run_env(
+        &["worker", "spawn", "--name", "bud", "--task", "z"],
+        &leaf_env,
+    );
     assert!(ok, "{err}");
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "other", "--task", "w"]);
     assert!(ok, "{err}");
@@ -249,7 +249,10 @@ fn wait_returns_when_one_selected_worker_finishes() {
     // A long timeout: on the old wait-for-all rule this call would block until
     // the deadline and exit non-zero with `slow` still running.
     let (ok, out, err) = p.run(&["worker", "wait", "fast", "slow", "--timeout", "20"]);
-    assert!(ok, "a finished worker must end the wait successfully: {err}\n{out}");
+    assert!(
+        ok,
+        "a finished worker must end the wait successfully: {err}\n{out}"
+    );
     assert!(out.contains("finished: fast"), "{out}");
     assert!(out.contains("pending: slow"), "{out}");
 }
@@ -662,11 +665,7 @@ fn spawn_team_no_approve_overrides_default_approve() {
     enable_default_approve(&p);
 
     let spec = p.dir.join("team.json");
-    fs::write(
-        &spec,
-        r#"{"workers": [{"name": "live-one", "task": "a"}]}"#,
-    )
-    .unwrap();
+    fs::write(&spec, r#"{"workers": [{"name": "live-one", "task": "a"}]}"#).unwrap();
     let (ok, out, err) = p.run(&[
         "worker",
         "spawn-team",
@@ -680,7 +679,11 @@ fn spawn_team_no_approve_overrides_default_approve() {
         !record_segment(&json, "live-one").contains("\"status\":\"pending\""),
         "--no-approve must launch the member: {json}"
     );
-    assert!(p.fake_sessions().contains("mx-live-one"), "{}", p.fake_sessions());
+    assert!(
+        p.fake_sessions().contains("mx-live-one"),
+        "{}",
+        p.fake_sessions()
+    );
 }
 
 /// A streaming budget orders *running* members: pending members hold no

@@ -117,7 +117,10 @@ fn record_fields_are_sanitized_across_human_commands() {
     // successful write — the refusal still carries record fields, and
     // they still reach the terminal sanitized.
     let (ok, out, err) = p.run(&["worker", "status", &name, "running"]);
-    assert!(!ok, "unknown poisoned status must refuse the Direct write: {out}");
+    assert!(
+        !ok,
+        "unknown poisoned status must refuse the Direct write: {out}"
+    );
     assert_no_escapes(&out, "status stdout");
     assert_no_escapes(&err, "status stderr");
 }

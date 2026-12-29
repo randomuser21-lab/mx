@@ -102,11 +102,7 @@ pub(crate) fn check_name(name: &str) -> Result<(), String> {
     // `kill` delete) an arbitrary file through the approval sidecar. The
     // sidecar also refuses to build such a path on its own
     // (`approval_file`), so this is the first of two layers, not the only one.
-    if name.starts_with('/')
-        || name
-            .split(['/', '\\'])
-            .any(|segment| segment == "..")
-    {
+    if name.starts_with('/') || name.split(['/', '\\']).any(|segment| segment == "..") {
         return Err("worker name must not be absolute or contain a `..` segment".to_string());
     }
     Ok(())
@@ -209,15 +205,15 @@ impl Caller {
     pub(crate) fn resolved_worker(&self, root: &Path) -> Option<Caller> {
         match self {
             Caller::Worker { .. } => Some(self.clone()),
-            Caller::NoTty { env_name: Some(name) } => {
-                match crate::registry::find(root, name) {
-                    Ok(Some(_)) => Some(Caller::Worker {
-                        name: name.clone(),
-                        via: CallerVia::EnvFallback,
-                    }),
-                    _ => None,
-                }
-            }
+            Caller::NoTty {
+                env_name: Some(name),
+            } => match crate::registry::find(root, name) {
+                Ok(Some(_)) => Some(Caller::Worker {
+                    name: name.clone(),
+                    via: CallerVia::EnvFallback,
+                }),
+                _ => None,
+            },
             Caller::Orchestrator
             | Caller::PaneWithoutRecord { .. }
             | Caller::NoTty { env_name: None } => None,
@@ -270,9 +266,7 @@ pub(crate) fn resolve_caller(root: &Path) -> Caller {
                 name,
                 via: CallerVia::Pane,
             },
-            PaneLookup::WithoutRecord(session) => {
-                Caller::PaneWithoutRecord { tty, session }
-            }
+            PaneLookup::WithoutRecord(session) => Caller::PaneWithoutRecord { tty, session },
             PaneLookup::EnumerationFailed(reason) => {
                 warn_enumeration_failed_once(&reason);
                 Caller::PaneWithoutRecord {
@@ -493,11 +487,7 @@ pub(crate) fn infer_parent(requested: Option<&str>) -> String {
     }
 }
 /// The orchestrator for a spawn that has already listed the registry.
-pub(crate) fn orchestrator_session_among(
-    cfg: &Config,
-    tmux: &Tmux,
-    known: &[Worker],
-) -> String {
+pub(crate) fn orchestrator_session_among(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
     if !cfg.general.orchestrator_session.trim().is_empty() {
         return cfg.general.orchestrator_session.trim().to_string();
     }
@@ -570,11 +560,7 @@ pub(crate) fn orchestrator_session_for_tui(tmux: &Tmux, root: &Path) -> String {
 }
 
 /// The fallbacks both a spawn and the dashboard share.
-pub(crate) fn orchestrator_from_env_or_tmux(
-    cfg: &Config,
-    tmux: &Tmux,
-    known: &[Worker],
-) -> String {
+pub(crate) fn orchestrator_from_env_or_tmux(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
     // An agent's env carries the orchestrator it was started from. It is more
     // reliable than the current tmux client session, which is whatever the
     // user happens to be looking at (often the dashboard).
@@ -599,11 +585,7 @@ pub(crate) fn orchestrator_from_env_or_tmux(
     unmanaged_session(cfg, tmux, known)
 }
 
-pub(crate) fn unmanaged_session(
-    cfg: &Config,
-    tmux: &Tmux,
-    known: &[Worker],
-) -> String {
+pub(crate) fn unmanaged_session(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> String {
     let prefix = &cfg.general.session_prefix;
     let mut candidates: Vec<String> = tmux
         .sessions()
@@ -667,8 +649,14 @@ mod tests {
     #[test]
     fn a_worker_name_cannot_address_a_path_outside_its_store() {
         assert!(check_name("good-name").is_ok());
-        assert!(check_name("fix/cli").is_ok(), "a role name may read like a branch");
-        assert!(check_name("a..b").is_ok(), "only a whole `..` segment escapes");
+        assert!(
+            check_name("fix/cli").is_ok(),
+            "a role name may read like a branch"
+        );
+        assert!(
+            check_name("a..b").is_ok(),
+            "only a whole `..` segment escapes"
+        );
         for bad in ["../escape", "a/../../escape", "..", "/abs/path"] {
             assert!(
                 check_name(bad).is_err(),

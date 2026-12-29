@@ -6,9 +6,9 @@
 //! too old to trust a recycled pid) is folded back into the queue path.
 
 use crate::util::{display_safe, O_NOFOLLOW, O_NONBLOCK};
-use std::cell::RefCell;
 #[cfg(test)]
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};

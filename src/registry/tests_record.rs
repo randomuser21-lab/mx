@@ -72,8 +72,7 @@ fn forget_removes_a_renamed_copy_alongside_the_canonical_record() {
             continue;
         }
         assert!(
-            read_worker(&path)
-                .map_or(true, |w| &*w.name != "copy target"),
+            read_worker(&path).map_or(true, |w| &*w.name != "copy target"),
             "a copy of the forgotten record survived at {}",
             path.display()
         );
@@ -319,10 +318,7 @@ fn conditional_writes_never_clobber_a_respawned_record() {
     let mut replacement = respawned.clone();
     replacement.status = "done".into();
     assert!(save_if_identity(&root, &respawned, &replacement).unwrap());
-    assert_eq!(
-        &*find(&root, "cond").unwrap().unwrap().status,
-        "done"
-    );
+    assert_eq!(&*find(&root, "cond").unwrap().unwrap().status, "done");
     assert!(remove_if_identity(&root, &respawned).unwrap());
     assert!(find(&root, "cond").unwrap().is_none());
     // And once gone, every conditional write stays a no-op.
@@ -384,10 +380,7 @@ fn same_second_successor_is_distinct_and_stale_writes_are_refused() {
     })
     .unwrap();
     assert!(updated.is_some());
-    assert_eq!(
-        &*find(&root, "phoenix").unwrap().unwrap().status,
-        "done"
-    );
+    assert_eq!(&*find(&root, "phoenix").unwrap().unwrap().status, "done");
 }
 
 /// P3-A legacy: a record with no token (the on-disk shape every record
@@ -412,7 +405,10 @@ fn legacy_records_without_a_token_keep_the_created_session_identity() {
 
     let mut tokened = loaded.clone();
     tokened.incarnation = "c".repeat(32).into_boxed_str();
-    assert!(!loaded.same_incarnation(&tokened), "mixed legacy/tokened pair");
+    assert!(
+        !loaded.same_incarnation(&tokened),
+        "mixed legacy/tokened pair"
+    );
 
     // A legacy snapshot still updates its own record: never refused.
     let updated = update(&root, &loaded, |live| {
@@ -430,7 +426,9 @@ fn minted_incarnation_tokens_are_32_hex_and_distinct() {
     let a = new_incarnation_token();
     let b = new_incarnation_token();
     assert_eq!(a.len(), 32);
-    assert!(a.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert!(a
+        .bytes()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     assert_ne!(a, b);
 }
 
@@ -503,9 +501,7 @@ fn a_record_stays_within_its_size_budget() {
     let worker = sample("alpha", 1);
     let struct_bytes = std::mem::size_of::<Worker>();
     let text_bytes = record_text(&worker);
-    eprintln!(
-        "record: {struct_bytes} bytes of struct, {text_bytes} bytes of text"
-    );
+    eprintln!("record: {struct_bytes} bytes of struct, {text_bytes} bytes of text");
     assert!(
         struct_bytes <= 344,
         "a record grew to {struct_bytes} bytes of struct"
@@ -556,7 +552,11 @@ fn unknown_fields_survive_a_downgrade_rewrite() {
     let obj = parsed.as_object().unwrap();
     let field = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
     assert_eq!(field("version").and_then(Json::as_u64), Some(1), "{text}");
-    assert_eq!(field("status").and_then(Json::as_str), Some("done"), "{text}");
+    assert_eq!(
+        field("status").and_then(Json::as_str),
+        Some("done"),
+        "{text}"
+    );
     assert_eq!(
         field("future_deny").map(Json::to_json),
         Some("[\"spawn_worker\"]".to_string()),
@@ -581,8 +581,11 @@ fn unknown_fields_survive_a_downgrade_rewrite() {
 fn a_future_version_record_is_downgraded_without_losing_unknown_fields() {
     let root = TempRoot::new("regfuture");
     ensure_state(&root).unwrap();
-    let raw = raw_record("rg01future", 424_243, ",\"future_field\":\"keep-me\"")
-        .replacen("{\"name\"", "{\"version\":2,\"name\"", 1);
+    let raw = raw_record("rg01future", 424_243, ",\"future_field\":\"keep-me\"").replacen(
+        "{\"name\"",
+        "{\"version\":2,\"name\"",
+        1,
+    );
     let path = write_raw_record(&root, "rg01future", &raw);
 
     let worker = read_worker(&path).unwrap();
@@ -605,7 +608,11 @@ fn a_future_version_record_is_downgraded_without_losing_unknown_fields() {
 fn duplicate_known_keys_are_not_preserved_as_unknown_fields() {
     let root = TempRoot::new("regdupkey");
     ensure_state(&root).unwrap();
-    let raw = raw_record("rg01dup", 424_244, ",\"name\":\"second\",\"future_field\":1,\"fut\\u0022ure\":true");
+    let raw = raw_record(
+        "rg01dup",
+        424_244,
+        ",\"name\":\"second\",\"future_field\":1,\"fut\\u0022ure\":true",
+    );
     let path = write_raw_record(&root, "rg01dup", &raw);
 
     let worker = read_worker(&path).unwrap();
@@ -617,7 +624,11 @@ fn duplicate_known_keys_are_not_preserved_as_unknown_fields() {
     assert!(text.contains(r#""fut\"ure": true"#), "{text}");
     let parsed = Json::parse(&text).unwrap();
     assert!(
-        parsed.as_object().unwrap().iter().any(|(k, _)| k == "fut\"ure"),
+        parsed
+            .as_object()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k == "fut\"ure"),
         "{text}"
     );
 }
@@ -629,11 +640,7 @@ fn duplicate_known_keys_are_not_preserved_as_unknown_fields() {
 fn a_symlinked_record_is_refused_without_following_it() {
     let root = TempRoot::new("reglink");
     ensure_state(&root).unwrap();
-    let real = write_raw_record(
-        &root,
-        "rg02real",
-        &raw_record("rg02real", 424_245, ""),
-    );
+    let real = write_raw_record(&root, "rg02real", &raw_record("rg02real", 424_245, ""));
     let link = workers_dir(&root).join("evil.json");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     assert!(read_worker(&link).is_err());
@@ -715,10 +722,7 @@ fn truncated_record_json_is_rejected() {
         ("half", base[..base.len() / 2].to_string()),
         ("noclose", no_close.to_string()),
         ("comma-eof", format!("{no_close},")),
-        (
-            "string-eof",
-            "{\"name\":\"t02unterminated".to_string(),
-        ),
+        ("string-eof", "{\"name\":\"t02unterminated".to_string()),
         ("escape-eof", "{\"name\":\"t02bad\\".to_string()),
         (
             "array-eof",
@@ -733,7 +737,10 @@ fn truncated_record_json_is_rejected() {
         // Naming the file is what makes this an assertion instead of a
         // tautology: `read_worker` prefixes every error with the record path,
         // so a rejection that lost its context fails here.
-        assert!(err.contains(&file), "{label}: the error must name the record: {err}");
+        assert!(
+            err.contains(&file),
+            "{label}: the error must name the record: {err}"
+        );
     }
     let err = t02_scan(&root, "noclose2.json", no_close).unwrap_err();
     assert!(
@@ -748,13 +755,9 @@ fn trailing_input_after_the_record_is_rejected_but_whitespace_is_not() {
     ensure_state(&root).unwrap();
     let base = t02_record("t02trailvalid", 730_002);
 
-    for (label, suffix) in [
-        ("garbage", " garbage"),
-        ("second", "{}"),
-        ("word", " x"),
-    ] {
-        let err = t02_scan(&root, &format!("{label}.json"), &format!("{base}{suffix}"))
-            .unwrap_err();
+    for (label, suffix) in [("garbage", " garbage"), ("second", "{}"), ("word", " x")] {
+        let err =
+            t02_scan(&root, &format!("{label}.json"), &format!("{base}{suffix}")).unwrap_err();
         assert!(err.contains("unexpected trailing input"), "{label}: {err}");
     }
 
@@ -955,7 +958,14 @@ fn numeric_record_fields_with_wrong_types_fall_back_like_missing_values() {
     ensure_state(&root).unwrap();
 
     let bad_values = [
-        "\"730999\"", "1.5", "1e3", "-7", "true", "null", "{\"x\":1}", "[1,2]",
+        "\"730999\"",
+        "1.5",
+        "1e3",
+        "-7",
+        "true",
+        "null",
+        "{\"x\":1}",
+        "[1,2]",
     ];
     // A wrong-typed `created` or `updated` reads as missing and refuses the
     // record instead of silently defaulting its identity.
@@ -1045,28 +1055,76 @@ fn string_record_fields_with_a_wrong_type_are_rejected() {
     assert!(t02_scan(&root, "ok.json", &base).is_ok());
 
     let cases: Vec<(&str, String, String)> = vec![
-        ("name-num", format!("\"name\":\"{name}\""), "\"name\":42".to_string()),
-        ("name-null", format!("\"name\":\"{name}\""), "\"name\":null".to_string()),
-        ("name-obj", format!("\"name\":\"{name}\""), "\"name\":{}".to_string()),
-        ("harness-num", "\"harness\":\"claude\"".to_string(), "\"harness\":42".to_string()),
-        ("task-bool", "\"task\":\"x\"".to_string(), "\"task\":true".to_string()),
-        ("dir-num", "\"dir\":\"/tmp\"".to_string(), "\"dir\":42".to_string()),
+        (
+            "name-num",
+            format!("\"name\":\"{name}\""),
+            "\"name\":42".to_string(),
+        ),
+        (
+            "name-null",
+            format!("\"name\":\"{name}\""),
+            "\"name\":null".to_string(),
+        ),
+        (
+            "name-obj",
+            format!("\"name\":\"{name}\""),
+            "\"name\":{}".to_string(),
+        ),
+        (
+            "harness-num",
+            "\"harness\":\"claude\"".to_string(),
+            "\"harness\":42".to_string(),
+        ),
+        (
+            "task-bool",
+            "\"task\":\"x\"".to_string(),
+            "\"task\":true".to_string(),
+        ),
+        (
+            "dir-num",
+            "\"dir\":\"/tmp\"".to_string(),
+            "\"dir\":42".to_string(),
+        ),
         (
             "session-num",
             format!("\"session\":\"mx-{name}\""),
             "\"session\":42".to_string(),
         ),
-        ("session-arr", format!("\"session\":\"mx-{name}\""), "\"session\":[]".to_string()),
-        ("status-bool", "\"status\":\"running\"".to_string(), "\"status\":false".to_string()),
+        (
+            "session-arr",
+            format!("\"session\":\"mx-{name}\""),
+            "\"session\":[]".to_string(),
+        ),
+        (
+            "status-bool",
+            "\"status\":\"running\"".to_string(),
+            "\"status\":false".to_string(),
+        ),
         (
             "orchestrator-num",
             "\"orchestrator\":\"\"".to_string(),
             "\"orchestrator\":42".to_string(),
         ),
-        ("parent-obj", "\"parent\":\"\"".to_string(), "\"parent\":{\"x\":1}".to_string()),
-        ("socket-num", "\"socket\":\"\"".to_string(), "\"socket\":42".to_string()),
-        ("objective-arr", "\"objective\":\"\"".to_string(), "\"objective\":[1]".to_string()),
-        ("model-num", "\"model\":\"\"".to_string(), "\"model\":42".to_string()),
+        (
+            "parent-obj",
+            "\"parent\":\"\"".to_string(),
+            "\"parent\":{\"x\":1}".to_string(),
+        ),
+        (
+            "socket-num",
+            "\"socket\":\"\"".to_string(),
+            "\"socket\":42".to_string(),
+        ),
+        (
+            "objective-arr",
+            "\"objective\":\"\"".to_string(),
+            "\"objective\":[1]".to_string(),
+        ),
+        (
+            "model-num",
+            "\"model\":\"\"".to_string(),
+            "\"model\":42".to_string(),
+        ),
     ];
     for (label, from, to) in &cases {
         let text = t02_replaced(&base, from, to);
@@ -1082,7 +1140,16 @@ fn string_record_fields_with_a_wrong_type_are_rejected() {
 fn a_version_field_of_any_shape_is_tolerated_and_rewritten_once_as_1() {
     let root = TempRoot::new("t02version");
     ensure_state(&root).unwrap();
-    let shapes = ["2", "\"2\"", "2.5", "-1", "true", "null", "{\"future\":true}", "[2]"];
+    let shapes = [
+        "2",
+        "\"2\"",
+        "2.5",
+        "-1",
+        "true",
+        "null",
+        "{\"future\":true}",
+        "[2]",
+    ];
     for (index, shape) in shapes.iter().enumerate() {
         let name = format!("t02version{index}");
         let base = t02_record(&name, 730_701 + index as u64);
@@ -1187,9 +1254,16 @@ fn a_second_save_still_finds_a_legacy_record_instead_of_forking_it() {
     save(&root, &loaded).unwrap();
 
     let canonical = dir.join(format!("{}.json", file_stem("alpha")));
-    assert!(!canonical.exists(), "the second save forked a canonical copy");
+    assert!(
+        !canonical.exists(),
+        "the second save forked a canonical copy"
+    );
     assert_eq!(
-        list(&root).unwrap().iter().filter(|w| &*w.name == "alpha").count(),
+        list(&root)
+            .unwrap()
+            .iter()
+            .filter(|w| &*w.name == "alpha")
+            .count(),
         1,
         "one record for `alpha`, not a fork pair"
     );
@@ -1205,7 +1279,10 @@ fn an_unknown_status_is_read_verbatim_and_named_not_invented_away() {
     ensure_state(&root).unwrap();
     let text =
         to_json(&sample("odd", 1)).replace("\"status\": \"running\"", "\"status\": \"wedged\"");
-    assert!(text.contains("wedged"), "the fixture must carry the odd status: {text}");
+    assert!(
+        text.contains("wedged"),
+        "the fixture must carry the odd status: {text}"
+    );
     let path = workers_dir(&root).join("odd.json");
     std::fs::write(&path, &text).unwrap();
 
@@ -1215,8 +1292,16 @@ fn an_unknown_status_is_read_verbatim_and_named_not_invented_away() {
     // No status write can move it, which is why the operator has to be told
     // which value is at fault (`worker::kill::kill_refusal` and the once-per
     // (path, value) warning in `record_io`).
-    assert!(!can_transition(&worker.status, "killed", TransitionVia::Kill));
-    assert!(!can_transition(&worker.status, "running", TransitionVia::Direct));
+    assert!(!can_transition(
+        &worker.status,
+        "killed",
+        TransitionVia::Kill
+    ));
+    assert!(!can_transition(
+        &worker.status,
+        "running",
+        TransitionVia::Direct
+    ));
 }
 
 // ---- RG-05: identity fields required outside the legacy form ----
@@ -1226,13 +1311,32 @@ fn a_versioned_record_missing_an_identity_field_is_refused() {
     let root = TempRoot::new("rg05identity");
     ensure_state(&root).unwrap();
     let base = t02_record("rg05v1", 740_001);
-    assert!(t02_scan(&root, "rg05ok.json", &base).is_ok(), "complete v1 parses");
+    assert!(
+        t02_scan(&root, "rg05ok.json", &base).is_ok(),
+        "complete v1 parses"
+    );
 
     let cases: Vec<(&str, String, &str)> = vec![
-        ("created", t02_replaced(&base, "\"created\":740001,", ""), "missing created"),
-        ("updated", t02_replaced(&base, "\"updated\":740001,", ""), "missing updated"),
-        ("harness", t02_replaced(&base, "\"harness\":\"claude\",", ""), "missing harness"),
-        ("status", t02_replaced(&base, "\"status\":\"running\",", ""), "missing status"),
+        (
+            "created",
+            t02_replaced(&base, "\"created\":740001,", ""),
+            "missing created",
+        ),
+        (
+            "updated",
+            t02_replaced(&base, "\"updated\":740001,", ""),
+            "missing updated",
+        ),
+        (
+            "harness",
+            t02_replaced(&base, "\"harness\":\"claude\",", ""),
+            "missing harness",
+        ),
+        (
+            "status",
+            t02_replaced(&base, "\"status\":\"running\",", ""),
+            "missing status",
+        ),
         // A wrong-typed numeric identity field reads as missing on a v1
         // record and refuses the same way, instead of defaulting created.
         (
@@ -1243,7 +1347,10 @@ fn a_versioned_record_missing_an_identity_field_is_refused() {
     ];
     for (label, text, needle) in &cases {
         let err = t02_scan(&root, &format!("{label}.json"), text).unwrap_err();
-        assert!(err.contains(needle), "{label}: expected {needle:?}, got {err}");
+        assert!(
+            err.contains(needle),
+            "{label}: expected {needle:?}, got {err}"
+        );
     }
 
     // The version-less legacy form is refused now (no v0 reader).
@@ -1278,7 +1385,10 @@ fn the_temp_sweep_repeats() {
     // with the clock reset (interval elapsed) the stale orphan goes and the
     // fresh temp of a live writer survives.
     ensure_state(&root).unwrap();
-    assert!(stale_workers.exists(), "no sweep before the interval elapses");
+    assert!(
+        stale_workers.exists(),
+        "no sweep before the interval elapses"
+    );
     reset_temp_sweep_for_test();
     ensure_state(&root).unwrap();
     assert!(!stale_workers.exists(), "stale workers/ temp swept");

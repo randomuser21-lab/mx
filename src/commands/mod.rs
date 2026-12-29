@@ -158,10 +158,10 @@ pub(crate) fn unknown_option(command: &str, arg: &str, hint: &str) -> String {
 /// `did you mean` for a group subcommand (`mx objective lst`), read from the
 /// command table so every group suggests from its own vocabulary.
 pub(crate) fn subcommand_suggestion(group: &str, sub: &str) -> String {
-    crate::util::did_you_mean(sub, &crate::vocabulary::surface::group_spellings(group)).map_or_else(
-        String::new,
-        |best| format!("\n\n  did you mean `mx {group} {best}`?"),
-    )
+    crate::util::did_you_mean(sub, &crate::vocabulary::surface::group_spellings(group))
+        .map_or_else(String::new, |best| {
+            format!("\n\n  did you mean `mx {group} {best}`?")
+        })
 }
 
 /// Is `arg` the name of a worker in the registry, reporting a registry
@@ -422,7 +422,10 @@ mod cli_tests {
         assert!(err.contains("cannot read"), "{err}");
         assert!(listed.is_none(), "a failed listing must not be cached");
         assert!(!named_in(&mut listed, &root, "--weird"));
-        assert!(listed.is_none(), "the boolean form must not cache the failure either");
+        assert!(
+            listed.is_none(),
+            "the boolean form must not cache the failure either"
+        );
     }
 
     /// CLI-01a: a missing flag value surfaces the caller's exact

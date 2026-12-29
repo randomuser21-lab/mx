@@ -151,7 +151,11 @@ fn the_project_block_states_the_rule() {
     // including the config `mx init` writes: that file is the first place a user
     // reads the rule, and it carried the retired sentence for longer than the
     // brief did.
-    for banned in ["built-in subagents", "Built-in subagents", "shares your context"] {
+    for banned in [
+        "built-in subagents",
+        "Built-in subagents",
+        "shares your context",
+    ] {
         for (surface, text) in [
             ("brief", crate::config::brief(&vars())),
             ("project block", instructions_body()),
@@ -303,6 +307,9 @@ fn an_unreadable_instructions_file_is_left_alone() {
     std::fs::write(&path, b"\xff\xfe not utf8\n").unwrap();
     let before = std::fs::read(&path).unwrap();
     assert!(write_instructions(&root, "CLAUDE.md").is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), before, "the file was overwritten");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "the file was overwritten"
+    );
 }
-

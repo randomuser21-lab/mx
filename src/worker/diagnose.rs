@@ -1,6 +1,4 @@
-use super::{
-    Health, Pane, is_terminal_status, tmux_for,
-};
+use super::{is_terminal_status, tmux_for, Health, Pane};
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
 use std::path::Path;
@@ -104,8 +102,10 @@ pub(crate) fn maybe_retry_turn_failure(
     if worker.turn_retry_at.is_some_and(|at| now < at) {
         return;
     }
-    let (max, base_ms) = cfg
-        .map_or((DEFAULT_TURN_RETRY_MAX, DEFAULT_TURN_RETRY_BACKOFF_MS), |c| (c.general.turn_retry_max, c.general.turn_retry_backoff_ms));
+    let (max, base_ms) = cfg.map_or(
+        (DEFAULT_TURN_RETRY_MAX, DEFAULT_TURN_RETRY_BACKOFF_MS),
+        |c| (c.general.turn_retry_max, c.general.turn_retry_backoff_ms),
+    );
     let cap_ms = TURN_BACKOFF_CAP_MS.max(base_ms);
     let Ok(text) = tmux_for(worker).capture(&worker.session, 40) else {
         // Cannot read the pane: try again on the normal recheck cadence.

@@ -159,7 +159,10 @@ fn a_stale_claim_is_recovered_with_no_live_queue() {
         999_999_999u32
     ));
     fs::write(&claimed, format!("{}\n", line("lead", "child", "stranded"))).unwrap();
-    assert!(!path.exists(), "there is no live queue to trigger a reclaim");
+    assert!(
+        !path.exists(),
+        "there is no live queue to trigger a reclaim"
+    );
 
     // The claim is reclaimed and its line delivered, though nothing was queued.
     assert_eq!(drain_maildrops(&root, &[child, lead], true), 1);

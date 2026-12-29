@@ -52,8 +52,8 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
                 pending = Some((start_line, joined));
             } else {
                 let (_, assignment) = split_line(&joined);
-                let (key, value) = assignment
-                    .ok_or_else(|| format!("line {start_line}: expected key = value"))?;
+                let (key, value) =
+                    assignment.ok_or_else(|| format!("line {start_line}: expected key = value"))?;
                 apply_value(&mut layer, &section, &mut seen_keys, key, value, start_line)?;
             }
             continue;
@@ -64,8 +64,8 @@ fn parse_inner(content: &str) -> Result<Layer, String> {
             // `[general]`); reject it instead, like the parser already
             // rejects trailing text after a closing quote. A trailing
             // comment never reaches here: `split_line` already stripped it.
-            let end = section_end(line)
-                .ok_or_else(|| format!("line {line_no}: unterminated section"))?;
+            let end =
+                section_end(line).ok_or_else(|| format!("line {line_no}: unterminated section"))?;
             let inner = line[1..end].trim();
             let trailing = line[end + 1..].trim();
             if !trailing.is_empty() {
@@ -234,10 +234,7 @@ fn apply_value(
     if !matches!(section, Section::Root) {
         let (section_id, where_in) = match section {
             Section::General => ("general".to_string(), "[general]".to_string()),
-            Section::Notifications => (
-                "notifications".to_string(),
-                "[notifications]".to_string(),
-            ),
+            Section::Notifications => ("notifications".to_string(), "[notifications]".to_string()),
             Section::Harness(name) => (
                 format!("harnesses.{name}"),
                 format!("harness `{}`", display_safe(name, false)),
@@ -283,11 +280,8 @@ fn apply_value(
                 }
                 "restore_on_start" => g.restore_on_start = Some(boolean(value)?),
                 "turn_retry_max" => {
-                    g.turn_retry_max = Some(number(
-                        value,
-                        line_no,
-                        "turn_retry_max must be a number",
-                    )?);
+                    g.turn_retry_max =
+                        Some(number(value, line_no, "turn_retry_max must be a number")?);
                 }
                 "turn_retry_backoff_ms" => {
                     g.turn_retry_backoff_ms = Some(number(
@@ -321,21 +315,19 @@ fn apply_value(
                 }
             }
         }
-        Section::Notifications => {
-            match key.as_str() {
-                "on_worker_finish" => {
-                    layer.notifications.on_worker_finish = Some(string(value)?);
-                }
-                other => {
-                    return Err(format!(
-                        "line {}: unknown key `{}` in [notifications] (known: {})",
-                        line_no,
-                        display_safe(other, false),
-                        NOTIFICATIONS_KEYS.join(", ")
-                    ))
-                }
+        Section::Notifications => match key.as_str() {
+            "on_worker_finish" => {
+                layer.notifications.on_worker_finish = Some(string(value)?);
             }
-        }
+            other => {
+                return Err(format!(
+                    "line {}: unknown key `{}` in [notifications] (known: {})",
+                    line_no,
+                    display_safe(other, false),
+                    NOTIFICATIONS_KEYS.join(", ")
+                ))
+            }
+        },
         Section::Harness(name) => {
             let h = layer
                 .harnesses

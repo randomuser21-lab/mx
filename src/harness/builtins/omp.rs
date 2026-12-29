@@ -82,7 +82,6 @@ impl HarnessDriver for Driver {
     fn session_state_dir(&self, root: &Path, session: &str) -> Option<PathBuf> {
         Some(omp_session_dir(root, session))
     }
-
 }
 
 #[cfg(test)]
@@ -105,7 +104,11 @@ mod tests {
             plan.args[1],
             omp_session_dir(root.path(), "mx-w").display().to_string()
         );
-        assert!(!plan.args.contains(&"--continue".to_string()), "{:?}", plan.args);
+        assert!(
+            !plan.args.contains(&"--continue".to_string()),
+            "{:?}",
+            plan.args
+        );
         // --continue is the configured resume_args, so the plan stays the same
         // on a resume: one source for the resume rule.
         assert_eq!(Driver.spawn_plan(&ctx).unwrap().args, plan.args);

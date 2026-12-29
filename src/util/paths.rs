@@ -128,7 +128,8 @@ pub(crate) fn socket_dir() -> PathBuf {
     // tmux places its per-user sockets under TMPDIR (usually /tmp) in a
     // directory named after the uid.
     let base = std::env::var_os("TMPDIR")
-        .filter(|v| !v.is_empty()).map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
     base.join(format!("tmux-{}", uid()))
 }
 
@@ -168,8 +169,7 @@ pub(crate) fn which(command: &str) -> Option<PathBuf> {
 
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path)
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// The mx binary this process is running from, for the places that must name it

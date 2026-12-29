@@ -4,8 +4,8 @@
 
 mod common;
 
-use std::fmt::Write as _;
 use common::{mx, scrub_worker_env, shell_quote, state_dir, Project};
+use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
 
@@ -62,8 +62,7 @@ fn returning_from_a_worker_repaints_every_row() {
             ),
         )
         .env("HOME", p.dir.join("test-home"))
-        
-            .env("MX_STATE_HOME", p.dir.join("state-home"));
+        .env("MX_STATE_HOME", p.dir.join("state-home"));
     scrub_worker_env(&mut command);
     let status = command.status().unwrap();
     assert!(status.success(), "the dashboard must exit cleanly on q");

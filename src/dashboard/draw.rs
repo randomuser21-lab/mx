@@ -44,8 +44,7 @@ const TOAST_TTL_SECS: u64 = 4;
 /// the stamp instead (the stamp's set time was within the stamped second,
 /// so a toast lives between three and four seconds by this clock).
 fn toast_deadline(stamp: u64) -> Option<SystemTime> {
-    std::time::UNIX_EPOCH
-        .checked_add(Duration::from_secs(stamp.saturating_add(TOAST_TTL_SECS)))
+    std::time::UNIX_EPOCH.checked_add(Duration::from_secs(stamp.saturating_add(TOAST_TTL_SECS)))
 }
 
 /// Whether a toast stamped at `stamp` is due at `now_secs` (whole seconds)
@@ -166,11 +165,7 @@ pub(super) fn wait_for_input(
 /// The wait before the next tick, given the state the loop carries and how
 /// long the key parser may still hold a lone `ESC`. Pure so the arithmetic can
 /// be tested without a `Terminal`.
-pub(super) fn next_wait(
-    app: &App,
-    tick: &LoopState,
-    esc_remaining: Option<Duration>,
-) -> Duration {
+pub(super) fn next_wait(app: &App, tick: &LoopState, esc_remaining: Option<Duration>) -> Duration {
     let refresh_in = tick
         .refresh_period()
         .saturating_sub(tick.last_refresh.elapsed());
@@ -232,7 +227,10 @@ mod tests {
     fn clamped_wait_never_polls_with_zero() {
         assert_eq!(clamp_wait(Duration::ZERO), MIN_WAIT);
         assert!(clamp_wait(Duration::ZERO) > Duration::ZERO);
-        assert_eq!(clamp_wait(Duration::from_millis(25)), Duration::from_millis(25));
+        assert_eq!(
+            clamp_wait(Duration::from_millis(25)),
+            Duration::from_millis(25)
+        );
     }
 
     /// An `App` built by hand: the `tui` test helper is private to that
@@ -267,7 +265,10 @@ mod tests {
         app.toast = Some(("saved".to_string(), 100));
         let mut tick = LoopState::new(104);
         expire_toast(&mut app, &mut tick);
-        assert!(app.toast.is_none(), "deadline equality must expire in the loop too");
+        assert!(
+            app.toast.is_none(),
+            "deadline equality must expire in the loop too"
+        );
         assert!(tick.dirty);
     }
 
@@ -288,7 +289,10 @@ mod tests {
         // A held lone ESC caps the wait at the parser's deadline instead
         // of the 1 s refresh cap.
         let wait = next_wait(&app, &tick, Some(Duration::from_millis(50)));
-        assert!(wait <= Duration::from_millis(50), "{wait:?} exceeded the ESC deadline");
+        assert!(
+            wait <= Duration::from_millis(50),
+            "{wait:?} exceeded the ESC deadline"
+        );
         // An already-expired deadline is clamped to a poll, never a spin.
         let expired = next_wait(&app, &tick, Some(Duration::ZERO));
         assert!(expired.is_zero());

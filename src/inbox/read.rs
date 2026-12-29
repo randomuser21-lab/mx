@@ -465,11 +465,7 @@ struct Scanned {
 /// newline must not be buffered on the host. A line longer than the cap is
 /// skipped rather than reported forever: leaving the cursor on it made one
 /// oversized report hide every later line and froze the unread badge.
-fn scan_complete_lines(
-    file: &mut fs::File,
-    path: &Path,
-    start: Cursor,
-) -> Result<Scanned, String> {
+fn scan_complete_lines(file: &mut fs::File, path: &Path, start: Cursor) -> Result<Scanned, String> {
     const MAX_SKIPS: usize = 64;
     let cannot_read = |e: &std::io::Error| {
         format!(
@@ -555,7 +551,10 @@ fn scan_complete_lines(
     // caller cannot tell a full read from a capped one -- the JSON has no field
     // for it, so the warning is the only honest signal.
     if complete as u64 == CHANNEL_READ_CAP {
-        let len = file.metadata().map(|m| m.len()).unwrap_or(start.byte_offset);
+        let len = file
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(start.byte_offset);
         if len > start.byte_offset.saturating_add(complete as u64) {
             warnings.push(format!(
                 "{}: read capped at {} bytes; the remaining lines wait for the next read",

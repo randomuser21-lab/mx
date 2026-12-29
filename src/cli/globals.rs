@@ -198,8 +198,8 @@ pub(super) fn extract_globals(args: &[String]) -> Result<Globals, String> {
 
 #[cfg(test)]
 mod strip_tests {
-    use crate::vocabulary::surface;
     use crate::vocabulary::help::page_for;
+    use crate::vocabulary::surface;
 
     // The command table is the source of truth for which commands exist and
     // which of them take free text; `help.rs` renders the same rows. These
@@ -240,7 +240,6 @@ mod strip_tests {
             );
         }
     }
-
 }
 
 #[cfg(test)]
@@ -262,12 +261,47 @@ mod value_flag_tests {
     fn flag_values_shield_global_looking_tokens() {
         for rest in [
             // The proven feedback case, in both orders.
-            &["feedback", "report", "--feedback", "--root", "--context", "ctx"][..],
-            &["feedback", "report", "--context", "--root", "--feedback", "text"][..],
+            &[
+                "feedback",
+                "report",
+                "--feedback",
+                "--root",
+                "--context",
+                "ctx",
+            ][..],
+            &[
+                "feedback",
+                "report",
+                "--context",
+                "--root",
+                "--feedback",
+                "text",
+            ][..],
             // The other global spellings as a feedback value.
-            &["feedback", "report", "--feedback", "--root=/tmp/other", "--context", "ctx"][..],
-            &["feedback", "report", "--feedback", "--socket=somewhere", "--context", "ctx"][..],
-            &["feedback", "report", "--feedback", "--socket", "--context", "ctx"][..],
+            &[
+                "feedback",
+                "report",
+                "--feedback",
+                "--root=/tmp/other",
+                "--context",
+                "ctx",
+            ][..],
+            &[
+                "feedback",
+                "report",
+                "--feedback",
+                "--socket=somewhere",
+                "--context",
+                "ctx",
+            ][..],
+            &[
+                "feedback",
+                "report",
+                "--feedback",
+                "--socket",
+                "--context",
+                "ctx",
+            ][..],
             &["feedback", "report", "--feedback", "-C", "--context", "ctx"][..],
             &["feedback", "list", "--limit", "--root"][..],
             // A worker literally named `--root` as a flag value.
@@ -324,7 +358,12 @@ mod value_flag_tests {
         assert_eq!(root.as_deref(), Some("/x"));
     }
 
-    type StripCase<'a> = (&'a [&'a str], Option<&'a str>, Option<&'a str>, &'a [&'a str]);
+    type StripCase<'a> = (
+        &'a [&'a str],
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a [&'a str],
+    );
 
     /// Outside a value slot a global flag is still a global flag, exactly
     /// as before: after a completed pair, after a boolean flag (which
@@ -333,19 +372,58 @@ mod value_flag_tests {
     fn global_flags_still_strip_outside_value_slots() {
         let cases: &[StripCase<'_>] = &[
             (
-                &["feedback", "report", "--feedback", "hello", "--root", "/proj", "--context", "ctx"],
+                &[
+                    "feedback",
+                    "report",
+                    "--feedback",
+                    "hello",
+                    "--root",
+                    "/proj",
+                    "--context",
+                    "ctx",
+                ],
                 Some("/proj"),
                 None,
-                &["feedback", "report", "--feedback", "hello", "--context", "ctx"],
+                &[
+                    "feedback",
+                    "report",
+                    "--feedback",
+                    "hello",
+                    "--context",
+                    "ctx",
+                ],
             ),
             (
-                &["feedback", "report", "--feedback", "hello", "--root=/proj", "--context", "ctx"],
+                &[
+                    "feedback",
+                    "report",
+                    "--feedback",
+                    "hello",
+                    "--root=/proj",
+                    "--context",
+                    "ctx",
+                ],
                 Some("/proj"),
                 None,
-                &["feedback", "report", "--feedback", "hello", "--context", "ctx"],
+                &[
+                    "feedback",
+                    "report",
+                    "--feedback",
+                    "hello",
+                    "--context",
+                    "ctx",
+                ],
             ),
             (
-                &["worker", "list", "--objective", "goal", "--socket", "sock", "--json"],
+                &[
+                    "worker",
+                    "list",
+                    "--objective",
+                    "goal",
+                    "--socket",
+                    "sock",
+                    "--json",
+                ],
                 None,
                 Some("sock"),
                 &["worker", "list", "--objective", "goal", "--json"],
@@ -365,7 +443,15 @@ mod value_flag_tests {
             // Both positions in one tail: the first `--root` is the
             // `--parent` value, the second is the real global option.
             (
-                &["worker", "prune", "--parent", "--root", "--dry-run", "--root", "/proj"],
+                &[
+                    "worker",
+                    "prune",
+                    "--parent",
+                    "--root",
+                    "--dry-run",
+                    "--root",
+                    "/proj",
+                ],
                 Some("/proj"),
                 None,
                 &["worker", "prune", "--parent", "--root", "--dry-run"],
@@ -402,9 +488,7 @@ mod value_flag_tests {
     /// not open the free tail, and a real `--` still does.
     #[test]
     fn value_flag_edges_keep_the_tail_verbatim() {
-        for rest in [
-            &["feedback", "report", "--feedback"][..],
-        ] {
+        for rest in [&["feedback", "report", "--feedback"][..]] {
             let (root, socket, kept) = strip_root_socket(&strings(rest));
             assert_eq!(root, None, "{rest:?}");
             assert_eq!(socket, None, "{rest:?}");

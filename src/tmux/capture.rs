@@ -1,6 +1,6 @@
+use super::run::{stderr_of, tmux_error};
 use super::PaneInfo;
 use super::Tmux;
-use super::run::{stderr_of, tmux_error};
 
 impl Tmux {
     pub(crate) fn capture(&self, session: &str, lines: usize) -> Result<String, String> {
@@ -35,13 +35,20 @@ impl Tmux {
         // 3.8), then let `choose_capture` decide: non-empty plain content
         // wins, the alternate is only the fallback for a blank primary, and
         // an error surfaces only when both probes fail.
-        let plain =
-            self.capture_probe(vec!["capture-pane", "-p", "-J", "-t", &target, "-S", &start]);
+        let plain = self.capture_probe(vec![
+            "capture-pane",
+            "-p",
+            "-J",
+            "-t",
+            &target,
+            "-S",
+            &start,
+        ]);
         // Only pay for the alternate-screen probe when the primary is blank
         // or failed: a non-empty primary always wins in `choose_capture`, so
         // probing `-a` unconditionally doubled every capture on the hot path.
-        let needs_alternate = always_probe_alternate
-            || !matches!(&plain, Ok(text) if !text.trim().is_empty());
+        let needs_alternate =
+            always_probe_alternate || !matches!(&plain, Ok(text) if !text.trim().is_empty());
         let alternate = if needs_alternate {
             self.capture_probe(vec!["capture-pane", "-p", "-J", "-t", &target, "-a"])
         } else {
@@ -248,7 +255,13 @@ impl Tmux {
     /// `%0` with `dead=0` is a live first pane and is accepted).
     pub(crate) fn locate_pane(&self, session: &str) -> Result<PaneInfo, String> {
         let target = Tmux::pane_target(session)?;
-        let out = self.run(["list-panes", "-t", &target, "-F", "#{pane_id}\t#{pane_dead}"])?;
+        let out = self.run([
+            "list-panes",
+            "-t",
+            &target,
+            "-F",
+            "#{pane_id}\t#{pane_dead}",
+        ])?;
         if !out.status.success() {
             return Err(tmux_error("list-panes", &out));
         }
@@ -322,8 +335,7 @@ impl Tmux {
         if !out.status.success() {
             return None;
         }
-        let value =
-            crate::util::display_safe(String::from_utf8_lossy(&out.stdout).trim(), false);
+        let value = crate::util::display_safe(String::from_utf8_lossy(&out.stdout).trim(), false);
         if value.is_empty() {
             None
         } else {
@@ -388,7 +400,6 @@ impl Tmux {
             Err(err.to_string())
         }
     }
-
 }
 
 #[cfg(test)]
@@ -434,7 +445,10 @@ mod tests {
     #[test]
     fn capture_choice_errors_only_when_both_probes_fail() {
         assert_eq!(
-            Tmux::choose_capture(Err("plain boom".to_string()), Err("alternate boom".to_string())),
+            Tmux::choose_capture(
+                Err("plain boom".to_string()),
+                Err("alternate boom".to_string())
+            ),
             Err("plain boom".to_string())
         );
         assert_eq!(

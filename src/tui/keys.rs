@@ -1,7 +1,10 @@
 //! Key handling: the top-level router and one handler per screen. Produces an
 //! `Action` for the loop; never touches the disk or tmux.
 
-use super::{App, Action, Screen, snap_selection, close_log, move_selection, jump_selection, NewAgentForm, scroll_log, scroll_log_start, scroll_log_end, help_window, max_help_scroll};
+use super::{
+    close_log, help_window, jump_selection, max_help_scroll, move_selection, scroll_log,
+    scroll_log_end, scroll_log_start, snap_selection, Action, App, NewAgentForm, Screen,
+};
 use crate::term::Key;
 
 /// Smallest terminal that can show every row of the new-worker form, as
@@ -243,8 +246,7 @@ fn handle_confirm_key(
     // A paste never confirms (TUI-03): it reaches neither branch below
     // (`Key::Paste` is neither `y` nor a dismiss key), so a pasted `y`
     // cannot confirm a kill/restart/delete.
-    let confirms =
-        matches!(key, Key::Char('y' | 'Y')) || (enter_confirms && *key == Key::Enter);
+    let confirms = matches!(key, Key::Char('y' | 'Y')) || (enter_confirms && *key == Key::Enter);
     if confirms {
         let n = name.to_string();
         app.screen = Screen::Browse;

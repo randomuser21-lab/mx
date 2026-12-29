@@ -53,9 +53,7 @@ pub(crate) fn cmd_spawn(
                 );
             }
             "--model" | "-m" => {
-                model.clone_from(
-                    cursor.flag_value("--model needs a model name; see `mx models`")?,
-                );
+                model.clone_from(cursor.flag_value("--model needs a model name; see `mx models`")?);
             }
             "--approve" => {
                 approve = Some(true);
@@ -436,11 +434,7 @@ pub(crate) fn cmd_spawn_team(
         // unconditional attach failed on a session that does not exist yet,
         // suggesting `restart` — which `restart` itself refuses for a pending
         // worker. Say what happened instead of failing the whole batch.
-        match team
-            .created
-            .iter()
-            .find(|s| &*s.agent.status != "pending")
-        {
+        match team.created.iter().find(|s| &*s.agent.status != "pending") {
             Some(first) => {
                 enter_agent(&first.agent, cfg, tmux)?;
             }

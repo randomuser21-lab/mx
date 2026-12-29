@@ -117,7 +117,8 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
         field!("idle", w.idle.to_string());
         field!(
             "last_output_secs",
-            w.last_output_secs.map_or_else(|| "null".to_string(), |secs| secs.to_string())
+            w.last_output_secs
+                .map_or_else(|| "null".to_string(), |secs| secs.to_string())
         );
     }
     // The macro writes `first = false` after every field, so the last
@@ -147,4 +148,3 @@ pub(crate) fn to_json(worker: &Worker) -> String {
     write_json(&mut out, worker, false, true);
     out
 }
-

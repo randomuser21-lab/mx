@@ -176,7 +176,11 @@ impl Builtin {
     }
 
     /// Remove the per-worker files this harness owns.
-    pub(crate) fn purge_per_worker(self, root: &std::path::Path, worker: &str) -> Result<(), String> {
+    pub(crate) fn purge_per_worker(
+        self,
+        root: &std::path::Path,
+        worker: &str,
+    ) -> Result<(), String> {
         self.driver.purge_per_worker(root, worker)
     }
 
@@ -193,7 +197,6 @@ impl Builtin {
     pub(crate) fn continues_task(self, resume_args: &[String]) -> bool {
         self.driver.continues_conversation() || !resume_args.is_empty()
     }
-
 
     pub(crate) fn is_codex(self) -> bool {
         self.spec.name == "codex"

@@ -156,10 +156,7 @@ pub(crate) fn print_config_header(root: &Path) {
     );
     println!(
         "state dir     {}",
-        util::display_safe(
-            &util::project_state_dir(root).display().to_string(),
-            false
-        )
+        util::display_safe(&util::project_state_dir(root).display().to_string(), false)
     );
 }
 

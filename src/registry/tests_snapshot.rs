@@ -181,7 +181,6 @@ fn a_filtered_merge_leaves_other_workers_channels_alone() {
     assert!(!status_channel(&root, "beta").exists());
 }
 
-
 // ---- RG-06: the memo stamp carries the inode ----
 
 #[test]
@@ -266,5 +265,8 @@ fn a_duplicate_name_never_resurrects_a_vanished_record_in_a_steady_pass() {
         vec!["alpha"],
         "beta's file is gone, so its recycled slot must not be emitted"
     );
-    assert!(!listing.steady, "a duplicate name sends the pass down the general path");
+    assert!(
+        !listing.steady,
+        "a duplicate name sends the pass down the general path"
+    );
 }

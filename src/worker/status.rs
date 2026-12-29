@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 /// `denied`/`killed` leave by no status write at all.
 fn transition_refusal(from: &str, to: &str, via: TransitionVia) -> String {
     let legal_exit = match from {
-        "pending" => {
-            "only approve, deny or the approval sweep can move a pending worker"
-        }
+        "pending" => "only approve, deny or the approval sweep can move a pending worker",
         "done" | "error" | "paused" => {
             "only an explicit restart can revive a done/error/paused worker"
         }
@@ -52,7 +50,11 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
         // Judge on the record re-read under the lock (SPEC-01 §3.5): a
         // terminal or pending worker must not be rewritten to `running`.
         if !can_transition(&agent.status, status, TransitionVia::Direct) {
-            return Err(transition_refusal(&agent.status, status, TransitionVia::Direct));
+            return Err(transition_refusal(
+                &agent.status,
+                status,
+                TransitionVia::Direct,
+            ));
         }
         agent.status = status.into();
         agent.updated = crate::util::now_secs();
@@ -96,9 +98,8 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
                     ));
                 }
             }
-            crate::registry::write_status_channel(root, name, status).map_err(|e| {
-                format!("{e} (the shared record could not be updated: {first})")
-            })?;
+            crate::registry::write_status_channel(root, name, status)
+                .map_err(|e| format!("{e} (the shared record could not be updated: {first})"))?;
             let mut agent = crate::registry::find(root, name)?.ok_or(first)?;
             agent.status = status.into();
             agent.updated = crate::util::now_secs();
@@ -242,8 +243,7 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     if text.trim().is_empty() {
         return Err("message cannot be empty".to_string());
     }
-    let snapshot =
-        crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
+    let snapshot = crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
     // Delivery to a settled worker is legal - it must not revive it - so the
     // gate is pane liveness, not the record's status: a `done` worker whose
     // session is still up must still receive the text. The gate itself is
@@ -255,9 +255,8 @@ pub(crate) fn send_as(root: &Path, name: &str, from: &str, text: &str) -> Result
     // broadcast fan-out, but a caller that cannot take it at all must
     // hear that now, not after its text landed. No lock-free `Ok`.
     {
-        let _probe = crate::registry::lock(root).map_err(|e| {
-            format!("cannot lock the worker registry ({e}); message not sent")
-        })?;
+        let _probe = crate::registry::lock(root)
+            .map_err(|e| format!("cannot lock the worker registry ({e}); message not sent"))?;
     }
     // Held until the save below completes: locate, type+Enter, the
     // composer confirm, the post-send verify and the status save are
@@ -367,9 +366,6 @@ mod tests {
         assert_ne!(pane_lock_name("a/b"), pane_lock_name("a%2Fb"));
         // The lock key is `socket\tsession`: the tab is escaped, so the
         // same session name on two servers never shares one lock file.
-        assert_ne!(
-            pane_lock_name("s1\tmx-lead"),
-            pane_lock_name("s2\tmx-lead")
-        );
+        assert_ne!(pane_lock_name("s1\tmx-lead"), pane_lock_name("s2\tmx-lead"));
     }
 }

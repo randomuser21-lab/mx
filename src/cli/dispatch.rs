@@ -3,20 +3,20 @@
 
 use super::globals::{extract_globals, strip_if_safe, Globals};
 use super::resolve_root::resolve_root;
-use crate::config::socket_for;
-use crate::vocabulary::help::unimplemented_worker_hint;
-use crate::vocabulary::surface;
 use crate::commands::{
     cmd_approve, cmd_back, cmd_broadcast, cmd_capture, cmd_children, cmd_config, cmd_deny,
-    cmd_doctor, cmd_feedback, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list,
-    cmd_log, cmd_messages, cmd_models, cmd_objective, cmd_open,
-    cmd_prune, cmd_restart, cmd_restore, cmd_send, cmd_spawn, cmd_spawn_team, cmd_status,
-    cmd_submit_result, cmd_wait, cmd_watch, print_config_header,
+    cmd_doctor, cmd_feedback, cmd_inbox, cmd_init, cmd_install, cmd_kill, cmd_list, cmd_log,
+    cmd_messages, cmd_models, cmd_objective, cmd_open, cmd_prune, cmd_restart, cmd_restore,
+    cmd_send, cmd_spawn, cmd_spawn_team, cmd_status, cmd_submit_result, cmd_wait, cmd_watch,
+    print_config_header,
 };
+use crate::config::socket_for;
 use crate::config::{self, Config};
 use crate::dashboard::run_tui;
-use crate::vocabulary::help::{flag_page, page_for, ORCHESTRATOR_SKILL_HELP};
 use crate::tmux::Tmux;
+use crate::vocabulary::help::unimplemented_worker_hint;
+use crate::vocabulary::help::{flag_page, page_for, ORCHESTRATOR_SKILL_HELP};
+use crate::vocabulary::surface;
 use crate::{log, skill, util};
 use std::path::{Path, PathBuf};
 
@@ -56,7 +56,10 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     } = extract_globals(args)?;
     // Legacy verb spellings route through the one `worker` arm, so each verb
     // is parsed in exactly one place.
-    if let Some(sub) = rest.first().and_then(|c| surface::top_level_worker_alias(c)) {
+    if let Some(sub) = rest
+        .first()
+        .and_then(|c| surface::top_level_worker_alias(c))
+    {
         let mut normalized = vec!["worker".to_string(), sub.to_string()];
         normalized.extend_from_slice(&rest[1..]);
         rest = normalized;
@@ -145,9 +148,7 @@ fn dispatch_before_config(
         // project must go out even when that project's config is the thing
         // that is broken, so it answers before Config::load like the log does.
         "feedback" | "feedbacks" => Ok(Some(cmd_feedback(root, &rest[1..])?)),
-        "install" => {
-            Ok(Some(cmd_install(root, &rest[1..])?))
-        }
+        "install" => Ok(Some(cmd_install(root, &rest[1..])?)),
         // The playbook is baked into the binary, not read from the project:
         // a broken config must not hide the guidance, and every harness
         // reaches the same text through the same command.
@@ -210,9 +211,7 @@ fn dispatch_after_config(
         "models" => cmd_models(&cfg, tail),
         // The objective document is shared state behind plain CLI verbs.
         // There is no gate: the orchestrator and every worker share it.
-        "objective" | "objectives" => {
-            cmd_objective(&root, tail)
-        }
+        "objective" | "objectives" => cmd_objective(&root, tail),
         "worker" | "workers" => {
             // Help was already answered above: mx worker --help prints the
             // worker overview and mx worker spawn --help prints that
@@ -252,11 +251,10 @@ fn dispatch_after_config(
                 // Legacy top-level spellings were canonicalised above; the
                 // only way here is a spelling this table does not know.
                 _ => {
-                    let suggestion =
-                        util::did_you_mean(sub, &surface::group_spellings("worker")).map_or_else(
-                            String::new,
-                            |best| format!("\n\n  did you mean `mx worker {best}`?"),
-                        );
+                    let suggestion = util::did_you_mean(sub, &surface::group_spellings("worker"))
+                        .map_or_else(String::new, |best| {
+                            format!("\n\n  did you mean `mx worker {best}`?")
+                        });
                     let verbs = surface::canonical_worker_verbs().join("|");
                     Err(format!(
                         "unknown worker subcommand `{}`{suggestion}{}\n\n  mx worker {verbs}\n  mx worker --help shows every subcommand\n",

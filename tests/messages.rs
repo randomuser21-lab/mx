@@ -309,7 +309,10 @@ fn send_strips_escape_and_c0_controls_before_typing() {
     assert!(sent.contains("gored stopnowhere"), "{sent:?}");
     assert!(!sent.contains('\x1b'), "raw ESC reached the pane: {sent:?}");
     assert!(!sent.contains('\x03'), "raw ^C reached the pane: {sent:?}");
-    assert!(!sent.contains("[31m"), "CSI body reached the pane: {sent:?}");
+    assert!(
+        !sent.contains("[31m"),
+        "CSI body reached the pane: {sent:?}"
+    );
     assert!(!sent.contains('\r'), "raw CR reached the pane: {sent:?}");
 
     // The message log records what was actually typed, not the raw bytes.
@@ -381,7 +384,8 @@ fn an_oversized_single_line_message_travels_through_a_buffer() {
 
     let log = p.logged();
     assert!(
-        !log.lines().any(|l| l.starts_with("send-keys") && l.contains("chunk-chunk-")),
+        !log.lines()
+            .any(|l| l.starts_with("send-keys") && l.contains("chunk-chunk-")),
         "an oversized message still went through send-keys:\n{log}"
     );
     let paste = log
@@ -489,7 +493,10 @@ fn record_file_for(p: &Project, victim: &str) -> std::path::PathBuf {
     let mut paths: Vec<std::path::PathBuf> = fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("workers dir {dir:?}: {e}"))
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext.to_string_lossy() == "json"))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.to_string_lossy() == "json")
+        })
         .collect();
     paths.sort();
     for path in &paths {

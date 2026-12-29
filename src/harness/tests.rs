@@ -388,7 +388,9 @@ fn every_builtin_is_fully_wired() {
         );
         // A harness that isolates a worker's conversation owns a directory the
         // forget path can remove, and says so through the driver.
-        if std::ptr::eq(kind, &raw const omp::BUILTIN) || std::ptr::eq(kind, &raw const unharnessed::BUILTIN) {
+        if std::ptr::eq(kind, &raw const omp::BUILTIN)
+            || std::ptr::eq(kind, &raw const unharnessed::BUILTIN)
+        {
             assert!(
                 kind.session_state_dir(root.path(), "mx-w").is_some(),
                 "{name} isolates a directory but reports none"

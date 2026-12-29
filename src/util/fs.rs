@@ -103,7 +103,11 @@ fn sweep_stale_temps(path: &Path) {
 /// and the parent directory are `sync_all`ed so a crash leaves either the old
 /// or the new state; callers that only need atomicity (not crash durability)
 /// pass `false` and skip the two fsyncs.
-pub(crate) fn atomic_write_durable(path: &Path, content: &str, durable: bool) -> std::io::Result<()> {
+pub(crate) fn atomic_write_durable(
+    path: &Path,
+    content: &str,
+    durable: bool,
+) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     const MAX_ATTEMPTS: usize = 16;
@@ -140,8 +144,7 @@ pub(crate) fn atomic_write_durable(path: &Path, content: &str, durable: bool) ->
                 // A 0600 file (provider keys live in some of these) must not widen
                 // to 0644 just because mx rewrote it. Only correct the mode when the
                 // created file (after umask) actually differs from the target's.
-                let created = fs::metadata(&tmp)
-                    .map_or(0, |m| m.permissions().mode());
+                let created = fs::metadata(&tmp).map_or(0, |m| m.permissions().mode());
                 if created & 0o7777 != mode.mode() & 0o7777 {
                     fs::set_permissions(&tmp, mode.clone())?;
                 }

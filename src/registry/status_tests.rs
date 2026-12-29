@@ -82,7 +82,6 @@ fn a_renamed_record_still_receives_its_status() {
     assert!(!status_channel(&root, "alpha").exists());
 }
 
-
 /// RG-03 deterministic interleave of the old read -> unlink race: a
 /// report is claimed (renamed to staging), then a *newer* report is
 /// written to the channel path, then the merge runs. The claimed report
@@ -132,7 +131,10 @@ fn a_report_written_after_the_claim_rename_survives_the_merge() {
         .unwrap()
         .filter_map(std::result::Result::ok)
         .collect();
-    assert!(leftovers.is_empty(), "no staging left behind: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "no staging left behind: {leftovers:?}"
+    );
 }
 
 /// RG-03 under a real concurrent writer: reports published by atomic
@@ -176,7 +178,10 @@ fn a_concurrent_channel_writer_loses_no_report() {
     }
     assert!(!channel.exists(), "the final report was consumed, not lost");
     let live = read_worker(&dir.join(format!("{}.json", file_stem("alpha")))).unwrap();
-    assert_eq!(live.updated, 1039, "the last report written is the last applied");
+    assert_eq!(
+        live.updated, 1039,
+        "the last report written is the last applied"
+    );
     assert_eq!(&*live.status, "running");
 }
 

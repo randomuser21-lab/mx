@@ -3,7 +3,10 @@
 
 use std::collections::VecDeque;
 
-use super::{Frame, App, NewAgentForm, FORM_MIN_SIZE, Line, BG_DIM, YELLOW, set_overlay_row, FAINT, draw_box, set_box_row, RED, ACCENT, BOLD, MUTED, FG, wrap, Field, GREEN};
+use super::{
+    draw_box, set_box_row, set_overlay_row, wrap, App, Field, Frame, Line, NewAgentForm, ACCENT,
+    BG_DIM, BOLD, FAINT, FG, FORM_MIN_SIZE, GREEN, MUTED, RED, YELLOW,
+};
 
 /// The new-worker form: a boxed set of labelled fields, a live info line and
 /// an error line. Below `FORM_MIN_SIZE` it degrades to a two-line notice.
@@ -124,10 +127,7 @@ pub(super) fn draw_new_form(
     }
 
     let info = match form.focus {
-        1 => format!(
-            "harnesses: {}",
-            form.harnesses.join(" / ")
-        ),
+        1 => format!("harnesses: {}", form.harnesses.join(" / ")),
         2 if harness.model_args.is_empty() => {
             "this harness takes no model on its command line (no model_args)".to_string()
         }

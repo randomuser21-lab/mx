@@ -1040,8 +1040,11 @@ Examples:
 pub(crate) fn index() -> &'static str {
     static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PAGE.get_or_init(|| {
-        HELP.replace(INDEX_MARKER, &crate::vocabulary::surface::index_lines().join("\n"))
-            .replace(ALIASES_MARKER, &alias_block())
+        HELP.replace(
+            INDEX_MARKER,
+            &crate::vocabulary::surface::index_lines().join("\n"),
+        )
+        .replace(ALIASES_MARKER, &alias_block())
     })
 }
 
@@ -1059,9 +1062,7 @@ fn alias_block() -> String {
         for alias in verb.aliases {
             let text = if alias.contains(' ') {
                 format!("mx {alias}")
-            } else if verb.path.starts_with("worker ")
-                && !verb.top_level_aliases.contains(alias)
-            {
+            } else if verb.path.starts_with("worker ") && !verb.top_level_aliases.contains(alias) {
                 format!("mx worker {alias}")
             } else {
                 format!("mx {alias}")
@@ -1182,7 +1183,13 @@ fn unknown_topic(path: &[String]) -> String {
     let (token, prefix, candidates): (&str, String, Vec<&'static str>) =
         if let Some(group) = crate::vocabulary::surface::group_name(first) {
             path.get(1).map_or_else(
-                || (first, "mx ".to_string(), crate::vocabulary::surface::top_level_spellings()),
+                || {
+                    (
+                        first,
+                        "mx ".to_string(),
+                        crate::vocabulary::surface::top_level_spellings(),
+                    )
+                },
                 |sub| {
                     (
                         sub.as_str(),
@@ -1192,13 +1199,21 @@ fn unknown_topic(path: &[String]) -> String {
                 },
             )
         } else {
-            (first, "mx ".to_string(), crate::vocabulary::surface::top_level_spellings())
+            (
+                first,
+                "mx ".to_string(),
+                crate::vocabulary::surface::top_level_spellings(),
+            )
         };
     let suggestion = crate::util::did_you_mean(token, &candidates)
         .map_or_else(String::new, |best| {
             format!("\n\n  did you mean `{prefix}{best}`?")
         });
-    let full = path.iter().map(String::as_str).collect::<Vec<_>>().join(" ");
+    let full = path
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
         "unknown help topic `{}`{suggestion}\n\n  run `mx help` for the command list",
         crate::util::display_safe(&full, false)
@@ -1222,10 +1237,9 @@ pub(crate) fn flag_page(args: &[String]) -> Result<Option<&'static str>, String>
         if let Some(second) = args.get(1).map(String::as_str) {
             let full = format!("{group} {second}");
             if let Some(verb) = crate::vocabulary::surface::verb(&full) {
-                return Ok(
-                    crate::vocabulary::surface::help_query(verb, &args[2..]).map(|_| ())
-                        .and_then(|()| page_for(&args[..2]).ok()),
-                );
+                return Ok(crate::vocabulary::surface::help_query(verb, &args[2..])
+                    .map(|_| ())
+                    .and_then(|()| page_for(&args[..2]).ok()));
             }
         }
         // An unknown second word keeps the CLI-02 refusal: a help flag right
@@ -1384,7 +1398,10 @@ mod tests {
         ] {
             assert!(text.contains(needle), "HELP index lost `{needle}`");
         }
-        assert!(!text.contains("<!--MX_"), "an index marker leaked into the page");
+        assert!(
+            !text.contains("<!--MX_"),
+            "an index marker leaked into the page"
+        );
     }
 
     /// The harness list is registry data, not page text. Every page that names
@@ -1397,7 +1414,10 @@ mod tests {
         let (names, piped) = harness_names();
         // `piped` is derived from `names`, so asserting the derivation back at
         // itself could never fail. Check what the pages need from each form.
-        assert!(!piped.contains(", "), "the piped form kept a comma: {piped}");
+        assert!(
+            !piped.contains(", "),
+            "the piped form kept a comma: {piped}"
+        );
         assert_eq!(
             piped.matches('|').count(),
             names.matches(", ").count(),
@@ -1648,15 +1668,15 @@ mod tests {
             ("HELP", index()),
             ("OBJECTIVE_HELP", OBJECTIVE_HELP),
             ("FEEDBACK_HELP", FEEDBACK_HELP),
-                ("INIT_HELP", INIT_HELP),
+            ("INIT_HELP", INIT_HELP),
             ("INSTALL_HELP", render(INSTALL_HELP)),
             ("DOCS_HELP", DOCS_HELP),
-        ("DOCTOR_HELP", DOCTOR_HELP),
+            ("DOCTOR_HELP", DOCTOR_HELP),
             ("LOG_HELP", LOG_HELP),
-                ("CONFIG_HELP", CONFIG_HELP),
+            ("CONFIG_HELP", CONFIG_HELP),
             ("MODELS_HELP", MODELS_HELP),
             ("RESTORE_HELP", RESTORE_HELP),
-                ("DASHBOARD_HELP", DASHBOARD_HELP),
+            ("DASHBOARD_HELP", DASHBOARD_HELP),
             ("BACK_HELP", BACK_HELP),
             ("ORCHESTRATOR_PROMPT_HELP", ORCHESTRATOR_PROMPT_HELP),
             ("ORCHESTRATOR_SKILL_HELP", ORCHESTRATOR_SKILL_HELP),
@@ -1702,10 +1722,22 @@ mod tests {
     /// they are user-facing text and are scanned for removed surfaces.
     fn doc_texts() -> Vec<(&'static str, &'static str)> {
         vec![
-            ("docs/agent-tools.md", include_str!("../../docs/agent-tools.md")),
-            ("docs/architecture.md", include_str!("../../docs/architecture.md")),
-            ("docs/dev-workflow.md", include_str!("../../docs/dev-workflow.md")),
-            ("docs/sharp-edges.md", include_str!("../../docs/sharp-edges.md")),
+            (
+                "docs/agent-tools.md",
+                include_str!("../../docs/agent-tools.md"),
+            ),
+            (
+                "docs/architecture.md",
+                include_str!("../../docs/architecture.md"),
+            ),
+            (
+                "docs/dev-workflow.md",
+                include_str!("../../docs/dev-workflow.md"),
+            ),
+            (
+                "docs/sharp-edges.md",
+                include_str!("../../docs/sharp-edges.md"),
+            ),
             ("AGENTS.md", include_str!("../../AGENTS.md")),
         ]
     }
@@ -1752,9 +1784,7 @@ mod tests {
     fn the_removed_surface_guard_catches_every_banned_name() {
         assert!(!REMOVED_SURFACES.is_empty(), "the ban list emptied out");
         for removed in REMOVED_SURFACES {
-            let text = format!(
-                "A worker's parent reads the result with the {removed} surface.\n"
-            );
+            let text = format!("A worker's parent reads the result with the {removed} surface.\n");
             let problems = removed_surface_problems("probe", &text);
             assert!(
                 problems.iter().any(|p| p.contains(removed)),
@@ -1783,7 +1813,9 @@ mod tests {
             let leading = line.trim_start();
             let indent = line.len() - leading.len();
             let command_verb = if indent <= 6 && leading.starts_with("mx ") {
-                mentioned.first().and_then(|(words, _)| resolve_mention(words))
+                mentioned
+                    .first()
+                    .and_then(|(words, _)| resolve_mention(words))
             } else {
                 None
             };
@@ -1895,9 +1927,7 @@ mod tests {
                 // A second token that opens a new span ("`mx workers`" after
                 // "mx worker", "(an extra ..." after "mx workers") is prose.
                 if !words.is_empty()
-                    && (raw.starts_with('`')
-                        || raw.starts_with('(')
-                        || raw.starts_with('['))
+                    && (raw.starts_with('`') || raw.starts_with('(') || raw.starts_with('['))
                 {
                     break;
                 }
@@ -1959,8 +1989,15 @@ mod tests {
     }
 
     /// The flags every verb, the global options and `--help` accept.
-    const GLOBAL_FLAGS: &[&str] =
-        &["--root", "-C", "--socket", "--version", "-V", "--help", "-h"];
+    const GLOBAL_FLAGS: &[&str] = &[
+        "--root",
+        "-C",
+        "--socket",
+        "--version",
+        "-V",
+        "--help",
+        "-h",
+    ];
 
     fn declared_flags() -> Vec<&'static str> {
         let mut flags = GLOBAL_FLAGS.to_vec();
@@ -2033,7 +2070,10 @@ mod tests {
     #[test]
     fn the_text_checker_pins_a_flag_from_another_verb() {
         let problems = text_problems("t", "  mx worker list --parent");
-        assert!(!problems.is_empty(), "another verb's flag passed the checker");
+        assert!(
+            !problems.is_empty(),
+            "another verb's flag passed the checker"
+        );
         assert!(
             problems.iter().any(|p| p.contains("--parent")),
             "the checker complained about something else: {problems:?}"
@@ -2042,7 +2082,6 @@ mod tests {
         assert!(text_problems("t", "  mx worker prune --parent NAME").is_empty());
         assert!(text_problems("t", "  mx worker list --json --help").is_empty());
     }
-
 }
 
 /// Explain the subcommands agents expect from the broader mx specification.

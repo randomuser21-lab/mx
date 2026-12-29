@@ -36,7 +36,9 @@ pub(crate) enum Screen {
     /// own scroll position: the first table row it draws. Keeping it in the
     /// variant, not in `App`, is what lets `screen_id` stay 5 at every
     /// position — scrolling is a repaint, never a screen change that clears.
-    Help { scroll: usize },
+    Help {
+        scroll: usize,
+    },
     /// The project's `mx.log`, read once when it opened: the box is a window
     /// on text that is already in memory, so nothing stats or tails the file
     /// while the overlay is up.
@@ -74,10 +76,7 @@ pub(crate) const HELP_ROWS: [(&str, &str); 14] = [
 /// sizes its box with the same numbers, so the scroll keys and the painter
 /// cannot disagree about the window.
 pub(crate) fn help_window(height: usize) -> usize {
-    (HELP_ROWS.len() + 5)
-        .min(height)
-        .saturating_sub(5)
-        .max(1)
+    (HELP_ROWS.len() + 5).min(height).saturating_sub(5).max(1)
 }
 
 /// Furthest the `?` overlay can scroll: with `End` pressed, the last table row
@@ -235,10 +234,7 @@ pub(crate) struct NewAgentForm {
 
 impl NewAgentForm {
     pub(crate) fn new(cfg: &Config) -> Self {
-        let harnesses: Vec<String> = cfg
-            .enabled_harnesses()
-            .map(|h| h.name.clone())
-            .collect();
+        let harnesses: Vec<String> = cfg.enabled_harnesses().map(|h| h.name.clone()).collect();
         NewAgentForm {
             name: Field::new(""),
             task: Field::new(""),

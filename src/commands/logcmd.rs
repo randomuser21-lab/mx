@@ -48,7 +48,9 @@ fn parse_dump_args(args: &[String], label: &str) -> Result<(usize, bool, bool), 
             "--path" => only_path = true,
             "--lines" | "-n" => {
                 let raw = cursor.flag_value("--lines needs a number")?;
-                lines = raw.parse().map_err(|_| "--lines needs a number".to_string())?;
+                lines = raw
+                    .parse()
+                    .map_err(|_| "--lines needs a number".to_string())?;
             }
             s if ArgCursor::looks_like_option(s) && s.len() > 1 => {
                 return Err(format!(

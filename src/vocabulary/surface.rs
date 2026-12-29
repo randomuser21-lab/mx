@@ -23,7 +23,6 @@
 //! Alias policy: the canonical spelling is `path`. Every other accepted
 //! spelling is in `aliases` (documented, never hidden).
 
-
 /// An option a verb parses: long (and short) spelling and whether it consumes
 /// the next token. `--help` scanning needs the second field, or
 /// `mx worker spawn --task --help` would read the task text as a help query.
@@ -76,13 +75,13 @@ const fn flag(name: &'static str, takes_value: bool) -> Flag {
 }
 
 use crate::vocabulary::help::{
-    BACK_HELP, CONFIG_HELP, DASHBOARD_HELP, DOCS_HELP, DOCTOR_HELP, FEEDBACK_HELP, HELP,
-    INIT_HELP, INSTALL_HELP, LOG_HELP, MODELS_HELP, OBJECTIVE_HELP, ORCHESTRATOR_PROMPT_HELP, ORCHESTRATOR_SKILL_HELP, RESTORE_HELP, WORKER_HELP,
-    WORKER_APPROVE_HELP, WORKER_BROADCAST_HELP, WORKER_CAPTURE_HELP, WORKER_CHILDREN_HELP,
-    WORKER_INBOX_HELP, WORKER_KILL_HELP, WORKER_LIST_HELP, WORKER_MESSAGES_HELP, WORKER_OPEN_HELP,
-    WORKER_PRUNE_HELP, WORKER_RESTART_HELP, WORKER_SEND_HELP, WORKER_SPAWN_HELP,
-    WORKER_SPAWN_TEAM_HELP, WORKER_STATUS_HELP, WORKER_SUBMIT_HELP, WORKER_WAIT_HELP,
-    WORKER_WATCH_HELP,
+    BACK_HELP, CONFIG_HELP, DASHBOARD_HELP, DOCS_HELP, DOCTOR_HELP, FEEDBACK_HELP, HELP, INIT_HELP,
+    INSTALL_HELP, LOG_HELP, MODELS_HELP, OBJECTIVE_HELP, ORCHESTRATOR_PROMPT_HELP,
+    ORCHESTRATOR_SKILL_HELP, RESTORE_HELP, WORKER_APPROVE_HELP, WORKER_BROADCAST_HELP,
+    WORKER_CAPTURE_HELP, WORKER_CHILDREN_HELP, WORKER_HELP, WORKER_INBOX_HELP, WORKER_KILL_HELP,
+    WORKER_LIST_HELP, WORKER_MESSAGES_HELP, WORKER_OPEN_HELP, WORKER_PRUNE_HELP,
+    WORKER_RESTART_HELP, WORKER_SEND_HELP, WORKER_SPAWN_HELP, WORKER_SPAWN_TEAM_HELP,
+    WORKER_STATUS_HELP, WORKER_SUBMIT_HELP, WORKER_WAIT_HELP, WORKER_WATCH_HELP,
 };
 
 /// Every command and subcommand, in the order the overview lists them.
@@ -792,12 +791,18 @@ pub(crate) const GROUPS: &[Group] = &[
 
 /// The page of a group name (`mx worker`, `mx objectives`, …).
 pub(crate) fn group_page(word: &str) -> Option<&'static str> {
-    GROUPS.iter().find(|g| g.path == word || g.aliases.contains(&word)).map(|g| g.page)
+    GROUPS
+        .iter()
+        .find(|g| g.path == word || g.aliases.contains(&word))
+        .map(|g| g.page)
 }
 
 /// The canonical group name a word spells, if any.
 pub(crate) fn group_name(word: &str) -> Option<&'static str> {
-    GROUPS.iter().find(|g| g.path == word || g.aliases.contains(&word)).map(|g| g.path)
+    GROUPS
+        .iter()
+        .find(|g| g.path == word || g.aliases.contains(&word))
+        .map(|g| g.path)
 }
 
 /// Every spelling of the verbs under a group (`worker`, `objective`, …).
@@ -819,7 +824,9 @@ pub(crate) fn group_spellings(group: &str) -> Vec<&'static str> {
 
 /// The verb whose path or alias is exactly `path`.
 pub(crate) fn verb(path: &str) -> Option<&'static Verb> {
-    VERBS.iter().find(|v| v.path == path || v.aliases.contains(&path))
+    VERBS
+        .iter()
+        .find(|v| v.path == path || v.aliases.contains(&path))
 }
 
 /// A verb reachable from the top level as `mx <word>`: a top-level command or
@@ -1076,7 +1083,9 @@ enum Payload {
 /// everything is payload.
 pub(crate) fn help_query(verb: &Verb, tail: &[String]) -> Option<usize> {
     let payload = if verb.takes_free_text {
-        Payload::Text { fixed: verb.fixed_positionals }
+        Payload::Text {
+            fixed: verb.fixed_positionals,
+        }
     } else {
         Payload::None
     };
@@ -1098,7 +1107,11 @@ pub(crate) fn help_query(verb: &Verb, tail: &[String]) -> Option<usize> {
             return Some(i);
         }
         if token.starts_with('-') && token != "-" {
-            i += if flag_takes_value(verb, token) && !token.contains('=') { 2 } else { 1 };
+            i += if flag_takes_value(verb, token) && !token.contains('=') {
+                2
+            } else {
+                1
+            };
             continue;
         }
         positionals += 1;
@@ -1208,7 +1221,10 @@ mod tests {
         assert_eq!(covered, 16, "every no-free-text worker row is covered");
         assert!(!strip_safe_worker("spawn"), "spawn takes a task");
         assert!(!strip_safe_worker("send"), "send takes a message");
-        assert!(!strip_safe_worker("broadcast"), "broadcast carries a message");
+        assert!(
+            !strip_safe_worker("broadcast"),
+            "broadcast carries a message"
+        );
         assert!(strip_safe_command("log"));
         assert!(!strip_safe_command("objective"), "the group is narrowed");
         assert!(strip_safe_group_sub("objective", "list"));
@@ -1239,7 +1255,6 @@ mod tests {
 
         let capture = verb("worker capture").expect("capture exists");
         assert_eq!(help_query(capture, &strings(&["NAME", "-h"])), Some(1));
-
     }
 
     /// Every row's example is a command the table can resolve, so the brief
@@ -1247,9 +1262,10 @@ mod tests {
     #[test]
     fn every_example_names_a_known_verb() {
         for verb in VERBS {
-            let rest = verb.example.strip_prefix("mx ").unwrap_or_else(|| {
-                panic!("`{}` example is not an mx command", verb.example)
-            });
+            let rest = verb
+                .example
+                .strip_prefix("mx ")
+                .unwrap_or_else(|| panic!("`{}` example is not an mx command", verb.example));
             let words: Vec<&str> = rest.split_whitespace().take(2).collect();
             let resolved = lookup(&words).or_else(|| {
                 // `mx worker list` and friends: try two words, then one.

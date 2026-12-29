@@ -1,11 +1,11 @@
-use crate::tmux::Tmux;
 use super::{
-    caller_identity, descendants_from, session_name, session_slug, set_approval_deadline,
-    tmux_for, unknown_worker_error,
+    caller_identity, descendants_from, session_name, session_slug, set_approval_deadline, tmux_for,
+    unknown_worker_error,
 };
 use crate::config::Config;
 use crate::inbox::Cursor;
-use crate::registry::{can_transition, TransitionVia, Worker, file_stem, read_record, workers_dir};
+use crate::registry::{can_transition, file_stem, read_record, workers_dir, TransitionVia, Worker};
+use crate::tmux::Tmux;
 use crate::util::{display_safe, project_state_dir};
 use std::collections::HashSet;
 use std::path::Path;
@@ -405,8 +405,8 @@ fn forget_worker(root: &Path, worker: &Worker) -> Result<(), String> {
     // special case per name. A failure here is reported, not swallowed: the
     // record is already gone, so a silent survivor would never be mentioned
     // again.
-    if let Some(dir) = crate::harness::from_name(&worker.harness)
-        .session_state_dir(root, &worker.session)
+    if let Some(dir) =
+        crate::harness::from_name(&worker.harness).session_state_dir(root, &worker.session)
     {
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -520,8 +520,8 @@ pub(crate) fn kill_for_prune(
             excluded_descendants: Vec::new(),
         });
     };
-    let status_ok = (want_done && &*target.status == "done")
-        || (want_failed && &*target.status == "error");
+    let status_ok =
+        (want_done && &*target.status == "done") || (want_failed && &*target.status == "error");
     let scope_ok = parent.is_none_or(|p| &*target.parent == p);
     if !status_ok || !scope_ok {
         return Ok(PruneOutcome {

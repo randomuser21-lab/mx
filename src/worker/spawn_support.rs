@@ -1,7 +1,7 @@
-use crate::tmux::Tmux;
-use super::{SpawnRequest, orchestrator_session_among, depth_in, Health, infer_parent};
+use super::{depth_in, infer_parent, orchestrator_session_among, Health, SpawnRequest};
 use crate::config::{Config, Vars};
 use crate::registry::Worker;
+use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::{Path, PathBuf};
 
@@ -33,7 +33,10 @@ impl MachineVars {
 /// `{home}` added to a brief line would have stayed literal while the command
 /// it describes carried the path. Both sides now go through here over the same
 /// [`MachineVars`], which is what keeps a placeholder one value instead of two.
-#[expect(clippy::too_many_arguments, reason = "the placeholder vocabulary is the tmux/env contract; a struct would only move the names one screen away")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the placeholder vocabulary is the tmux/env contract; a struct would only move the names one screen away"
+)]
 pub(crate) fn launch_vars<'a>(
     name: &'a str,
     task: &'a str,
@@ -289,7 +292,10 @@ pub(crate) fn resolve_objective(root: &Path, objective: &str) -> (String, String
 }
 
 /// Build the brief text injected into the worker's environment and prompt.
-#[expect(clippy::too_many_arguments, reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away"
+)]
 pub(crate) fn build_brief(
     cfg: &Config,
     name: &str,
@@ -306,26 +312,24 @@ pub(crate) fn build_brief(
     if !cfg.general.brief {
         return String::new();
     }
-    let base = crate::config::brief(
-        &launch_vars(
-            name,
-            task,
-            dir.to_str().unwrap_or(""),
-            session,
-            orchestrator,
-            parent,
-            root.to_str().unwrap_or(""),
-            "",
-            "",
-            &[],
-            // The spawn's own machine values, not a second literal set: a
-            // brief line using `{home}` must expand exactly as the command
-            // built beside it.
-            machine,
-            objective_slug,
-            objective_doc,
-        ),
-    );
+    let base = crate::config::brief(&launch_vars(
+        name,
+        task,
+        dir.to_str().unwrap_or(""),
+        session,
+        orchestrator,
+        parent,
+        root.to_str().unwrap_or(""),
+        "",
+        "",
+        &[],
+        // The spawn's own machine values, not a second literal set: a
+        // brief line using `{home}` must expand exactly as the command
+        // built beside it.
+        machine,
+        objective_slug,
+        objective_doc,
+    ));
     if cfg.general.brief_extra.trim().is_empty() {
         base
     } else {
@@ -339,7 +343,10 @@ pub(crate) fn build_brief(
 
 /// Build the environment list handed to `tmux new-session`. The order is the
 /// contract the fake-tmux tests pin.
-#[expect(clippy::too_many_arguments, reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away"
+)]
 pub(crate) fn build_envs(
     name: &str,
     session: &str,
@@ -373,7 +380,10 @@ pub(crate) fn build_envs(
 }
 
 /// Build the worker record written to the registry before the session exists.
-#[expect(clippy::too_many_arguments, reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away"
+)]
 pub(crate) fn build_record(
     request: &SpawnRequest,
     name: &str,
@@ -472,18 +482,7 @@ mod tests {
         let root = Path::new("/tmp");
         let make = |request: &SpawnRequest| {
             build_record(
-                request,
-                "w",
-                "claude",
-                "task",
-                root,
-                "mx-w",
-                "",
-                "",
-                0,
-                "",
-                "",
-                100,
+                request, "w", "claude", "task", root, "mx-w", "", "", 0, "", "", 100,
             )
         };
         let minted = make(&SpawnRequest::default());
@@ -512,13 +511,42 @@ mod tests {
         // Built the two ways the launch builds them: the brief's Vars leaves
         // the worker-scoped fields that a brief does not use empty.
         let brief_vars = launch_vars(
-            "w", "", "", "mx-w", "", "", "/tmp", "", "", &[], &machine, "", "",
+            "w",
+            "",
+            "",
+            "mx-w",
+            "",
+            "",
+            "/tmp",
+            "",
+            "",
+            &[],
+            &machine,
+            "",
+            "",
         );
         let command_vars = launch_vars(
-            "w", "task", "/tmp", "mx-w", "mx-main", "", "/tmp", "brief", "m", &[],
-            &machine, "objective", "doc",
+            "w",
+            "task",
+            "/tmp",
+            "mx-w",
+            "mx-main",
+            "",
+            "/tmp",
+            "brief",
+            "m",
+            &[],
+            &machine,
+            "objective",
+            "doc",
         );
-        for template in ["{home}", "{uid}", "{runtime}", "{root}", "{home}/{uid}/{runtime}"] {
+        for template in [
+            "{home}",
+            "{uid}",
+            "{runtime}",
+            "{root}",
+            "{home}/{uid}/{runtime}",
+        ] {
             assert_eq!(
                 crate::config::expand(template, &brief_vars),
                 crate::config::expand(template, &command_vars),
@@ -529,7 +557,10 @@ mod tests {
         // side, which is what the empty literals used to hide.
         assert_eq!(crate::config::expand("{home}", &brief_vars), machine.home);
         assert_eq!(crate::config::expand("{uid}", &brief_vars), machine.uid);
-        assert_eq!(crate::config::expand("{runtime}", &brief_vars), machine.runtime);
+        assert_eq!(
+            crate::config::expand("{runtime}", &brief_vars),
+            machine.runtime
+        );
         assert!(!crate::config::expand("{uid}", &brief_vars).is_empty());
     }
 

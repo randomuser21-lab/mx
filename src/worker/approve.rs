@@ -1,4 +1,4 @@
-use super::{Spawned, SpawnRequest, combined_error, spawn};
+use super::{combined_error, spawn, SpawnRequest, Spawned};
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
@@ -10,7 +10,12 @@ use std::path::{Path, PathBuf};
 /// The pending record is removed before the launch — `spawn` refuses a
 /// duplicate name — and put back if the launch fails, so one transient error
 /// does not cost the operator the request.
-pub(crate) fn approve(root: &Path, cfg: &Config, tmux: &Tmux, name: &str) -> Result<Spawned, String> {
+pub(crate) fn approve(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    name: &str,
+) -> Result<Spawned, String> {
     // Hold the lock across the status check and the removal: a concurrent
     // `deny`, or a second `approve`, must not slip in between and launch a
     // record that is no longer pending.

@@ -1,4 +1,7 @@
-use super::{refresh_statuses_full, UNKNOWN_NAME_GRACE, unknown_wait_error, tmux_for, is_finished_status, Health, IDLE_SETTLE_SECS, IDLE_SAMPLE, health_note, scope_label};
+use super::{
+    health_note, is_finished_status, refresh_statuses_full, scope_label, tmux_for,
+    unknown_wait_error, Health, IDLE_SAMPLE, IDLE_SETTLE_SECS, UNKNOWN_NAME_GRACE,
+};
 use crate::registry::Worker;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
@@ -166,9 +169,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
     let mut prev: Option<crate::registry::Listing> = None;
     loop {
         let crate::registry::Listing {
-            pass,
-            mut workers,
-            ..
+            pass, mut workers, ..
         } = crate::registry::list_snapshot(root, prev.take())?;
         // Keep the final summary and the pending set on the same statuses the
         // dashboard and `list` show; a dead pane must not read "running". The
@@ -195,7 +196,9 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                 .map(|w| (w.name.to_string(), w.incarnation_key()))
                 .collect();
             for (name, incarnation) in &current {
-                first_seen.entry(name.clone()).or_insert_with(|| incarnation.clone());
+                first_seen
+                    .entry(name.clone())
+                    .or_insert_with(|| incarnation.clone());
             }
             missing_since.retain(|name, _| !current.contains_key(name));
             for name in first_seen.keys() {
@@ -372,9 +375,7 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         // One set per tick for the membership tests below, instead of a
         // rescan of `settled` per pending name.
         let settled_set: HashSet<&str> = settled.iter().map(|s| &**s).collect();
-        let still_working = !pending
-            .iter()
-            .all(|n| settled_set.contains(n.as_str()));
+        let still_working = !pending.iter().all(|n| settled_set.contains(n.as_str()));
         // An unresolved name outranks an empty pending set: reporting
         // success while the requested worker still does not exist would
         // hide exactly the typo this check is for.
@@ -404,7 +405,9 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                     .collect();
                 let mut gone: Vec<String> = first_seen
                     .iter()
-                    .filter(|(name, first)| current.get(name.as_str()).is_none_or(|now| now != *first))
+                    .filter(|(name, first)| {
+                        current.get(name.as_str()).is_none_or(|now| now != *first)
+                    })
                     .map(|(name, _)| name.clone())
                     .collect();
                 gone.sort();
@@ -429,7 +432,8 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
                 .filter(|w| is_finished_status(&w.status))
                 .map(|w| w.name.to_string())
                 .collect();
-            let finished_set: HashSet<&str> = finished.iter().map(std::string::String::as_str).collect();
+            let finished_set: HashSet<&str> =
+                finished.iter().map(std::string::String::as_str).collect();
             let reported_pending: Vec<String> = pending
                 .iter()
                 .filter(|name| !finished_set.contains(name.as_str()))
@@ -540,7 +544,10 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
 /// update. Identical digests mean the loop would do the same thing again, which
 /// is what lets the delay between ticks grow. Nothing is allocated: the fields
 /// are the `&str`/`u64` the refresh pass just produced.
-fn wait_digest(workers: &[crate::registry::Worker], selected: &dyn Fn(&crate::registry::Worker) -> bool) -> u64 {
+fn wait_digest(
+    workers: &[crate::registry::Worker],
+    selected: &dyn Fn(&crate::registry::Worker) -> bool,
+) -> u64 {
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mix = |hash: &mut u64, bytes: &[u8]| {
@@ -598,7 +605,10 @@ mod settle_tests {
     fn a_pane_that_went_quiet_inside_the_window_settles_on_its_own_age() {
         // The wait is older than the quiet period, so the pane's own age is the
         // one that counts.
-        assert!(!stamp_settles(Some(IDLE_SETTLE_SECS - 1), IDLE_SETTLE_SECS + 10));
+        assert!(!stamp_settles(
+            Some(IDLE_SETTLE_SECS - 1),
+            IDLE_SETTLE_SECS + 10
+        ));
         assert!(stamp_settles(Some(IDLE_SETTLE_SECS), IDLE_SETTLE_SECS + 10));
     }
 

@@ -1,9 +1,9 @@
 use super::lock::workers_dir;
 use super::record::Worker;
 use super::record_io::read_worker;
-use crate::util::file_stem;
 use super::tree::tree_order;
 use crate::util::display_safe;
+use crate::util::file_stem;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;

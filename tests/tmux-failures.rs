@@ -55,7 +55,10 @@ fn a_failed_capture_is_reported_not_rendered_as_empty() {
     spawn_one(&p, "target");
     let (ok, out, err) = p.run_env(
         &["worker", "capture", "target"],
-        &[("MX_FAKE_CAPTURE_PLAIN_FAIL", "1"), ("MX_FAKE_CAPTURE_ALT_FAIL", "1")],
+        &[
+            ("MX_FAKE_CAPTURE_PLAIN_FAIL", "1"),
+            ("MX_FAKE_CAPTURE_ALT_FAIL", "1"),
+        ],
     );
     assert!(!ok, "a refused capture must fail: {out}{err}");
     assert!(err.contains("capture-pane failed"), "{err}");
@@ -95,7 +98,10 @@ fn a_refused_session_setup_fails_the_spawn_and_leaves_nothing_running() {
         &["worker", "spawn", "--name", "halfmade", "--task", "x"],
         &[("MX_FAKE_SET_OPTION_FAIL", "1")],
     );
-    assert!(!ok, "an unconfigurable session must not read as a started worker: {out}{err}");
+    assert!(
+        !ok,
+        "an unconfigurable session must not read as a started worker: {out}{err}"
+    );
     assert!(
         err.contains("cannot configure session options"),
         "the failure is not named: {err}"
@@ -118,10 +124,7 @@ fn a_failed_session_listing_is_not_an_empty_project() {
     let p = Project::new("tmuxfail-listsessions");
     write_config(&p.dir);
     spawn_one(&p, "target");
-    let (ok, out, err) = p.run_env(
-        &["worker", "list"],
-        &[("MX_FAKE_LIST_SESSIONS_FAIL", "1")],
-    );
+    let (ok, out, err) = p.run_env(&["worker", "list"], &[("MX_FAKE_LIST_SESSIONS_FAIL", "1")]);
     // The listing degrades to the records it has (the session state is derived
     // data), and whatever it prints must not claim the project is empty.
     assert!(
@@ -206,8 +209,14 @@ fn a_failed_respawn_rolls_the_session_back() {
         &["worker", "spawn", "--name", "half", "--task", "x"],
         &[("MX_FAKE_RESPAWN_PANE_FAIL", "1")],
     );
-    assert!(!ok, "a pane that never started must not read as a worker: {out}{err}");
-    assert!(err.contains("respawn") || err.contains("cannot start"), "{err}");
+    assert!(
+        !ok,
+        "a pane that never started must not read as a worker: {out}{err}"
+    );
+    assert!(
+        err.contains("respawn") || err.contains("cannot start"),
+        "{err}"
+    );
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(!json.contains("half"), "{json}");
     assert!(
@@ -243,7 +252,10 @@ fn a_refused_buffer_cleanup_does_not_undo_the_send() {
         &["worker", "send", "target", "line one\nline two"],
         &[("MX_FAKE_DELETE_BUFFER_FAIL", "1")],
     );
-    assert!(ok, "the send landed; the cleanup is not its business: {err}");
+    assert!(
+        ok,
+        "the send landed; the cleanup is not its business: {err}"
+    );
     assert!(
         p.logged().contains("paste-buffer"),
         "the send never pasted: {}",
@@ -260,7 +272,10 @@ fn a_refused_switch_is_an_error_not_a_silent_stay() {
     spawn_one(&p, "target");
     let (ok, out, err) = p.run_env(
         &["worker", "open", "target"],
-        &[("MX_FAKE_SWITCH_CLIENT_FAIL", "1"), ("TMUX", "/tmp/fake,1,0")],
+        &[
+            ("MX_FAKE_SWITCH_CLIENT_FAIL", "1"),
+            ("TMUX", "/tmp/fake,1,0"),
+        ],
     );
     assert!(!ok, "a refused switch must not read as entered: {out}{err}");
     assert!(err.contains("switch-client failed"), "{err}");
@@ -281,7 +296,10 @@ fn a_refused_session_name_probe_does_not_break_the_spawn() {
     write_config(&p.dir);
     let (ok, out, err) = p.run_env(
         &["worker", "spawn", "--name", "probeless", "--task", "x"],
-        &[("MX_FAKE_DISPLAY_MESSAGE_FAIL", "1"), ("TMUX", "/tmp/fake,1,0")],
+        &[
+            ("MX_FAKE_DISPLAY_MESSAGE_FAIL", "1"),
+            ("TMUX", "/tmp/fake,1,0"),
+        ],
     );
     assert!(ok, "a probe is not the spawn: {out}{err}");
     assert!(
@@ -306,7 +324,10 @@ fn a_refused_environment_fails_the_spawn_and_leaves_nothing_running() {
         &["worker", "spawn", "--name", "anonymous", "--task", "x"],
         &[("MX_FAKE_SET_ENVIRONMENT_FAIL", "1")],
     );
-    assert!(!ok, "a session without mx's identity must not start: {out}{err}");
+    assert!(
+        !ok,
+        "a session without mx's identity must not start: {out}{err}"
+    );
     assert!(err.contains("cannot configure session options"), "{err}");
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(!json.contains("anonymous"), "{json}");
@@ -336,7 +357,10 @@ fn a_refused_binding_warns_and_the_worker_starts() {
         &["worker", "spawn", "--name", "unbound", "--task", "x"],
         &[("MX_FAKE_BIND_KEY_FAIL", "1")],
     );
-    assert!(ok, "a refused binding must not fail a spawn: out={out} err={err}");
+    assert!(
+        ok,
+        "a refused binding must not fail a spawn: out={out} err={err}"
+    );
     let (_, json, _) = p.run(&["worker", "list", "--json"]);
     assert!(json.contains("unbound"), "{json}");
     // The binding was attempted (the other half of the contract: mx does not

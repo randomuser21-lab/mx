@@ -1,4 +1,8 @@
-use super::{SpawnRequest, Spawned, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_objective, build_brief, build_record, set_approval_deadline, build_envs, start_session, post_session_warnings, MachineVars, launch_vars};
+use super::{
+    build_brief, build_envs, build_record, check_name, launch_vars, post_session_warnings,
+    resolve_harness, resolve_lineage, resolve_objective, resolve_working_dir, session_name,
+    session_slug, set_approval_deadline, start_session, MachineVars, SpawnRequest, Spawned,
+};
 use crate::config::Config;
 use crate::registry::Worker;
 use crate::tmux::Tmux;
@@ -174,7 +178,7 @@ pub(crate) fn spawn_with_existing(
         set_approval_deadline(
             root,
             name,
-                        // Saturating: `--approve-timeout 18446744073709551615` used to
+            // Saturating: `--approve-timeout 18446744073709551615` used to
             // panic on the add; past u64::MAX the deadline is "never".
             (timeout > 0).then(|| crate::util::now_secs().saturating_add(timeout)),
         )?;

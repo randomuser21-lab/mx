@@ -1,4 +1,3 @@
-use std::io::Write as _;
 use super::count::{MAX_DELTA, MAX_RECOUNT};
 use super::*;
 use crate::inbox;
@@ -6,6 +5,7 @@ use crate::messages;
 use crate::registry::Worker;
 use crate::worker::Health;
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 
 fn worker(dir: &Path, name: &str) -> Worker {
@@ -238,7 +238,12 @@ fn growth_on_one_channel_survives_a_shrink_on_the_other() {
 
     // The message log shrinks back to one line while the outbox gains one.
     let log = messages::log_path(&tmp, "alpha");
-    let kept = fs::read_to_string(&log).unwrap().lines().next().unwrap().to_string();
+    let kept = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
     fs::write(&log, format!("{kept}\n")).unwrap();
     fs::OpenOptions::new()
         .append(true)

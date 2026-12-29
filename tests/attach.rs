@@ -75,10 +75,7 @@ fn back_attaches_and_reports_a_failure() {
     assert!(ok, "{err}");
     assert!(p.logged().contains("attach-session"), "{}", p.logged());
 
-    let (ok, _, err) = p.run_env(
-        &["back", "main"],
-        &[("MX_FAKE_ATTACH_SESSION_FAIL", "1")],
-    );
+    let (ok, _, err) = p.run_env(&["back", "main"], &[("MX_FAKE_ATTACH_SESSION_FAIL", "1")]);
     assert!(!ok);
     assert!(err.contains("attach-session failed"), "{err}");
 }
@@ -88,7 +85,9 @@ fn back_attaches_and_reports_a_failure() {
 fn spawn_open_attaches_after_starting() {
     let p = Project::new("attach-spawn-open");
     write_config(&p.dir);
-    let (ok, out, err) = p.run(&["worker", "spawn", "--name", "opened", "--task", "x", "--open"]);
+    let (ok, out, err) = p.run(&[
+        "worker", "spawn", "--name", "opened", "--task", "x", "--open",
+    ]);
     assert!(ok, "{err}\n{out}");
     let log = p.logged();
     assert!(

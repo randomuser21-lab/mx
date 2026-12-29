@@ -8,7 +8,6 @@
 //! Everything Pi-specific lives here: the launch spec and the `mx install`
 //! driver.
 
-
 use crate::harness::ctx::HarnessDriver;
 
 use super::{Builtin, HarnessSpec};
@@ -43,5 +42,4 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 
 struct Driver;
 
-impl HarnessDriver for Driver {
-}
+impl HarnessDriver for Driver {}

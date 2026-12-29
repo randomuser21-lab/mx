@@ -2,8 +2,8 @@
 //! `restore`, `open`, `send`, `back`, `wait`, `restart`, `kill` and `prune`,
 //! plus the shared `find_agent` / `enter_agent` / `enter_session` helpers.
 
-use super::named_in;
 use super::caller::caller_name;
+use super::named_in;
 use crate::config::Config;
 use crate::registry::{self, Worker};
 use crate::tmux::{self, Tmux};
@@ -168,8 +168,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
             }
             "--objective" | "-O" => {
                 objective.clone_from(
-                    args
-                        .get(i + 1)
+                    args.get(i + 1)
                         .ok_or("--objective needs a name; see `mx objective list`")?,
                 );
                 i += 2;
@@ -472,7 +471,9 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
         let mut skipped = Vec::new();
         for name in &selected {
             for descendant in worker::descendants_from(all, name) {
-                if !selected_set.contains(&*descendant.name) && seen.insert(descendant.name.to_string()) {
+                if !selected_set.contains(&*descendant.name)
+                    && seen.insert(descendant.name.to_string())
+                {
                     skipped.push((descendant.name.to_string(), descendant.status.to_string()));
                 }
             }
@@ -486,7 +487,10 @@ pub(crate) fn cmd_prune(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32
         }
         let skipped = skipped_descendants(&all);
         if !skipped.is_empty() {
-            println!("would skip {} descendant(s) not in the prune set:", skipped.len());
+            println!(
+                "would skip {} descendant(s) not in the prune set:",
+                skipped.len()
+            );
             for (name, status) in &skipped {
                 println!(
                     "  {} ({})",

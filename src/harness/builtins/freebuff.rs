@@ -81,12 +81,10 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
-
     fn task_delivery(&self) -> TaskDelivery {
         // Proven above: a positional task is rejected by freebuff's own parser.
         TaskDelivery::Keys
     }
-
 
     fn login_check(&self) -> Option<LoginCheck> {
         Some(LoginCheck {

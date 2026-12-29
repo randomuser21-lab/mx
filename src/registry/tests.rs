@@ -109,7 +109,10 @@ fn old_records_without_prime_fields_still_load() {
     let saved = find(&root, "legacy").unwrap().unwrap();
     assert_eq!(&*saved.name, "legacy");
     let canonical = workers_dir(&root).join(format!("{}.json", file_stem(&saved.name)));
-    assert!(!canonical.exists(), "no canonical fork of the legacy record");
+    assert!(
+        !canonical.exists(),
+        "no canonical fork of the legacy record"
+    );
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("\"socket\": \"\""), "{text}");
 }

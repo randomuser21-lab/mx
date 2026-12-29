@@ -276,7 +276,9 @@ pub(crate) fn broadcast(
                     // One target at a time per thread: the queue, not the
                     // thread count, decides who sends next.
                     let next = {
-                        let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut q = queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         q.pop().map(|w| {
                             let from = caller.to_string();
                             (w, from)
@@ -309,7 +311,9 @@ pub(crate) fn broadcast(
                 });
             }
         });
-        collected.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
+        collected
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     for (name, outcome) in results {
         match outcome {
@@ -424,7 +428,10 @@ mod tests {
     fn a_snapshot_target_matching_its_fresh_record_is_not_stale() {
         let snapshot = worker("alpha", "", "");
         // Unchanged, and live->live status movement, both send.
-        assert_eq!(snapshot_stale_reason(&snapshot, Some(&snapshot.clone())), None);
+        assert_eq!(
+            snapshot_stale_reason(&snapshot, Some(&snapshot.clone())),
+            None
+        );
         let mut waiting = snapshot.clone();
         waiting.status = "waiting".into();
         assert_eq!(snapshot_stale_reason(&snapshot, Some(&waiting)), None);
@@ -460,7 +467,10 @@ mod tests {
             w.status = "done".into();
             w
         };
-        assert_eq!(snapshot_stale_reason(&snapshot, Some(&snapshot.clone())), None);
+        assert_eq!(
+            snapshot_stale_reason(&snapshot, Some(&snapshot.clone())),
+            None
+        );
     }
 
     #[test]
@@ -471,15 +481,16 @@ mod tests {
 
         let mut new_session = snapshot.clone();
         new_session.session = "mx-alpha-next".into();
-        let reason =
-            snapshot_stale_reason(&snapshot, Some(&new_session)).expect("new session");
-        assert!(reason.contains("session changed since snapshot"), "{reason}");
+        let reason = snapshot_stale_reason(&snapshot, Some(&new_session)).expect("new session");
+        assert!(
+            reason.contains("session changed since snapshot"),
+            "{reason}"
+        );
         assert!(reason.contains("mx-alpha-next"), "{reason}");
 
         let mut recreated = snapshot.clone();
         recreated.created += 1;
-        let reason =
-            snapshot_stale_reason(&snapshot, Some(&recreated)).expect("recreated record");
+        let reason = snapshot_stale_reason(&snapshot, Some(&recreated)).expect("recreated record");
         assert!(reason.contains("recreated since snapshot"), "{reason}");
 
         // Same second, same session, different token: a successor the

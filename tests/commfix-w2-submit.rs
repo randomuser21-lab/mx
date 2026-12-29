@@ -18,7 +18,12 @@ use std::path::{Path, PathBuf};
 
 /// The on-disk record for a `write_record` fixture (file stem is the name).
 fn fixture_record(p: &Project, name: &str) -> String {
-    fs::read_to_string(state_dir(&p.dir).join("workers").join(format!("{name}.json"))).unwrap()
+    fs::read_to_string(
+        state_dir(&p.dir)
+            .join("workers")
+            .join(format!("{name}.json")),
+    )
+    .unwrap()
 }
 
 /// Whether an on-disk record text carries `status`.
@@ -73,7 +78,9 @@ fn break_registry_lock(p: &Project) -> PathBuf {
 /// mx queues to `queuew-<hash>.status`, so a fixture would look unqueued.
 fn status_channel(p: &Project, record: &Path) -> PathBuf {
     let stem = record.file_stem().unwrap().to_str().unwrap();
-    state_dir(&p.dir).join("status").join(format!("{stem}.status"))
+    state_dir(&p.dir)
+        .join("status")
+        .join(format!("{stem}.status"))
 }
 
 /// A refused transition (`registry::record`: Direct writes may only move
@@ -117,7 +124,10 @@ fn submit_result_refused_transition_appends_no_outbox_line() {
             "--summary",
             "contradictory",
         ]);
-        assert!(!ok, "{name} ({status}) submit {flag} must be refused: {out}");
+        assert!(
+            !ok,
+            "{name} ({status}) submit {flag} must be refused: {out}"
+        );
         assert!(
             err.contains("status transition") && err.contains("refused"),
             "{name} refusal must name the transition: {err}"
@@ -175,13 +185,7 @@ fn submit_result_accepted_transition_is_unchanged() {
         "accepted submit did not persist the status"
     );
 
-    let (ok, _out, err) = p.run(&[
-        "worker",
-        "submit-result",
-        "reporter",
-        "--summary",
-        "again",
-    ]);
+    let (ok, _out, err) = p.run(&["worker", "submit-result", "reporter", "--summary", "again"]);
     assert!(ok, "done -> done identity resubmit must stay legal: {err}");
     let text = fs::read_to_string(&outbox).unwrap();
     assert_eq!(text.lines().count(), 2, "{text}");

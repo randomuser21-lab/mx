@@ -797,19 +797,35 @@ mod tests {
     /// bare `;` separators, same values.
     #[test]
     fn configure_session_argv_chains_the_ordinary_commands() {
-        let argv = Tmux::configure_session_argv(
-            "mx-w",
-            Some("hint"),
-            Some(("O", "work")),
-            true,
-        )
-        .expect("mx-w is a valid session name");
+        let argv = Tmux::configure_session_argv("mx-w", Some("hint"), Some(("O", "work")), true)
+            .expect("mx-w is a valid session name");
         let expected: Vec<String> = [
-            "set-option", "-t", "=mx-w:", "status-right", "hint", ";",
-            "set-option", "-t", "=mx-w:", "@mx_return", "work", ";",
-            "bind-key", "-T", "prefix", "--", "O", "run-shell",
-            "tmux switch-client -t =#{@mx_return}", ";",
-            "set-option", "-w", "-t", "=mx-w:", "extended-keys", "on",
+            "set-option",
+            "-t",
+            "=mx-w:",
+            "status-right",
+            "hint",
+            ";",
+            "set-option",
+            "-t",
+            "=mx-w:",
+            "@mx_return",
+            "work",
+            ";",
+            "bind-key",
+            "-T",
+            "prefix",
+            "--",
+            "O",
+            "run-shell",
+            "tmux switch-client -t =#{@mx_return}",
+            ";",
+            "set-option",
+            "-w",
+            "-t",
+            "=mx-w:",
+            "extended-keys",
+            "on",
         ]
         .iter()
         .map(ToString::to_string)
@@ -829,9 +845,24 @@ mod tests {
         let argv = Tmux::configure_session_argv("mx-w", Some(";"), Some((";", ";")), false)
             .expect("mx-w is a valid session name");
         let expected: Vec<String> = [
-            "set-option", "-t", "=mx-w:", "status-right", "\\;", ";",
-            "set-option", "-t", "=mx-w:", "@mx_return", "';'", ";",
-            "bind-key", "-T", "prefix", "--", "\\;", "run-shell",
+            "set-option",
+            "-t",
+            "=mx-w:",
+            "status-right",
+            "\\;",
+            ";",
+            "set-option",
+            "-t",
+            "=mx-w:",
+            "@mx_return",
+            "';'",
+            ";",
+            "bind-key",
+            "-T",
+            "prefix",
+            "--",
+            "\\;",
+            "run-shell",
             "tmux switch-client -t =#{@mx_return}",
         ]
         .iter()
@@ -855,7 +886,8 @@ mod tests {
         )
         .expect("mx-w is a valid session name");
         assert!(
-            argv.iter().any(|arg| arg == "  mx | prefix O returns to \\;"),
+            argv.iter()
+                .any(|arg| arg == "  mx | prefix O returns to \\;"),
             "{argv:?}"
         );
         assert!(

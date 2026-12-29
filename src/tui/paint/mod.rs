@@ -6,7 +6,12 @@
 //! [`overlays`], and the word-wrap helper in [`text`]. Everything the rest of
 //! the crate reaches through `paint::*` is re-exported here.
 
-use super::{Frame, App, NewAgentForm, FORM_MIN_SIZE, BG_DIM, YELLOW, FAINT, RED, ACCENT, BOLD, MUTED, FG, Field, GREEN, tree_rows_filtered, objective_count, TreeRow, SEL_BG, unread_for, tree_rows, build_tree_index, Screen, shown_indices, BG_BAR, RESET, log_scrollable, BG_TOAST, BG_BOX, BLUE, HELP_ROWS, help_window};
+use super::{
+    build_tree_index, help_window, log_scrollable, objective_count, shown_indices, tree_rows,
+    tree_rows_filtered, unread_for, App, Field, Frame, NewAgentForm, Screen, TreeRow, ACCENT,
+    BG_BAR, BG_BOX, BG_DIM, BG_TOAST, BLUE, BOLD, FAINT, FG, FORM_MIN_SIZE, GREEN, HELP_ROWS,
+    MUTED, RED, RESET, SEL_BG, YELLOW,
+};
 pub(super) use crate::util::{cluster_len, display_width, human_age, shorten_path};
 use std::fmt::Write as _;
 
@@ -20,8 +25,7 @@ pub(super) use self::text::wrap;
 /// Write `frame` to `out`, skipping every row identical to `prev`. An idle
 /// dashboard therefore writes nothing at all.
 pub(crate) fn paint(frame: &Frame, prev: Option<&Frame>, out: &mut String) {
-    let reshaped = prev
-        .is_none_or(|p| p.width != frame.width || p.height != frame.height);
+    let reshaped = prev.is_none_or(|p| p.width != frame.width || p.height != frame.height);
     for row in 0..frame.height {
         let text = frame.row(row);
         if !reshaped && prev.map(|p| p.row(row)) == Some(text) {
@@ -342,7 +346,9 @@ impl Line {
                 let end = if let Some(csi) = after.strip_prefix('[') {
                     let final_at = csi
                         .find(|c: char| ('\x40'..='\x7e').contains(&c))
-                        .map_or(csi.len(), |i| i + csi[i..].chars().next().map_or(1, char::len_utf8));
+                        .map_or(csi.len(), |i| {
+                            i + csi[i..].chars().next().map_or(1, char::len_utf8)
+                        });
                     2 + final_at
                 } else {
                     1 + after.chars().next().map_or(0, char::len_utf8)

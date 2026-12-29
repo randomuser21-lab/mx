@@ -166,15 +166,19 @@ impl Cursor {
     /// by policy, so dropping the cursor file there let a same-name successor
     /// replay the predecessor's result lines: the cursor is moved to the EOF
     /// instead, and only dropped when there is no outbox to seed past.
-    pub(crate) fn forget_incarnation_at(
-        root: &Path,
-        name: &str,
-        dir: &Path,
-    ) -> Result<(), String> {
+    pub(crate) fn forget_incarnation_at(root: &Path, name: &str, dir: &Path) -> Result<(), String> {
         match super::path::outbox_eof_at(name, dir)? {
             Some((byte_offset, last_line)) => {
                 let generation = outbox_generation_at(name, dir);
-                Self::seed_cursors(root, name, Cursor { byte_offset, last_line }, generation)
+                Self::seed_cursors(
+                    root,
+                    name,
+                    Cursor {
+                        byte_offset,
+                        last_line,
+                    },
+                    generation,
+                )
             }
             None => remove_cursor(root, name),
         }
@@ -188,7 +192,15 @@ impl Cursor {
         let result = match bound {
             Ok(Some((byte_offset, last_line))) => {
                 let generation = outbox_generation_at(name, dir);
-                Self::seed_cursors(root, name, Cursor { byte_offset, last_line }, generation)
+                Self::seed_cursors(
+                    root,
+                    name,
+                    Cursor {
+                        byte_offset,
+                        last_line,
+                    },
+                    generation,
+                )
             }
             Ok(None) => remove_cursor(root, name),
             Err(e) => {

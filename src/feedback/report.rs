@@ -21,31 +21,31 @@ pub(crate) fn append(path: &Path, entry: &Entry) -> Result<(), String> {
     // concurrent appender keeps writing to the inode that just became `.1`,
     // and `read` never looks there again.
     super::with_box_lock(path, || {
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() >= MAX_BYTES {
-            let rotated = path.with_extension("jsonl.1");
-            let _ = std::fs::remove_file(&rotated);
-            let _ = std::fs::rename(path, &rotated);
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() >= MAX_BYTES {
+                let rotated = path.with_extension("jsonl.1");
+                let _ = std::fs::remove_file(&rotated);
+                let _ = std::fs::rename(path, &rotated);
+            }
         }
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| {
-            format!(
-                "cannot open {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })?;
-    file.write_all(format!("{}\n", entry.to_json_line()).as_bytes())
-        .map_err(|e| {
-            format!(
-                "cannot write {}: {}",
-                display_safe(&path.display().to_string(), false),
-                display_safe(&e.to_string(), false)
-            )
-        })
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| {
+                format!(
+                    "cannot open {}: {}",
+                    display_safe(&path.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                )
+            })?;
+        file.write_all(format!("{}\n", entry.to_json_line()).as_bytes())
+            .map_err(|e| {
+                format!(
+                    "cannot write {}: {}",
+                    display_safe(&path.display().to_string(), false),
+                    display_safe(&e.to_string(), false)
+                )
+            })
     })
 }

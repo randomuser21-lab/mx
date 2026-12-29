@@ -609,10 +609,16 @@ fn list_is_project_wide_where_children_is_scoped() {
     let (ok, out, _err) = p.run_env(&["worker", "children", "alpha"], &[("MX_AGENT", "alpha")]);
     assert!(ok);
     assert!(out.contains("alpha-kid"), "{out}");
-    assert!(!out.contains("beta-kid"), "children escaped the subtree: {out}");
+    assert!(
+        !out.contains("beta-kid"),
+        "children escaped the subtree: {out}"
+    );
 
     // ...and refuses to name another branch at all.
     let (ok, _out, err) = p.run_env(&["worker", "children", "beta"], &[("MX_AGENT", "alpha")]);
     assert!(!ok, "children answered for a foreign branch");
-    assert!(err.contains("subtree") || err.contains("out of range"), "{err}");
+    assert!(
+        err.contains("subtree") || err.contains("out of range"),
+        "{err}"
+    );
 }

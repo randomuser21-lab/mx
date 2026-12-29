@@ -328,7 +328,10 @@ fn paste_into_the_new_worker_form_fields() {
     if let Screen::New(form) = &app.screen {
         assert_eq!(form.name.text, "agent-1 -x");
         assert_eq!(form.task.text, "line1\nline2");
-        assert_eq!(form.harness_idx, NewAgentForm::new(&Config::default()).harness_idx);
+        assert_eq!(
+            form.harness_idx,
+            NewAgentForm::new(&Config::default()).harness_idx
+        );
     } else {
         panic!("form must stay open");
     }

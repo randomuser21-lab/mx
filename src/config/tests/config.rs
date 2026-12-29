@@ -32,7 +32,11 @@ fn unknown_placeholders_are_rejected_at_normalize() {
         ("model_args", 5),
     ] {
         let mut cfg = Config::default();
-        let h = cfg.harnesses.iter_mut().find(|h| h.name == "claude").unwrap();
+        let h = cfg
+            .harnesses
+            .iter_mut()
+            .find(|h| h.name == "claude")
+            .unwrap();
         match break_it {
             0 => h.prompt = "{hom}".to_string(),
             1 => h.command = "{hom}/bin/claude".to_string(),
@@ -55,7 +59,11 @@ fn unknown_placeholders_are_rejected_at_normalize() {
 #[test]
 fn known_placeholders_pass_normalize() {
     let mut cfg = Config::default();
-    let h = cfg.harnesses.iter_mut().find(|h| h.name == "claude").unwrap();
+    let h = cfg
+        .harnesses
+        .iter_mut()
+        .find(|h| h.name == "claude")
+        .unwrap();
     h.command = "{home}/bin/claude".to_string();
     h.args = vec!["{name}".to_string(), "{dir}".to_string()];
     h.prompt = "{task} {objective_text} {objective} {session} {orchestrator} {parent} {root} {runtime} {uid}".to_string();
@@ -67,7 +75,11 @@ fn known_placeholders_pass_normalize() {
     // Non-identifier brace text is literal, not a placeholder attempt:
     // `{{task}}` (used by test fixtures) and JSON-ish text stay allowed.
     let mut cfg = Config::default();
-    let h = cfg.harnesses.iter_mut().find(|h| h.name == "claude").unwrap();
+    let h = cfg
+        .harnesses
+        .iter_mut()
+        .find(|h| h.name == "claude")
+        .unwrap();
     h.prompt = "{{task}} {\"a\": 1}".to_string();
     cfg.normalize().unwrap();
 }
@@ -151,10 +163,7 @@ fn brief_and_instructions_name_the_cli_verbs() {
     // The brief is a pointer, so it names only the commands a worker cannot
     // work without: how to look mx up, and how to report back.
     for command in ["mx worker submit-result", "mx worker inbox"] {
-        assert!(
-            brief_text.contains(command),
-            "{command} missing from brief"
-        );
+        assert!(brief_text.contains(command), "{command} missing from brief");
     }
     // `mx worker spawn` belongs to the orchestrator's notes, not to a worker.
     assert!(!brief_text.contains("mx worker spawn"), "{brief_text}");

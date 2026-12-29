@@ -1,5 +1,4 @@
 #![warn(unfulfilled_lint_expectations)]
-
 // Shared helpers every crate imports through `use common::*`; the ones a
 // given crate does not exercise would read as dead in that crate alone.
 #![expect(dead_code)]
@@ -567,7 +566,6 @@ case $verb in
     ;;
 esac"#;
 
-
 /// Per-project state directory under the global store layout:
 /// `<project>/state-home/projects/<name>-<hash>` (same key derivation as
 /// `util::project_key`). Tests that write fixtures or read records use this.
@@ -583,10 +581,18 @@ pub(crate) fn state_dir_in(state_home: &Path, dir: &Path) -> PathBuf {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let name = abs.file_name().map_or_default(|n| n.to_string_lossy().to_string());
+    let name = abs
+        .file_name()
+        .map_or_default(|n| n.to_string_lossy().to_string());
     let slug: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
     let slug = slug.trim_matches('-').to_string();
     let key = if slug == "worker" || slug.is_empty() {
@@ -992,7 +998,10 @@ pub(crate) fn toml_escape_lit(s: &str) -> String {
 /// Write a worker record straight to disk. A record written by anything other
 /// than mx can hold any bytes in any field, so every string field is a
 /// candidate injection point.
-#[expect(clippy::too_many_arguments, reason = "mirrors the CLI argv the test drives")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the CLI argv the test drives"
+)]
 pub(crate) fn write_record(
     dir: &Path,
     file: &str,

@@ -1,4 +1,6 @@
-use super::{Pane, sweep_approvals, socket_ref, Health, set_health, maybe_retry_turn_failure, is_idle};
+use super::{
+    is_idle, maybe_retry_turn_failure, set_health, socket_ref, sweep_approvals, Health, Pane,
+};
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
@@ -6,7 +8,8 @@ use crate::util::display_safe;
 use std::path::Path;
 
 /// Per-socket pane liveness snapshot: socket -> (session, pane id) -> pane.
-type PaneSnapshot = std::collections::HashMap<String, std::collections::HashMap<(String, String), Pane>>;
+type PaneSnapshot =
+    std::collections::HashMap<String, std::collections::HashMap<(String, String), Pane>>;
 /// Full refresh result: warning and the pane snapshot.
 type RefreshFull = (Option<String>, PaneSnapshot);
 

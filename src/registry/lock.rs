@@ -3,8 +3,8 @@ use crate::util::{display_safe, ensure_dir, project_state_dir};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::ThreadId;
 
@@ -89,7 +89,8 @@ pub(super) fn sweep_temp_files(dir: &Path) {
         };
         // tail is `<pid>.<rand>`; the leading segment must be a real pid.
         if tail
-            .split_once('.').is_none_or(|(pid, _)| pid.parse::<u32>().is_err())
+            .split_once('.')
+            .is_none_or(|(pid, _)| pid.parse::<u32>().is_err())
         {
             continue;
         }
@@ -242,4 +243,3 @@ impl Drop for RegistryLock {
         }
     }
 }
-

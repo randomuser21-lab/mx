@@ -4,11 +4,11 @@
 
 use super::{unknown_option, write_json_array, ArgCursor};
 use crate::config::Config;
-use crate::worker::refresh_statuses;
 use crate::log;
 use crate::registry;
 use crate::util::{self, human_age, shorten_path};
 use crate::worker;
+use crate::worker::refresh_statuses;
 use std::io::Write;
 use std::path::Path;
 pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32, String> {

@@ -14,7 +14,7 @@
 use super::{Json, Worker};
 use crate::config::Config;
 use crate::util::{
-    O_NOFOLLOW, display_safe, ensure_dir, now_secs, outbox_path_into, project_state_dir,
+    display_safe, ensure_dir, now_secs, outbox_path_into, project_state_dir, O_NOFOLLOW,
 };
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -196,8 +196,7 @@ fn acquire_lock(root: &Path) -> Result<EventLock, String> {
         .write(true)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    crate::util::lock_file(&file)
-        .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    crate::util::lock_file(&file).map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
     Ok(EventLock { _file: file })
 }
 
@@ -282,9 +281,7 @@ pub(crate) fn record_transition(
         if last.is_some_and(|e| e.status == *worker.status) {
             return Ok(None);
         }
-        let effective_prev = last
-            .map(|e| e.status.as_str())
-            .unwrap_or(prev_status);
+        let effective_prev = last.map(|e| e.status.as_str()).unwrap_or(prev_status);
         let finished = crate::registry::is_finished_status(&worker.status);
         let kind = if finished {
             "worker.finished"
@@ -305,25 +302,11 @@ pub(crate) fn record_transition(
         };
         let seq = max_seq.saturating_add(1);
         let ts = now_secs();
-        let line = render_event(
-            seq,
-            ts,
-            kind,
-            worker,
-            effective_prev,
-            exit_code,
-            &report,
-        );
+        let line = render_event(seq, ts, kind, worker, effective_prev, exit_code, &report);
         append_event(root, &line)?;
-        let fire = kind == "worker.finished"
-            && !crate::registry::is_finished_status(effective_prev);
-        Ok(fire.then(|| {
-            (
-                kind.to_string(),
-                exit_code,
-                report.clone(),
-            )
-        }))
+        let fire =
+            kind == "worker.finished" && !crate::registry::is_finished_status(effective_prev);
+        Ok(fire.then(|| (kind.to_string(), exit_code, report.clone())))
     })();
     match result {
         Ok(Some((kind, exit_code, report))) => {

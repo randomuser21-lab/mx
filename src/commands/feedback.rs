@@ -5,9 +5,9 @@
 use super::caller::caller_name;
 use super::write_json_array;
 use super::{unknown_option, ArgCursor};
-use crate::vocabulary::help::FEEDBACK_HELP;
 use crate::registry;
 use crate::util::{self, shorten_path};
+use crate::vocabulary::help::FEEDBACK_HELP;
 use std::io::Write;
 use std::path::Path;
 
@@ -136,8 +136,8 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
                     // Not `--root`: that is a global option (the project root), stripped
                     // before dispatch, so a filter with that name never ran.
                     "--project" => {
-                        let value = cursor
-                            .flag_value("mx feedback list --project needs a directory")?;
+                        let value =
+                            cursor.flag_value("mx feedback list --project needs a directory")?;
                         project = Some(value.clone());
                     }
                     other => {
@@ -257,8 +257,7 @@ fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
                 );
             }
             "--project" => {
-                let value = cursor
-                    .flag_value("mx feedback prune --project needs a directory")?;
+                let value = cursor.flag_value("mx feedback prune --project needs a directory")?;
                 project = Some(value.clone());
             }
             "--dry-run" => {
@@ -294,9 +293,7 @@ fn cmd_feedback_prune(tail: &[String]) -> Result<i32, String> {
     // report survives when it fails either one.
     let doomed = |entry: &crate::feedback::Entry| {
         before.is_none_or(|limit| entry.ts < limit)
-            && worker
-                .as_deref()
-                .is_none_or(|name| entry.worker == name)
+            && worker.as_deref().is_none_or(|name| entry.worker == name)
             && project
                 .as_deref()
                 .is_none_or(|root| entry_root_matches(&entry.root, root))

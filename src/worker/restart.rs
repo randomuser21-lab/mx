@@ -1,4 +1,9 @@
-use super::{unknown_worker_error, tmux_for, spawn, SpawnRequest, is_terminal_status, combined_error, check_name, session_slug, session_name, resolve_working_dir, resolve_harness, resolve_lineage, resolve_objective, build_brief, build_envs, check_spawn_collisions, launch_vars, MachineVars};
+use super::{
+    build_brief, build_envs, check_name, check_spawn_collisions, combined_error,
+    is_terminal_status, launch_vars, resolve_harness, resolve_lineage, resolve_objective,
+    resolve_working_dir, session_name, session_slug, spawn, tmux_for, unknown_worker_error,
+    MachineVars, SpawnRequest,
+};
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
@@ -11,7 +16,12 @@ pub(crate) struct RestartOptions {
     pub model: Option<String>,
 }
 
-pub(crate) fn restart(root: &Path, cfg: &Config, name: &str, fresh: bool) -> Result<Worker, String> {
+pub(crate) fn restart(
+    root: &Path,
+    cfg: &Config,
+    name: &str,
+    fresh: bool,
+) -> Result<Worker, String> {
     let options = RestartOptions { fresh, model: None };
     restart_with(root, cfg, name, options)
 }
@@ -127,8 +137,16 @@ pub(crate) fn restart_with(
     drop(lock);
     // A restart is a NEW incarnation: `respawn_record` mints a fresh token
     // for it (only a restore/reattachment preserves the old one).
-    let result =
-        respawn_record(root, cfg, &target, &candidate, true, fresh, Some(&original), false);
+    let result = respawn_record(
+        root,
+        cfg,
+        &target,
+        &candidate,
+        true,
+        fresh,
+        Some(&original),
+        false,
+    );
     match result {
         Ok(worker) => Ok(worker),
         Err(e) => {
@@ -204,9 +222,7 @@ fn preflight_restart_launch(
     let request = SpawnRequest {
         name: candidate.name.to_string(),
         harness: harness.name.clone(),
-        task: if !fresh
-            && kind.continues_task(&harness.resume_args)
-        {
+        task: if !fresh && kind.continues_task(&harness.resume_args) {
             String::new()
         } else {
             candidate.task.to_string()
@@ -296,7 +312,10 @@ fn preflight_restart_launch(
 /// after a reboot passes `true` (the same worker reattaches, token and
 /// all). A legacy `old` with no token to preserve gets a minted one either
 /// way, via `build_record`.
-#[expect(clippy::too_many_arguments, reason = "the relaunch contract (record, resume/fresh, expected, preserve) is positional at both callers; a struct would only move the names")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the relaunch contract (record, resume/fresh, expected, preserve) is positional at both callers; a struct would only move the names"
+)]
 pub(crate) fn respawn_record(
     root: &Path,
     cfg: &Config,
@@ -369,10 +388,7 @@ pub(crate) fn respawn_record(
             // The typed harnesses are handled after the session starts: they
             // keep the task in the record for the dashboard but nothing is
             // typed again.
-            task: if resume
-                && !fresh
-                && kind.continues_task(&harness.resume_args)
-            {
+            task: if resume && !fresh && kind.continues_task(&harness.resume_args) {
                 String::new()
             } else {
                 old.task.to_string()
@@ -519,12 +535,12 @@ pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String
             true,
         )
         .map(|w| {
-                format!(
-                    "{} ({})",
-                    display_safe(&w.name, false),
-                    display_safe(&w.session, false)
-                )
-            });
+            format!(
+                "{} ({})",
+                display_safe(&w.name, false),
+                display_safe(&w.session, false)
+            )
+        });
         out.push(Restored {
             name: current.name.to_string(),
             result,

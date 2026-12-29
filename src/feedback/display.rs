@@ -1,15 +1,16 @@
 //! The human-readable rendering of one report.
 
-use std::fmt::Write as _;
 use super::Entry;
 use crate::util::display_safe;
+use std::fmt::Write as _;
 
 impl Entry {
     /// Human-readable block. `display_safe(..., true)` keeps the line breaks of
     /// the report but strips the escape sequences an agent may have pasted.
     pub(crate) fn display(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, 
+        let _ = writeln!(
+            out,
             "{}  worker={}  parent={}  project={}  session={}  harness={}",
             crate::log::iso8601(self.ts),
             display_safe(&self.worker, false),

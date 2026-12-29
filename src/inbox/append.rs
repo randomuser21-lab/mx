@@ -21,7 +21,6 @@ use std::path::{Path, PathBuf};
 
 use super::path::outbox_path;
 
-
 /// Append one line to a worker's outbox, creating the directory the worker
 /// writes so a fresh worker can report without a harness running.
 ///

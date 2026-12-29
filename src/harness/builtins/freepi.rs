@@ -45,8 +45,6 @@ pub(crate) static BUILTIN: Builtin = Builtin {
 struct Driver;
 
 impl HarnessDriver for Driver {
-
-
     fn task_delivery(&self) -> TaskDelivery {
         // free-pi's own argv parser treats anything but its documented flags as
         // an unknown argument and exits, so Pi's positional prompt (and

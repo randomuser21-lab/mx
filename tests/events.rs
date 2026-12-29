@@ -81,13 +81,7 @@ fn finished_event_and_hook_fire_once_with_report_and_env() {
     let hook_log = add_finish_hook(&p);
     spawn_one(&p, "alpha");
 
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "submit-result",
-        "alpha",
-        "--summary",
-        "all good",
-    ]);
+    let (ok, _, err) = p.run(&["worker", "submit-result", "alpha", "--summary", "all good"]);
     assert!(ok, "{err}");
 
     let hook = wait_for_hook(&hook_log);
@@ -172,24 +166,18 @@ fn watch_since_replays_events_from_an_earlier_cursor() {
     let p = Project::new("events-watch-since");
     write_config(&p.dir);
     spawn_one(&p, "gamma");
-    let (ok, _, err) = p.run(&[
-        "worker",
-        "submit-result",
-        "gamma",
-        "--summary",
-        "ready",
-    ]);
+    let (ok, _, err) = p.run(&["worker", "submit-result", "gamma", "--summary", "ready"]);
     assert!(ok, "{err}");
 
-    let mut child = spawn_watch_child(
-        &p,
-        &["worker", "watch", "--all", "--json", "--since", "0"],
-    );
+    let mut child = spawn_watch_child(&p, &["worker", "watch", "--all", "--json", "--since", "0"]);
     let stdout = child.stdout.take().expect("piped stdout");
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         use std::io::BufRead as _;
-        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
             if tx.send(line).is_err() {
                 break;
             }

@@ -246,7 +246,11 @@ mod tests {
         fs::write(&host, "host secret").unwrap();
         std::os::unix::fs::symlink(&host, dir(&root).join("evil.md")).unwrap();
         let listed: Vec<String> = list(&root).into_iter().map(|(slug, _)| slug).collect();
-        assert_eq!(listed, vec!["real".to_string()], "a symlink is not an objective");
+        assert_eq!(
+            listed,
+            vec!["real".to_string()],
+            "a symlink is not an objective"
+        );
     }
 
     #[test]
@@ -322,10 +326,7 @@ mod tests {
         let big = "y".repeat(MAX_OBJECTIVE_BYTES + 1);
         assert!(write(&root, "plan", &big).is_err());
         // A destructive refusal would be worse than the truncation it replaces.
-        assert_eq!(
-            read(&root, "plan").unwrap(),
-            "the goal the team agreed on"
-        );
+        assert_eq!(read(&root, "plan").unwrap(), "the goal the team agreed on");
         assert_eq!(
             fs::metadata(path(&root, "plan")).unwrap().len(),
             "the goal the team agreed on".len() as u64

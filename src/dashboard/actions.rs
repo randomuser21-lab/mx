@@ -266,7 +266,10 @@ impl ActionJobs {
         run: impl FnOnce() -> LifecycleOutcome + Send + 'static,
     ) -> bool {
         let Some(tx) = self.lifecycle_tx.as_ref() else {
-            app.toast = Some((format!("busy: {label} not started (action worker stopped)"), now_secs()));
+            app.toast = Some((
+                format!("busy: {label} not started (action worker stopped)"),
+                now_secs(),
+            ));
             return false;
         };
         let job = LifecycleJob { run: Box::new(run) };
@@ -311,7 +314,10 @@ impl ActionJobs {
                 true
             }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                log::error("dashboard input", "input queue full; dropping buffered keys");
+                log::error(
+                    "dashboard input",
+                    "input queue full; dropping buffered keys",
+                );
                 app.toast = Some(("input: queue full".to_string(), now_secs()));
                 app.input = false;
                 false
@@ -408,7 +414,8 @@ impl ActionJobs {
                     // newer job's busy toast — enqueued after this one —
                     // from being erased by an older completion; the
                     // re-stamp below restores it if it was cleared.
-                    if matches!(&app.toast, Some((text, _)) if self.busy_toast.as_ref() == Some(text)) {
+                    if matches!(&app.toast, Some((text, _)) if self.busy_toast.as_ref() == Some(text))
+                    {
                         app.toast = None;
                     }
                     replaced |= apply_lifecycle(app, outcome);
@@ -444,7 +451,10 @@ impl ActionJobs {
 /// spawn degrades to a stopped worker (actions refuse with a toast)
 /// rather than panicking the dashboard. The handle is dropped: the
 /// thread is detached and ends when its job channel closes.
-fn spawn_worker(name: &str, f: impl FnOnce() + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
+fn spawn_worker(
+    name: &str,
+    f: impl FnOnce() + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
     match std::thread::Builder::new().name(name.to_string()).spawn(f) {
         Ok(handle) => Some(handle),
         Err(e) => {
@@ -503,8 +513,7 @@ fn input_loop(rx: Receiver<InputJob>, tx: Sender<Completion>) {
 /// When the selected worker is gone the index is left for
 /// `rebuild_tree_cache`'s snap/clamp to settle.
 fn replace_workers(app: &mut App, list: Vec<Worker>) {
-    let selected_name: Option<Box<str>> =
-        app.workers.get(app.selected).map(|w| w.name.clone());
+    let selected_name: Option<Box<str>> = app.workers.get(app.selected).map(|w| w.name.clone());
     app.workers = list;
     if let Some(name) = selected_name.as_deref() {
         if let Some(pos) = app.workers.iter().position(|w| &*w.name == name) {
@@ -701,7 +710,8 @@ fn handle_action(
                 .find(|w| w.session.as_ref() == session.as_str())
                 .cloned();
             let target = worker
-                .as_ref().map_or_else(|| tmux.clone(), crate::worker::tmux_for);
+                .as_ref()
+                .map_or_else(|| tmux.clone(), crate::worker::tmux_for);
             // The preview is gone: attaching is now the moment a worker counts
             // as read, so its unread badge clears here (keyed by record name,
             // which is what the feed and `seen` use).
@@ -770,8 +780,10 @@ fn handle_action(
                 pending: app.cfg.general.default_approve,
                 approve_timeout_secs: 0,
             };
-            jobs.enqueue_lifecycle(app, &format!("spawning {name}"), move || {
-                match worker::spawn(&job_root, &job_cfg, &job_tmux, &request) {
+            jobs.enqueue_lifecycle(
+                app,
+                &format!("spawning {name}"),
+                move || match worker::spawn(&job_root, &job_cfg, &job_tmux, &request) {
                     Ok(spawned) => {
                         let warnings = spawned.warnings;
                         let list = Some(match registry::list(&job_root) {
@@ -795,8 +807,8 @@ fn handle_action(
                             list: None,
                         }
                     }
-                }
-            });
+                },
+            );
             ActionFlow::Continue
         }
         Action::Restart(name) => {
@@ -1116,7 +1128,10 @@ mod tests {
         let action = tui::handle_key(&mut app, Key::Char('j'));
         assert!(action.is_none(), "navigation key is handled in-memory");
         assert_eq!(app.selected, 1, "selection moved during the slow action");
-        assert_eq!(jobs.lifecycle_outstanding, 1, "job still gated after the key");
+        assert_eq!(
+            jobs.lifecycle_outstanding, 1,
+            "job still gated after the key"
+        );
 
         release_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1230,7 +1245,10 @@ mod tests {
             .unwrap();
         let polled = jobs.poll(&mut app);
         assert!(polled.replaced && polled.dirty);
-        assert!(matches!(app.screen, Screen::Browse), "form dismissed on success");
+        assert!(
+            matches!(app.screen, Screen::Browse),
+            "form dismissed on success"
+        );
         assert_eq!(app.selected, 1, "new worker selected by name");
         assert_eq!(app.workers.len(), 2);
         assert_eq!(
@@ -1344,7 +1362,10 @@ mod tests {
         // Reordered same-length replacement: child first, now a root.
         let replaced = apply_plain_list(&mut app, Ok(vec![reparented, worker_named("root")]));
         assert!(replaced);
-        assert_eq!(app.selected, 0, "selection followed `child` to its new index");
+        assert_eq!(
+            app.selected, 0,
+            "selection followed `child` to its new index"
+        );
         assert_eq!(&*app.workers[app.selected].name, "child");
         let rows = tui::tree_rows(&app.tree, 0..2);
         assert_eq!(rows[0].depth, 0, "guides rebuilt for the reparented list");
@@ -1352,6 +1373,10 @@ mod tests {
             app.tree.is_valid_for(&app.workers),
             "cache rebuilt for the replacement generation"
         );
-        assert_eq!(tui::objective_count(&app), 1, "objective count rebuilt, not stale");
+        assert_eq!(
+            tui::objective_count(&app),
+            1,
+            "objective count rebuilt, not stale"
+        );
     }
 }

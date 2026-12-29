@@ -1,12 +1,12 @@
 use super::lock::{lock, workers_dir};
 use super::record::{can_transition, TransitionVia, Worker, SETTABLE_STATUSES};
 use super::record_io::read_worker;
-use crate::util::{file_stem, file_stem_into};
 use super::write::to_json;
 use crate::util::{
     atomic_write_durable, display_safe, ensure_dir, now_secs, project_state_dir, random_id,
     O_NOFOLLOW,
 };
+use crate::util::{file_stem, file_stem_into};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -117,7 +117,12 @@ fn is_claim_staging(file_name: &str) -> bool {
 /// pass: the rename is the atomic take, so a report written afterwards —
 /// through any protocol — lands on a fresh channel file and survives for
 /// the next pass instead of being unlinked unread.
-fn claim_channel(source: &Path, channel: &Path, stem: String, reclaimed: bool) -> Option<ClaimedChannel> {
+fn claim_channel(
+    source: &Path,
+    channel: &Path,
+    stem: String,
+    reclaimed: bool,
+) -> Option<ClaimedChannel> {
     let seq = CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging = channel.with_file_name(format!(
         ".{}.claiming-{}-{}-{}",
@@ -177,7 +182,6 @@ fn warn_invalid_report(claimed: &ClaimedChannel, why: &str) {
     );
 }
 
-
 /// Merge the pending status channels into an already-loaded worker list and
 /// persist the ones that changed. A worker that cannot write its own
 /// record, so they report through `<root>/.mx/status/<stem>.status`
@@ -205,7 +209,11 @@ fn warn_invalid_report(claimed: &ClaimedChannel, why: &str) {
 /// (`mx worker list --objective`, a partial listing) would otherwise delete every
 /// other worker's pending report. An incomplete list still *applies* what it
 /// can match and leaves the rest on disk for the pass that reads them.
-pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], complete: bool) -> usize {
+pub(crate) fn merge_status_channels_into(
+    root: &Path,
+    workers: &mut [Worker],
+    complete: bool,
+) -> usize {
     let dir = project_state_dir(root).join("status");
     // Crashed writers' `atomic_write` temps (`<stem>.tmp.<pid>.<rand>`) are
     // swept by the one rule `ensure_state` uses for the record directories,
@@ -294,10 +302,7 @@ pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], co
                     // than judging a file we never read invalid.
                     put_back(&claimed);
                 } else {
-                    warn_invalid_report(
-                        &claimed,
-                        &format!("not a readable regular file ({e})"),
-                    );
+                    warn_invalid_report(&claimed, &format!("not a readable regular file ({e})"));
                     let _ = fs::remove_file(&claimed.staging);
                 }
                 continue;
@@ -417,7 +422,9 @@ pub(crate) fn merge_status_channels_into(root: &Path, workers: &mut [Worker], co
                             .iter()
                             .find(|(n, _)| n == &*w.name)
                             .map(|(_, p)| p.clone())
-                    }) { record_path } else {
+                    }) {
+                        record_path
+                    } else {
                         // A missing listing is a read error, not proof the
                         // record is gone: keep the channel for the next
                         // pass. Otherwise the record is gone (a concurrent

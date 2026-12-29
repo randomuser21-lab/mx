@@ -65,7 +65,6 @@ pub(crate) trait HarnessDriver: Sync {
         Ok(SpawnPlan::default())
     }
 
-
     /// How the spawn hands the task over. The default is the task as an
     /// argument; a driver overrides it for a harness with no prompt argument.
     fn task_delivery(&self) -> TaskDelivery {

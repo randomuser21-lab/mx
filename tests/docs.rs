@@ -70,7 +70,10 @@ fn a_wrong_topic_is_refused_with_the_list() {
     let (ok, out, err) = p.run(&["docs", "nope"]);
     assert!(!ok);
     assert!(err.contains("no doc topic `nope`"), "{err}");
-    assert!(err.contains("architecture"), "the list is the answer: {err}");
+    assert!(
+        err.contains("architecture"),
+        "the list is the answer: {err}"
+    );
     assert!(out.is_empty(), "{out}");
 
     let (ok, _, err) = p.run(&["docs", "agents", "extra"]);

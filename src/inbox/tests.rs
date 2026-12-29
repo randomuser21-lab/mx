@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use super::base64::{base64_decode, base64_encode};
 use super::cursor::{
     cursor_path, load_cursor, save_cursor, save_cursor_after_generation_reset,
@@ -8,6 +7,7 @@ use super::read::CHANNEL_READ_CAP;
 use super::*;
 use crate::registry::Worker;
 use crate::worker::Health;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -115,7 +115,11 @@ fn pending_for_reader_named(root: &Path, worker: &Worker, reader: &str) -> Pendi
     .unwrap()
 }
 fn texts(outcome: &Outcome) -> Vec<&str> {
-    outcome.lines.iter().map(|line| line.text.as_str()).collect()
+    outcome
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect()
 }
 #[test]
 fn complete_lines_advance_the_cursor_and_partial_lines_wait() {
@@ -456,11 +460,7 @@ fn an_oversized_cursor_file_falls_back_cleanly() {
     let w = worker(&root, "w");
     append(&w, "{\"n\":1}\n{\"n\":2}\n");
     let cursor_file = cursor_path(&root, "w");
-    fs::write(
-        &cursor_file,
-        "x".repeat(MAX_CURSOR_FILE_BYTES as usize + 1),
-    )
-    .unwrap();
+    fs::write(&cursor_file, "x".repeat(MAX_CURSOR_FILE_BYTES as usize + 1)).unwrap();
     // Direct load: default cursor plus a warning, without parsing the
     // huge text into memory.
     let (cursor, warning) = load_cursor(&cursor_file, "inbox");
@@ -473,10 +473,7 @@ fn an_oversized_cursor_file_falls_back_cleanly() {
     let outcome = read_now(&root, &w);
     assert_eq!(outcome.lines.len(), 2);
     assert!(
-        outcome
-            .warnings
-            .iter()
-            .any(|w| w.contains("too large")),
+        outcome.warnings.iter().any(|w| w.contains("too large")),
         "{:?}",
         outcome.warnings
     );
@@ -499,11 +496,7 @@ fn a_symlinked_cursor_file_is_refused() {
     let target = root.join("elsewhere.cursor");
     // A perfectly valid cursor behind a symlink: following it would
     // parse, so the refusal proves the regular-file check runs first.
-    fs::write(
-        &target,
-        "{\n  \"byte_offset\": 8,\n  \"last_line\": 1\n}\n",
-    )
-    .unwrap();
+    fs::write(&target, "{\n  \"byte_offset\": 8,\n  \"last_line\": 1\n}\n").unwrap();
     std::os::unix::fs::symlink(&target, &cursor_file).unwrap();
     let (cursor, warning) = load_cursor(&cursor_file, "inbox");
     assert_eq!(cursor, Cursor::default());
@@ -517,7 +510,10 @@ fn base64_refuses_non_canonical_input() {
     // The decoder used to skip every `=` and every ASCII space, so `Q=Q`, `Q` and
     // `=` alone all "decoded" (to bytes, or to nothing at all) and a truncated
     // cursor was reported as "not JSON" instead of "not base64".
-    assert!(base64_decode("QQ").is_ok(), "unpadded canonical base64 stays legal");
+    assert!(
+        base64_decode("QQ").is_ok(),
+        "unpadded canonical base64 stays legal"
+    );
     assert!(base64_decode("QQ==").is_ok());
     for bad in ["Q=Q", "=", "Q", "QQQ===", "QQQQ==", "QQ= ", "Q Q"] {
         assert!(
@@ -591,8 +587,16 @@ fn reads_without_a_persisted_cursor_between_them_both_deliver() {
     assert_eq!(first.lines.len(), 2);
     assert_eq!(second.lines.len(), 2, "the same lines are delivered twice");
     assert_eq!(
-        first.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>(),
-        second.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+        first
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>(),
+        second
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
     );
     // A peek never moved the stored cursor, so a consuming read still
     // delivers the lines once, and only then is the cursor advanced.
@@ -787,7 +791,8 @@ fn append_refuses_a_dangling_symlink_and_creates_nothing() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
     // A `create(true)` open would follow the dangling link and create the
     // target; `create_new`/`O_NOFOLLOW` must refuse and create nothing.
-    let err = append_line_path(&link, "{}").expect_err("a dangling symlink must not be appended to");
+    let err =
+        append_line_path(&link, "{}").expect_err("a dangling symlink must not be appended to");
     assert!(err.contains("not a regular file"), "{err}");
     assert!(!target.exists(), "the link target must not be created");
 }
@@ -800,10 +805,7 @@ fn append_creates_a_channel_then_appends_to_the_existing_file() {
     // second append reopens the existing regular file (`O_NOFOLLOW` path).
     append_line_path(&path, "{\"n\":1}").unwrap();
     append_line_path(&path, "{\"n\":2}").unwrap();
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        "{\"n\":1}\n{\"n\":2}\n"
-    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{\"n\":1}\n{\"n\":2}\n");
 }
 
 /// The legacy reader is the historical per-worker cursor file; a named
@@ -855,8 +857,14 @@ fn two_named_readers_each_receive_every_line_independently() {
     assert!(read_for_reader_named(&root, &w, "alice").lines.is_empty());
     assert!(read_for_reader_named(&root, &w, "bob").lines.is_empty());
     append(&w, "{\"n\":4}\n");
-    assert_eq!(texts(&read_for_reader_named(&root, &w, "alice")), vec!["{\"n\":4}"]);
-    assert_eq!(texts(&read_for_reader_named(&root, &w, "bob")), vec!["{\"n\":4}"]);
+    assert_eq!(
+        texts(&read_for_reader_named(&root, &w, "alice")),
+        vec!["{\"n\":4}"]
+    );
+    assert_eq!(
+        texts(&read_for_reader_named(&root, &w, "bob")),
+        vec!["{\"n\":4}"]
+    );
     // The legacy default reader kept its own historical cursor and has
     // therefore seen nothing yet.
     assert_eq!(read_now(&root, &w).lines.len(), 4);
@@ -904,7 +912,10 @@ fn concurrent_reads_by_the_same_reader_deliver_each_line_once() {
 fn concurrent_reads_by_two_readers_each_receive_every_line() {
     let root = project("per-reader-concurrent-two");
     let w = worker(&root, "w");
-    append(&w, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n{\"n\":4}\n{\"n\":5}\n");
+    append(
+        &w,
+        "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n{\"n\":4}\n{\"n\":5}\n",
+    );
     let outcomes: Vec<Outcome> = std::thread::scope(|scope| {
         let handles: Vec<_> = ["alice", "bob"]
             .into_iter()
@@ -923,7 +934,13 @@ fn concurrent_reads_by_two_readers_each_receive_every_line() {
     for outcome in &outcomes {
         assert_eq!(
             texts(outcome),
-            vec!["{\"n\":1}", "{\"n\":2}", "{\"n\":3}", "{\"n\":4}", "{\"n\":5}"]
+            vec![
+                "{\"n\":1}",
+                "{\"n\":2}",
+                "{\"n\":3}",
+                "{\"n\":4}",
+                "{\"n\":5}"
+            ]
         );
     }
 }
@@ -975,7 +992,10 @@ fn a_pending_read_saves_nothing_until_commit_and_replays_when_abandoned() {
         assert_eq!(peek.outcome.lines.len(), 1);
         peek.commit().unwrap();
     }
-    assert_eq!(texts(&read_for_reader_named(&root, &w, "alice")), vec!["{\"n\":4}"]);
+    assert_eq!(
+        texts(&read_for_reader_named(&root, &w, "alice")),
+        vec!["{\"n\":4}"]
+    );
 }
 
 /// Rotation between two reads of the same reader: the fresh file grows
@@ -997,19 +1017,32 @@ fn rotation_between_reads_drains_the_rotated_tail_then_the_fresh_file() {
     assert!(!outbox_path(&w).exists());
     let mut rotated = outbox_path(&w).as_os_str().to_owned();
     rotated.push(".1");
-    assert!(Path::new(&rotated).is_file(), "the rotated generation survives as .1");
+    assert!(
+        Path::new(&rotated).is_file(),
+        "the rotated generation survives as .1"
+    );
     // Three fresh lines (24 bytes) grow the new file past alice's stored
     // offset (16 bytes) before she reads again.
     append(&w, "{\"f\":1}\n{\"f\":2}\n{\"f\":3}\n");
     let second = read_for_reader_named(&root, &w, "alice");
     assert_eq!(
         texts(&second),
-        vec!["{\"n\":3}", "{\"n\":4}", "{\"f\":1}", "{\"f\":2}", "{\"f\":3}"],
+        vec![
+            "{\"n\":3}",
+            "{\"n\":4}",
+            "{\"f\":1}",
+            "{\"f\":2}",
+            "{\"f\":3}"
+        ],
         "{:?}",
         second.warnings
     );
     assert_eq!(
-        second.lines.iter().map(|line| line.number).collect::<Vec<_>>(),
+        second
+            .lines
+            .iter()
+            .map(|line| line.number)
+            .collect::<Vec<_>>(),
         vec![3, 4, 1, 2, 3],
         "the .1 tail keeps its generation's numbers; the fresh file restarts"
     );
@@ -1088,12 +1121,19 @@ fn remove_cursor_removes_every_reader_cursor_and_lock() {
         cursor_path_for_reader(&root, "w", &ReaderKey::resolved(Some("bob"))),
     ];
     for file in &files {
-        assert!(file.exists(), "{} must exist before removal", file.display());
+        assert!(
+            file.exists(),
+            "{} must exist before removal",
+            file.display()
+        );
     }
     super::cursor::remove_cursor(&root, "w").unwrap();
     for file in &files {
         assert!(!file.exists(), "{} must be removed", file.display());
-        assert!(!with_lock(file).exists(), "{} must be removed", with_lock(file).display());
+        assert!(
+            !with_lock(file).exists(),
+            "{} must be removed",
+            with_lock(file).display()
+        );
     }
 }
-

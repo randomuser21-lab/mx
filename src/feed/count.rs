@@ -127,7 +127,7 @@ pub(super) fn count(path: &Path, previous: Counted) -> (Counted, Cost) {
             // A signal is not a failure: fall through to the next read. Any
             // other error does drop this pass's delta -- the next pass rebuilds
             // it from the same `previous.bytes`, so nothing is lost for good.
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {},
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return (previous, cost),
         }
     }
@@ -199,7 +199,7 @@ fn recount(
                 lines += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
             }
             // A signal is not a failure: fall through to the next read.
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {},
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return (previous, cost),
         }
     }

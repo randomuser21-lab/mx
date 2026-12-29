@@ -1,4 +1,4 @@
-use super::{Spawned, SpawnRequest};
+use super::{SpawnRequest, Spawned};
 use std::path::PathBuf;
 
 /// Fields a `spawn-team` member may carry (`workers[i]` in the spec). The
@@ -32,10 +32,10 @@ fn check_unknown_fields<'a>(
         if allowed.contains(&key) {
             continue;
         }
-        let suggestion = crate::util::did_you_mean(key, allowed).map_or_else(
-            String::new,
-            |candidate| format!("; did you mean `{}`?", display(candidate)),
-        );
+        let suggestion = crate::util::did_you_mean(key, allowed)
+            .map_or_else(String::new, |candidate| {
+                format!("; did you mean `{}`?", display(candidate))
+            });
         return Err(format!(
             "unknown argument `{}` {context}{suggestion}",
             display(key)
@@ -403,14 +403,18 @@ mod tests {
     #[test]
     fn a_budget_of_the_wrong_type_is_refused_not_ignored() {
         let spec = |key: &str, value: crate::registry::Json| {
-            vec![("workers".to_string(), crate::registry::Json::Array(Vec::new()))]
-                .into_iter()
-                .chain(std::iter::once((key.to_string(), value)))
-                .collect::<Vec<_>>()
+            vec![(
+                "workers".to_string(),
+                crate::registry::Json::Array(Vec::new()),
+            )]
+            .into_iter()
+            .chain(std::iter::once((key.to_string(), value)))
+            .collect::<Vec<_>>()
         };
         for key in ["max_in_flight", "memory_budget_mb", "stream_timeout_secs"] {
-            let err = StreamBudget::from_json(&spec(key, crate::registry::Json::String("4".into())))
-                .expect_err("a string budget must be refused");
+            let err =
+                StreamBudget::from_json(&spec(key, crate::registry::Json::String("4".into())))
+                    .expect_err("a string budget must be refused");
             assert!(err.contains(key), "the error must name the field: {err}");
         }
         // A number is still read, and zero stays "unset" (a zero cap would

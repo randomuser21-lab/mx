@@ -55,8 +55,7 @@ pub(crate) fn subtree_from(all: &[Worker], ancestor: &str, depth: u64) -> Vec<Wo
             .collect();
     }
     let map = parent_map(all);
-    all
-        .iter()
+    all.iter()
         .filter(|w| within_mapped(&map, ancestor, &w.name, depth))
         .cloned()
         .collect()
