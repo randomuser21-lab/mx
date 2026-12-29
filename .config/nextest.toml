@@ -2,9 +2,9 @@
 #
 # The suite has two kinds of slow test: end-to-end ones that spawn the mx
 # binary (~800 fork+exec of a multi-MB debug build) and a handful of
-# deliberately timed ones (`worker wait` asserts a quiet period, the lock tests
-# hold a token). A hung wait with a 30 s timeout used to burn the job's whole
-# 30-minute budget, and a load-sensitive test failed the run with no retry.
+# deliberately timed ones (`worker wait` asserts a quiet period). A hung wait
+# with a 30 s timeout used to burn the job's whole 30-minute budget, and a
+# load-sensitive test failed the run with no retry.
 [profile.default]
 # A single test that takes longer than a minute is a bug or a hang, not a slow
 # machine: fail it so the report names it instead of the job timing out.
@@ -15,14 +15,23 @@ retries = 0
 fail-fast = false
 
 [[profile.default.overrides]]
-# The waits poll a real clock: `wait_idle_*` measures a six-second quiet period,
-# the `commfix-w3` trio races a mutating thread, and the lock tests hold a token
-# for a fixed ttl. Under -j oversubscription they can miss their bound by a
-# scheduling delay, never by a logic error.
-filter = "test(/wait|lock::|dashboard_repaint|repaint/)"
+# The tests that do something to a `wait` or a dashboard while it runs, after a
+# fixed sleep, or measure how long it took: a loaded runner can miss their
+# moment by a scheduling delay. They are named one by one, because a pattern
+# such as `wait` also retried tests with no clock in them. A new name goes here
+# with the same reason, never because a test fails now and then.
+filter = """
+binary(commfix-w3-wait)
+| binary(dashboard-repaint)
+| test(=wait_idle_waits_a_full_quiet_period_after_it_starts)
+| test(=wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn)
+| test(=wait_unblocks_when_a_pending_worker_is_denied)
+| test(=wait_unblocks_when_a_pending_worker_is_approved_and_finishes)
+| test(=tst02_wait_on_pending_blocks_until_mid_wait_approval)
+"""
 retries = 2
 
 [[profile.default.overrides]]
 # The dashboard repaint test needs `script`, `stty` and a writable pty.
-filter = "test(/dashboard_repaint|repaint/)"
+filter = "binary(dashboard-repaint)"
 slow-timeout = { period = "120s", terminate-after = 1 }
