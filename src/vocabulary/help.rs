@@ -656,6 +656,11 @@ sent, and an incarnation change is an error rather than a delivery to the
 successor pane. If the text is still parked in the composer after a
 re-submit, the send is reported as not confirmed delivered (it may still be
 sitting there) instead of as a success.
+
+A message to a worker that is done, error or paused reopens it as `running`: it
+can then submit a second result, and `mx worker wait` waits for that one. Only a
+report that lands while the message is being typed keeps its status. `mx worker
+broadcast` delivers to such a worker too, but never reopens it.
 ";
 
 pub(crate) const WORKER_CAPTURE_HELP: &str = r"mx worker capture — read a worker's terminal
@@ -776,7 +781,8 @@ and it adds the health clause only when the harness is not healthy, so a wedged
 worker (status still `running`) is distinguishable from a working one.
 
 This sets a status and nothing else: it is a plain state write for a human,
-the dashboard or the parent. A worker finishes with `mx worker submit-result`
+the dashboard or the parent. It cannot reopen a finished worker; `mx worker send`
+does. A worker finishes with `mx worker submit-result`
 instead, which records the status and appends one structured line to its
 outbox in one step; from inside a worker a self-write of `done` prints one
 hint saying so and still exits 0.
@@ -808,6 +814,10 @@ it with `mx worker inbox NAME`, whose cursor is per reader and at-least-once:
 a crash between delivery and commit replays a line for the same reader
 instead of losing it.
 
+A finished worker cannot finish again with another outcome until `mx worker
+send` or a restart reopens it. The result line is kept even then: the command
+says that the status did not change, and exits 1.
+
 A long write-up belongs in a file: pass its path with --artifact (repeatable) so the
 line stays a short record your parent can read in one go.
 
@@ -828,11 +838,12 @@ Options:
   --stdin              read --summary from standard input (multiline allowed)
 
 The line is JSON: {"kind":"result","ok":true,"status":"done","summary":...,
-"files":[...],"blocked":"","at":...[, "artifact":[...]]}, where at is the
-report time in epoch seconds. A newline in the summary or blocked text is
-folded to a space, so --stdin collapses line breaks;
+"files":[...],"blocked":"","at":...,"project":...,"incarnation":...,
+"artifact":[...]}, where at is the report time in epoch seconds, and project and
+incarnation say which run of which worker it is about. The summary and the
+blocked text keep their first 64 KiB each. A newline in either is folded to a
+space, so --stdin collapses line breaks;
 a newline inside an --artifact path is escaped, keeping the line single-line.
-`artifact` is absent unless --artifact was given.
 
 From inside a worker the name is optional: the resolved caller is used
 (pane tty first; MX_AGENT/MX_WORKER only for a process with no controlling
@@ -845,8 +856,7 @@ worker that cannot report can never settle, so a wait on it would block
 forever.
 
 Exit code: 0 when the recorded result is --ok (the default), 1 when it is
---fail/--error. The transition is gated before the append, so a refused
-submit leaves no orphan outbox line; otherwise the line is written first
+--fail/--error, or when the record refused the status. The line is written first
 either way, and the status is affirmed only once the persisted record
 carries it (a channel-queued report is printed as "queued"). The exit
 code reports the task outcome, so a caller branching on $? never reads a
@@ -926,7 +936,9 @@ tick refreshes statuses from tmux too, so a harness that exits without calling
 `mx worker submit-result` still produces a `worker.finished` event (from the
 synthetic `exited` state). Events are appended to `events.jsonl` in the
 project state directory (`mx config` prints that directory); the stream tails
-that file, so events are not lost between watchers.
+that file, so events are not lost between watchers. The file rotates at 4 MiB to
+`events.jsonl.1`; the numbers go on, and a replay that reaches further back than
+those two files says so on stderr. A NAME without a worker is an error.
 
   --all                  watch every worker (the default when no NAME is given)
   --json                 print each event as one compact JSON object (NDJSON)
@@ -936,7 +948,7 @@ that file, so events are not lost between watchers.
 Each JSON event carries `seq`, `event` (`worker.spawned`, `worker.status` or
 `worker.finished`), `name`, `status`, `prev_status`, `exit_code`, `report`,
 `dir`, `harness`, `incarnation` and `ts`. `report` is the summary of the latest
-`mx worker submit-result` line when one exists.
+`mx worker submit-result` line of this run of the worker, when one exists.
 
 Without `--since` the watch starts at the current end of the log and prints
 transitions observed from then on. With `--since` it first replays the log
@@ -951,8 +963,10 @@ When a worker reaches a finished status (done, error, exited, killed, denied or
 paused), mx runs the configured command with `/bin/sh -c` and sets
 MX_WORKER_NAME, MX_WORKER_STATUS, MX_WORKER_DIR and MX_WORKER_REPORT (plus
 MX_WORKER_EXIT_CODE when known, MX_WORKER_EVENT, MX_WORKER_INCARNATION and
-MX_PROJECT). The hook runs once per finished incarnation, in the background,
-without blocking the mx command that observed the transition.
+MX_PROJECT). The hook runs once each time a worker finishes, in the background,
+without blocking the mx command that observed the transition. A worker that a
+message or a restart set to work again finishes again, and so does one whose
+report arrives after mx took it for exited or failed.
 "#;
 
 pub(crate) const WORKER_RESTART_HELP: &str = r"mx worker restart — restart a worker in the same tmux session

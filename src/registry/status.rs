@@ -187,6 +187,23 @@ fn warn_invalid_report(claimed: &ClaimedChannel, why: &str) {
     );
 }
 
+/// Log a report that a newer record outranks, unless they agree. Without the
+/// line, a worker whose `done` was dropped is a `wait` that never ends.
+fn warn_stale_report(record: &Worker, status: &str, reported: u64) {
+    if status != &*record.status {
+        crate::log::warning(
+            "status channel",
+            &format!(
+                "status report `{}` for `{}` dropped: report ts {} is older than the record's updated {}",
+                display_safe(status, false),
+                display_safe(&record.name, false),
+                reported,
+                record.updated
+            ),
+        );
+    }
+}
+
 /// Merge the pending status channels into an already-loaded worker list and
 /// persist the ones that changed. A worker that cannot write its own
 /// record, so they report through `<root>/.mx/status/<stem>.status`
@@ -213,7 +230,7 @@ fn warn_invalid_report(claimed: &ClaimedChannel, why: &str) {
 /// channel with no matching record be dropped: a caller handed one worker
 /// (`mx worker list --objective`, a partial listing) would otherwise delete every
 /// other worker's pending report. An incomplete list still *applies* what it
-/// can match and leaves the rest on disk for the pass that reads them.
+/// can match and does not touch the rest.
 pub(crate) fn merge_status_channels_into(
     root: &Path,
     workers: &mut [Worker],
@@ -286,6 +303,11 @@ pub(crate) fn merge_status_channels_into(
         let Some(stem) = channel_stem_of(file_name) else {
             continue;
         };
+        // Taking a report only to put it back would hide it from a caller that
+        // can use it.
+        if !complete && !index.contains_key(stem.as_str()) {
+            continue;
+        }
         let channel = dir.join(format!("{stem}.status"));
         let Some(claimed) = claim_channel(&source, &channel, stem, reclaimed) else {
             continue;
@@ -366,13 +388,13 @@ pub(crate) fn merge_status_channels_into(
             continue;
         }
         let Some(&i) = index.get(claimed.stem.as_str()) else {
-            // Not in this caller's slice. Only a full listing can conclude the
-            // record is gone; a filtered one must leave the report for the
-            // pass that does hold it.
-            if complete {
-                remove_claimed(&claimed, stamp);
-            } else {
+            // A full listing leaves out a record that did not parse and one
+            // that is younger than itself, so the report only goes when the
+            // record file is gone too.
+            if super::may_have_record(&workers_dir(root), &claimed.stem) {
                 put_back(&claimed);
+            } else {
+                remove_claimed(&claimed, stamp);
             }
             continue;
         };
@@ -383,23 +405,9 @@ pub(crate) fn merge_status_channels_into(
         let w = &mut workers[i];
         // A channel older than the record it would overwrite is stale: a newer
         // status is already on disk, and applying this one would move the
-        // status backwards while `updated` stayed at the newer value. Say so:
-        // this is the one refusal that used to consume a report in silence, and
-        // a report dropped without a line is a worker whose `wait` never ends
-        // with nothing in the log to explain it.
+        // status backwards while `updated` stayed at the newer value.
         if updated < w.updated {
-            if status != &*w.status {
-                crate::log::warning(
-                    "status channel",
-                    &format!(
-                        "status report `{}` for `{}` dropped: report ts {} is older than the record's updated {}",
-                        display_safe(status, false),
-                        display_safe(&w.name, false),
-                        updated,
-                        w.updated
-                    ),
-                );
-            }
+            warn_stale_report(w, status, updated);
             remove_claimed(&claimed, stamp);
             continue;
         }
@@ -430,12 +438,14 @@ pub(crate) fn merge_status_channels_into(
                     }) {
                         record_path
                     } else {
-                        // A missing listing is a read error, not proof the
-                        // record is gone: keep the channel for the next
-                        // pass. Otherwise the record is gone (a concurrent
+                        // A missing listing is a read error, and an unreadable
+                        // record file is still a record: keep the channel for
+                        // the next pass. Otherwise the record is gone (a concurrent
                         // forget removed it) — drop the channel and never
                         // recreate it from this stale snapshot.
-                        if scan.is_none() {
+                        if scan.is_none()
+                            || super::may_have_record(&workers_dir(root), &claimed.stem)
+                        {
                             put_back(&claimed);
                             continue;
                         }
@@ -474,6 +484,7 @@ pub(crate) fn merge_status_channels_into(
             // already be newer than this report: writing it would be the same
             // regression the snapshot check above just ruled out.
             if updated < live.updated {
+                warn_stale_report(&live, status, updated);
                 remove_claimed(&claimed, stamp);
                 continue;
             }
@@ -502,12 +513,11 @@ pub(crate) fn merge_status_channels_into(
             fresh.status = super::record::intern(status);
             fresh.turn_failures = 0;
             fresh.updated = updated.max(fresh.updated);
-            // A status merge is not crash-critical: skip the two fsyncs
-            // `save` pays (the record is rebuilt from the channel on the next
-            // pass if a crash loses it) and write atomically without them.
+            // The report is unlinked right after, so a new status must be on
+            // disk by then. Losing a mere timestamp in a crash is harmless.
             let status_changed = prev_status != fresh.status;
             let text = to_json(&fresh);
-            if atomic_write_durable(&record_path, &text, false).is_ok() {
+            if atomic_write_durable(&record_path, &text, status_changed).is_ok() {
                 // Keep the caller's snapshot truthful about what was persisted.
                 w.status = fresh.status.clone();
                 w.turn_failures = 0;

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::inbox;
 use crate::messages;
-use crate::registry::Worker;
+use crate::registry::{result::Stamp, Worker};
 
 use super::count::count;
 use super::{Cost, Feed};
@@ -17,6 +17,7 @@ use super::{Cost, Feed};
 #[derive(Clone, Copy, Default)]
 pub(super) struct Counted {
     pub(super) bytes: u64,
+    /// Complete lines in those bytes, less the ones that were skipped.
     pub(super) lines: u64,
     /// Identity of the file these counts came from (`(dev, ino)`), or `None`
     /// when there was no file. A reused worker name in a different `dir` points
@@ -118,6 +119,7 @@ impl Counter {
                 // masked append therefore left a stale result head on the row.
                 let (before_outbox, before_messages) = (slot.outbox.lines, slot.messages.lines);
                 let (channels, channel_cost) = scan_one(
+                    root,
                     worker,
                     slot.clone(),
                     &workers_dir,
@@ -143,6 +145,7 @@ impl Counter {
                     ..Channels::default()
                 };
                 let (channels, channel_cost) = scan_one(
+                    root,
                     worker,
                     channels,
                     &workers_dir,
@@ -193,6 +196,7 @@ fn add(total: &mut Cost, one: Cost) {
 /// `PathBuf`s are refilled per worker rather than allocated, so the per-worker
 /// path builds no `PathBuf`, `String` or file stem.
 fn scan_one(
+    root: &Path,
     worker: &Worker,
     previous: Channels,
     workers_dir: &Path,
@@ -202,9 +206,17 @@ fn scan_one(
     // Borrow the worker's name for the outbox path instead of allocating a
     // component `String` per worker per pass (see `inbox::outbox_path_into_buf`).
     inbox::outbox_path_into_buf(&worker.name, &worker.dir, outbox_buf);
-    let (outbox, outbox_cost) = count(outbox_buf, previous.outbox);
+    // A result of another project or of an earlier run is no news about this
+    // worker. The stamp is only worked out for a file that is read at all.
+    let stamp = std::cell::OnceCell::new();
+    let foreign = |line: &[u8]| {
+        stamp
+            .get_or_init(|| Stamp::of(root, worker))
+            .is_foreign(line)
+    };
+    let (outbox, outbox_cost) = count(outbox_buf, previous.outbox, Some(&foreign));
     messages::log_path_into_component(workers_dir, &previous.log_component, log_buf);
-    let (messages, messages_cost) = count(log_buf, previous.messages);
+    let (messages, messages_cost) = count(log_buf, previous.messages, None);
     let mut cost = Cost::default();
     add(&mut cost, outbox_cost);
     add(&mut cost, messages_cost);

@@ -134,7 +134,7 @@ fn an_artifact_line_round_trips_through_the_inbox() {
     assert_eq!(out.matches("\"line\":").count(), 1, "{out}");
     // The raw line is echoed verbatim, so the pointer appears exactly once and
     // the reader never had to re-serialize the object.
-    assert_eq!(out.matches("artifact").count(), 1, "{out}");
+    assert_eq!(out.matches("\"artifact\":").count(), 1, "{out}");
     assert!(out.contains(&line), "{out}");
     // The cursor contract: a second read is empty.
     let (ok, out, err) = p.run(&["worker", "inbox", "reporter", "--json"]);
