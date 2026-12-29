@@ -207,3 +207,26 @@ fn navigation_moves_over_the_shown_set_only() {
     handle_key(&mut app, Key::Char('g'));
     assert_eq!(app.selected, 0, "g jumps to the first shown row");
 }
+
+#[test]
+fn a_filter_without_a_match_leaves_nothing_to_act_on() {
+    let mut app = filter_app(vec![worker_named("alpha", "done")]);
+    app.filter = Field::new("zzz");
+    for key in ['i', 'o', 'r', 'd', 'P', 'x', 'X'] {
+        assert_eq!(handle_key(&mut app, Key::Char(key)), None, "{key} acted");
+        assert!(matches!(app.screen, Screen::Browse) && app.input.is_none());
+    }
+    assert_eq!(handle_key(&mut app, Key::Enter), None);
+    // The hint on screen says so.
+    assert_eq!(handle_key(&mut app, Key::Esc), None);
+    assert!(app.filter.text.is_empty());
+}
+
+#[test]
+fn the_filter_reads_the_status_the_row_shows() {
+    let mut idle = worker_named("alpha", "running");
+    idle.idle = true;
+    let mut app = filter_app(vec![idle]);
+    app.filter = Field::new("waiting");
+    assert_eq!(shown_indices(&app).unwrap(), vec![0]);
+}

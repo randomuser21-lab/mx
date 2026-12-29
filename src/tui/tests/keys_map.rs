@@ -103,9 +103,19 @@ fn every_key_in_the_help_table_is_bound_in_browse() {
     for (keys, meaning) in HELP_ROWS {
         for token in key_tokens(keys) {
             let mut app = browse_app();
-            let before = (app.selected, app.filtering, app.input, screen_id(&app));
+            let before = (
+                app.selected,
+                app.filtering,
+                app.input.is_some(),
+                screen_id(&app),
+            );
             let action = handle_key(&mut app, key_for(&token));
-            let after = (app.selected, app.filtering, app.input, screen_id(&app));
+            let after = (
+                app.selected,
+                app.filtering,
+                app.input.is_some(),
+                screen_id(&app),
+            );
             assert!(
                 action.is_some_and(|action| action != Action::None) || before != after,
                 "HELP_ROWS promises {token:?} ({meaning:?}), but Browse ignores it"

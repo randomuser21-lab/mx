@@ -237,12 +237,15 @@ fn draw_footer(frame: &mut Frame, app: &App, width: usize, height: usize) {
     } else {
         width
     };
-    let keys = footer_keys(app, reserved);
     // One `Line` for the whole bar: the toast takes whatever the key run left
     // over. Measuring the two pieces separately and concatenating their styled
     // strings is what let this row grow past `width` and wrap the screen.
     let mut line = Line::new(width);
-    line.push(&[BG_BAR], &format!(" {keys}"));
+    if app.input.is_some() {
+        line.append(&typing_banner(app, reserved.min(width)));
+    } else {
+        line.push(&[BG_BAR], &format!(" {}", footer_keys(app, reserved)));
+    }
     if let Some((msg, _)) = &app.toast {
         let rest = width.saturating_sub(line.used);
         if rest >= 6 {
@@ -253,6 +256,25 @@ fn draw_footer(frame: &mut Frame, app: &App, width: usize, height: usize) {
         }
     }
     frame.put(height - 1, line.finish(BG_BAR));
+}
+
+/// The bar while typing mode is on, in place of the keys: none of them is a
+/// command then, and the reader must see where the text goes.
+fn typing_banner(app: &App, width: usize) -> Line {
+    let mut line = Line::new(width);
+    if let Some(worker) = app.typing_target() {
+        let hint = "  esc stops ";
+        line.push(&[BG_BAR, ACCENT, BOLD], " TYPING → ");
+        // The name gives way first: the way out must stay on screen.
+        let mut name = Line::new(width.saturating_sub(line.used + hint.len()));
+        name.push_data(&[BG_BAR, ACCENT, BOLD], &worker.name);
+        line.append(&name);
+        line.push(&[RESET, BG_BAR], hint);
+    } else {
+        line.push(&[BG_BAR, RED, BOLD], " TYPING STOPPED");
+        line.push(&[RESET, BG_BAR], "  esc leaves ");
+    }
+    line
 }
 
 /// One terminal row that tracks the visible width of styled text. Text that is

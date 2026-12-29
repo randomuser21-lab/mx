@@ -40,7 +40,7 @@ fn app_with(screen: Screen) -> App {
         feed: HashMap::new(),
         seen: HashMap::new(),
         results: HashMap::new(),
-        input: false,
+        input: None,
         tree: TreeIndex::default(),
         objective_count: 0,
     }

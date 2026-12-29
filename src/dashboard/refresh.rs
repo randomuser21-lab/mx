@@ -828,7 +828,7 @@ mod tests {
             feed: std::collections::HashMap::new(),
             seen: std::collections::HashMap::new(),
             results: std::collections::HashMap::new(),
-            input: false,
+            input: None,
             tree: crate::tui::TreeIndex::default(),
             objective_count: 0,
         }
