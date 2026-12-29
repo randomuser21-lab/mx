@@ -47,8 +47,9 @@ pub(crate) fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<i32
     if let Some(name) = only.as_deref() {
         if !workers.iter().any(|w| *w.name == *name) {
             return Err(format!(
-                "unknown worker `{}`\n\n  `mx worker list` shows the workers that exist",
-                util::display_safe(name, false)
+                "unknown worker `{}`; {}",
+                util::display_safe(name, false),
+                crate::identity::LIST_HINT
             ));
         }
     }
@@ -182,10 +183,7 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
         None => worker::infer_parent(None),
     };
     if parent.trim().is_empty() {
-        return Err(
-            "mx worker children needs MX_AGENT or MX_WORKER; run it from inside a worker"
-                .to_string(),
-        );
+        return Err("mx worker children needs MX_AGENT or MX_WORKER; outside a worker, name the parent: mx worker children NAME".to_string());
     }
     // A parent nobody can name is a typo, not an empty tree: an empty list
     // would read as "this worker has no children". One listing answers both
@@ -194,8 +192,9 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
     let all = registry::list(root)?;
     if !all.iter().any(|w| *w.name == parent) {
         return Err(format!(
-            "unknown worker `{}`",
-            util::display_safe(&parent, false)
+            "unknown worker `{}`; {}",
+            util::display_safe(&parent, false),
+            crate::identity::LIST_HINT
         ));
     }
     // CLI-06: a named parent is scoped to the caller's own subtree, like
@@ -245,9 +244,7 @@ pub(crate) fn cmd_children(root: &Path, cfg: &Config, args: &[String]) -> Result
         }
     }
     let mut children = worker::subtree_from(&all, &parent, depth);
-    // The same config `list` refreshes against: a Prime child's real state
-    // lives in the daemon roster, so passing `None` here left `mx worker
-    // children` showing a stale status the other surfaces already corrected.
+    // The same config `list` refreshes against, so both show one status.
     let warning = refresh_statuses_once(root, Some(cfg), &mut children, false);
     if let Some(warning) = warning {
         log::warning("status", &warning);

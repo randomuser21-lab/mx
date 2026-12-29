@@ -68,7 +68,7 @@ pub(super) fn draw_new_form(
         line.push(&[RED], "No harness is configured.");
         stamp(frame, y, line);
         let mut hint = Line::new(inner);
-        hint.push(&[FAINT], "esc close   edit .mx/config.toml");
+        hint.push(&[FAINT], "esc close   see `mx config` for the file");
         stamp(frame, y + h - 3, hint);
         return;
     };

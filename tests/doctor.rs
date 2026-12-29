@@ -64,17 +64,30 @@ fn doctor_accepts_an_unattended_codex_configuration() {
 }
 
 #[test]
-fn doctor_warns_on_a_pre_2_4_tmux() {
+fn doctor_warns_on_a_pre_2_6_tmux() {
     let p = Project::new("doctor-tmux-old");
     write_config(&p.dir);
-    let (ok, out, err) = p.run_env(&["doctor"], &[("MX_FAKE_TMUX_VERSION", "tmux 2.3")]);
+    let (ok, out, err) = p.run_env(&["doctor"], &[("MX_FAKE_TMUX_VERSION", "tmux 2.5")]);
     assert!(ok, "{err}");
-    assert!(out.contains("older than 2.4"), "{out}");
+    assert!(out.contains("older than 2.6"), "{out}");
 
     // A modern server must not warn.
     let (ok, out, err) = p.run(&["doctor"]);
     assert!(ok, "{err}");
-    assert!(!out.contains("older than 2.4"), "{out}");
+    assert!(!out.contains("older than 2.6"), "{out}");
+}
+
+/// The project config moved to the state directory. One left in the project is
+/// ignored, and an edit to it would do nothing without a word.
+#[test]
+fn doctor_reports_a_project_config_that_is_not_read() {
+    let p = Project::new("doctor-old-config");
+    let (_, out, _) = p.run(&["doctor"]);
+    assert!(!out.contains("is not read"), "{out}");
+    std::fs::create_dir_all(p.dir.join(".mx")).unwrap();
+    std::fs::write(p.dir.join(".mx/config.toml"), "[general]\n").unwrap();
+    let (_, out, _) = p.run(&["doctor"]);
+    assert!(out.contains(".mx/config.toml is not read"), "{out}");
 }
 
 /// Write an executable file (creating its parents) for a doctor fixture.
@@ -206,7 +219,7 @@ fn doctor_probes_the_version_with_the_literal_dash_v() {
     write_config(&p.dir);
     let (ok, out, err) = p.run_env(&["doctor"], &[("MX_FAKE_TMUX_VERSION", "tmux 3.5")]);
     assert!(ok, "{err}");
-    assert!(!out.contains("older than 2.4"), "{out}");
+    assert!(!out.contains("older than 2.6"), "{out}");
     let log = p.logged();
     assert!(
         log.lines().any(|l| l.trim() == "-V"),

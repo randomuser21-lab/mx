@@ -9,9 +9,8 @@ pub(crate) fn now_secs() -> u64 {
 }
 
 /// Parse an RFC 3339 timestamp into whole seconds since the Unix epoch. The
-/// time is optional: a bare `YYYY-MM-DD` is midnight UTC, so the same parser
-/// serves both the Prime roster (`2026-11-12T20:58:32.810Z`) and the
-/// `--before` value a human types (`2026-11-22`).
+/// time is optional: a bare `YYYY-MM-DD` is midnight UTC, which is
+/// what `--before 2026-11-22` means.
 ///
 /// A hand-rolled parser because mx has no date dependency. The year is bounded
 /// to 1970..=9999: a report's `ts` is seconds since the epoch, so nothing older

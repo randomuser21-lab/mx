@@ -25,8 +25,8 @@ every worker's context.
 - A brief names: outcome, scope, constraints, how to report, and what "done"
       means. It does not paste the whole repository into the task string.
 - Prefer two or three lead workers over a flat fan-out of eight. Leads can spawn
-      their own children (up to `general.max_depth`, default 4); a child inherits
-      its parent's policy and can only be narrowed.
+      their own children (up to `general.max_depth`, default 4). mx restricts
+      nothing: a worker may do what its harness allows, whoever spawned it.
 - Start a wave with `mx worker spawn-team` when the members are known up front: validation
       is all-or-nothing before any session is created. A `failed` entry is safe to
       retry on its own.
@@ -39,13 +39,15 @@ every worker's context.
       blocking primitive. Run it as a background job (a shell `&` or your
       harness's background mode) so the agent loop stays free. It returns as
       soon as one selected worker is finished; read that result, then wait
-      again for the rest. A scoped wait ignores the idle-settle rule because a
+      again with `--pending` for the rest. A scoped wait ignores the idle-settle rule because a
       silent worker in a wave is usually still thinking.
 - Read results with `mx worker inbox`; the cursor is per reader
       and at-least-once, so a crash between delivery and commit replays a line
       instead of losing it. `mx worker messages` does the same for messages you sent.
-- `mx worker send` is a live correction; it also marks the worker `running`.
-      Send it early rather than waiting for a full timeout.
+- `mx worker send` is a live correction. It also reopens a worker that is `done`,
+      `error` or `paused`: it reads `running` again and owes you a new result.
+      `mx worker broadcast` reopens nobody. Send early rather than waiting for a
+      full timeout.
 - Check the dashboard tree (`mx worker list --json`) for unexpected depth or
       duplicate roles; kill a redundant worker with `mx worker kill NAME`.
 - A worker that needs to stop and wait for a human reports `waiting` or a blocked
@@ -62,7 +64,7 @@ every worker's context.
 - Keep `mx back` for returning to the orchestrator session after inspecting a
       worker with `mx worker open`.
 - Clean up after reading the result: `mx worker kill NAME --forget` closes the
-      session and deletes the record; `mx worker prune --done --forget` does it
+      session and deletes the record; `mx worker prune --done --yes` does it
       for a batch. The orchestrator that spawned a worker owns this cleanup.
 
 ## Failure recovery
@@ -71,11 +73,11 @@ every worker's context.
       whole team.
 - Stuck or wrong-direction worker: `mx worker send` first, `mx worker restart`
       second, `mx worker kill NAME` last.
-- Sandbox or policy refused an operation: the worker reports it through
-      `mx worker submit-result --fail` or `mx worker status error`; widen only by
-      respawning from a parent that is allowed to grant it.
+- The harness's sandbox refused an operation: the worker reports it through
+      `mx worker submit-result --fail`. The rights come from the harness and its
+      `args` in the config, not from the parent: ask the human to change them.
 - Broken harness, missing capability or confusing tool: run `mx feedback report`
-      with the task, files, exact error and attempts. It works under any policy.
+      with the task, files, exact error and attempts.
 
 ## Anti-patterns
 

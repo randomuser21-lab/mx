@@ -318,10 +318,13 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     };
     // Same snapshot the scope above used: a single-worker read must not
     // re-parse the registry it already holds.
-    let worker = workers
-        .iter()
-        .find(|w| *w.name == name)
-        .ok_or_else(|| format!("unknown worker '{}'", util::display_safe(&name, false)))?;
+    let worker = workers.iter().find(|w| *w.name == name).ok_or_else(|| {
+        format!(
+            "unknown worker '{}'; {}",
+            util::display_safe(&name, false),
+            crate::identity::LIST_HINT
+        )
+    })?;
     if let Some(allowed) = scope.as_ref() {
         if !allowed.contains(&*worker.name) {
             return Err(outside_channel_scope(&worker.name, allowed));

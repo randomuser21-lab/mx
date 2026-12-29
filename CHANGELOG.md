@@ -1,0 +1,76 @@
+# Changelog
+
+## Unreleased
+
+No version has been tagged yet.
+
+### Check this when you update
+
+- **A config written by an older `mx init` keeps its old defaults.** It wrote
+  every setting in full, so it hides later changes: Codex without its approval and
+  sandbox options, for one. Run `mx init` in a new project to see the current file,
+  all in comments, and delete from yours the lines you did not choose.
+- **OpenCode:** the same old file can hold `--session ses_{session}`. Until you
+  delete it, every restart opens that shared session.
+- `<root>/.mx/config.toml` is not read any more. `mx doctor` reports one.
+- A `[harnesses.codex-fast]` table (a name built on a built-in's) without a
+  `command` is now an error: it inherits nothing.
+- `mx worker spawn`, `approve` and `spawn-team` exit 1 when a worker started but
+  its task never reached it. `prune` and `inbox --all` exit 1 when one worker
+  could not be handled.
+- mx compiles on Linux only.
+
+### Workers
+
+- `mx worker restart` and `mx restore` resume the conversation when the harness
+  can. `--fresh` starts over. This was tested with fake harnesses, not yet with
+  the real ones.
+- `mx worker send` reopens a worker that is done, error or paused.
+  `mx worker broadcast` never does.
+- A worker may close its own descendants and nobody else, `--force` or not.
+  `prune` run by a worker follows the same rule.
+- `mx worker wait --pending` waits for the workers not finished yet.
+- A worker being launched is not taken for a stopped one, and two restores do not
+  start every worker twice.
+- A failed relaunch keeps the previous record.
+- A Codex worker can report its result: it may write to the `status/` folder of
+  the project state, and nothing else there.
+- Results say which run they belong to. A refused one is kept, and exits 1.
+- The event log rotates at 4 MiB. `mx worker watch` refuses an unknown name.
+- The finish hook runs each time a worker finishes, not once in its life.
+- Words on a worker's screen no longer mark it as failed by themselves.
+- Reused names do not adopt the children of the previous worker.
+
+### Dashboard
+
+- `q` asks twice while an action is running, and closing a worker that has
+  descendants needs a `y`.
+- `NO_COLOR` is honoured.
+- Alt keys, broken pastes and wide symbols are read and drawn correctly.
+
+### Commands
+
+- `mx init` numbers its backups, writes its file as comments, and exits 1 when the
+  global config is the broken one.
+- `mx install` refuses a damaged block instead of deleting text, and follows a
+  symlink.
+- `mx models` falls back to the static list, and stops a command after 30 seconds.
+- `mx objective write` accepts `--`, and warns above 2000 characters.
+- `mx back` and `mx worker open` work from another tmux server.
+- An external `mx-<verb>` receives the project and the socket.
+- `mx --root DIR` reaches the workers of a deleted project folder.
+- Error messages say what to do next. `mx config --help` lists every key and
+  variable.
+- `mx worker list | head` ends quietly.
+
+### Security and files
+
+- `~/.mx` is private to its owner (0700).
+- Symlinks planted by a worker are refused on every architecture mx supports.
+- Temporary files left by a crash are cleaned up, whatever the file is called.
+- Launches of any size, in a directory of any name, reach tmux unchanged.
+
+### Project
+
+- `LICENSE` (MIT) and this file were added. The old audit reports moved to
+  `docs/archive/`.

@@ -2,37 +2,111 @@
 
 A tiny tmux-native home for coding harnesses. `mx` runs isolated worker sessions
 — each with its own harness, context window and terminal — and controls them
-from the command line: one worker per tmux session, driven with `mx worker
-spawn`, `mx worker wait`, `mx worker inbox` and `mx worker submit-result`, with a
-dashboard for the human to watch, type into and steer. A worker outlives the
-turn that started it.
+from the command line: one worker per tmux session, with a dashboard for the
+human to watch, type into and steer. A worker outlives the turn that started it.
 
 Built-in harnesses: claude, codex, freebuff, omp, pi, freepi, opencode,
 unharnessed.
 
-The binary is dependency-free Rust and builds with [Forge](https://github.com/0xtlt/forge),
-a Cargo wrapper that swaps LLVM for a Rust codegen backend and shares compiled
-crates through a content-addressed store.
+## Requirements
 
-## Build
+- Linux. mx reads `/proc` and does not compile on another system.
+- tmux 2.6 or later.
+- Rust 1.100.1 to build it. `rust-toolchain.toml` names that version, so rustup
+  picks it by itself. There is no other dependency.
+- At least one harness, installed and logged in. mx does not log in for you.
+
+## Install
+
+In a checkout of this repository:
 
 ```sh
-forge build              # debug binary -> target/debug/mx
-forge test --fast        # full suite, parallel
-forge build --profile dist   # shipped binary -> target/dist/mx
+cargo build --profile dist
+install -m 755 target/dist/mx ~/.local/bin/mx
 ```
 
-`forge <cmd>` runs the real Cargo, so `forge run`, `forge clippy`, ... all work.
-Update Forge itself with `forge self-update`.
+`~/.local/bin` must be in your PATH. `cargo build` alone gives a debug binary,
+`target/debug/mx`. [Forge](https://github.com/0xtlt/forge), the Cargo wrapper this
+project is developed with, is optional.
 
-## Docs
+## First worker
+
+In the project you want to work on:
+
+```sh
+mx doctor            # is tmux there? the harnesses? what is missing?
+mx init              # write a config file, all in comments, to edit if you want
+mx install claude    # tell Claude Code about mx, in CLAUDE.md
+                     # (plain `mx install` writes AGENTS.md, for the others)
+
+mx worker spawn --name readme --harness claude --task "List what the README lacks. Change nothing."
+mx worker wait readme --timeout 120   # returns when it finishes, or after 120 s
+mx worker inbox readme                # read its result
+mx worker kill readme --forget        # close the session, delete the record
+```
+
+`mx` alone opens the dashboard; `?` lists its keys. `mx worker open readme`
+attaches to the terminal of a worker, and `mx worker send readme "..."` types into
+it.
+
+Every command answers `--help`. `mx docs` prints the documentation, which is
+compiled into the binary.
+
+## What a worker may do
+
+mx is not a sandbox. A worker runs as you, with the rights its harness gives it.
+
+- **Codex** is started with `-a never -s workspace-write` and with its folder
+  marked as trusted: it never asks, and it loads the `.codex/config.toml` of the
+  repository, which can declare MCP servers. Do not start one in a repository you
+  would not trust yourself.
+- **The others** get no permission option from mx: your own settings of that
+  harness apply.
+- `--approve` holds a worker until `mx worker approve NAME`. It is a help, not a
+  security barrier: a worker can approve what it asked for itself.
+
+[docs/agent-tools.md](docs/agent-tools.md) has the details, and says what each
+harness can resume after a restart.
+
+## Files
+
+| What | Where |
+|---|---|
+| Configuration of a project | `~/.mx/projects/<key>/config.toml`; `mx config` prints the path |
+| Configuration for every project | `~/.config/mx/config.toml` |
+| Worker records, logs, objectives | `~/.mx/projects/<key>/` |
+| Results of a worker | `sandbox/<worker>/` in the folder it works in |
+| Problem reports | `~/.local/share/mx/feedback.jsonl` |
+
+`mx config --help` lists every key, and the environment variables that move these
+files.
+
+## Uninstall
+
+1. Close the workers: `mx worker list` in each project, then
+   `mx worker kill NAME --forget`.
+2. Remove the block between `<!-- mx:begin -->` and `<!-- mx:end -->` from
+   `AGENTS.md` and `CLAUDE.md`.
+3. Delete `~/.local/bin/mx`, `~/.mx`, `~/.config/mx` and `~/.local/share/mx`.
+
+## Develop
+
+```sh
+cargo build     # target/debug/mx
+cargo test      # needs python3; uses a fake tmux and no real harness
+```
 
 | Doc | Contents |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | module map, data flow, invariants, "where to change what" |
 | [docs/dev-workflow.md](docs/dev-workflow.md) | the feature loop: worktree, local binary, test, cleanup |
 | [docs/agent-tools.md](docs/agent-tools.md) | what a worker can do: one section per CLI verb, identity, reports, source map |
-| [docs/sharp-edges.md](docs/sharp-edges.md) | tmux, statuses, slugs, placeholders, OMP gotchas |
+| [docs/sharp-edges.md](docs/sharp-edges.md) | tmux, statuses, slugs, placeholders, harness gotchas |
+| [CHANGELOG.md](CHANGELOG.md) | what changed |
 
 `AGENTS.md` is the agent contract; the `<!-- mx:begin -->` block in it is
 generated by `mx install <harness>` — project rules go below it, never inside it.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

@@ -210,9 +210,6 @@ impl Entry {
 /// or a full RFC 3339 stamp (`2026-11-22T17:16:26Z`, fraction and offset
 /// optional). A date without a time means the start of that day, so
 /// `--before 2026-11-22` keeps the 22nd and drops everything older.
-///
-/// The parsing lives in [`crate::util::parse_rfc3339_secs`], shared with the
-/// Prime roster so the two can never drift apart again.
 pub(crate) fn parse_timestamp(text: &str) -> Option<u64> {
     crate::util::parse_rfc3339_secs(text)
 }

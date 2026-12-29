@@ -45,8 +45,8 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
     }
     let outcome = (|| -> Result<Worker, String> {
         let _lock = crate::registry::lock(root)?;
-        let mut agent = crate::registry::find(root, name)?
-            .ok_or_else(|| format!("agent `{}` does not exist", display_safe(name, false)))?;
+        let mut agent =
+            crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
         // Judge on the record re-read under the lock (SPEC-01 §3.5): a
         // terminal or pending worker must not be rewritten to `running`.
         if !can_transition(agent.reported_status(), status, TransitionVia::Direct) {

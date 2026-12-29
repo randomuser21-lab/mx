@@ -33,6 +33,9 @@
 // unconditional expect would sit unfulfilled — and warn — in the non-test unit.
 #![cfg_attr(test, expect(clippy::assert_is_empty))]
 
+#[cfg(not(target_os = "linux"))]
+compile_error!("mx runs on Linux only: it reads /proc and uses Linux system calls");
+
 mod cli;
 mod commands;
 mod config;

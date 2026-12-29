@@ -15,10 +15,12 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `mx worker rm --purge` exits 1 with guidance. Several commands also exit 1 after
   producing their report, when the work it describes did not complete (the `mx
   --help` index carries the table): `mx worker wait` on a timeout with workers
-  still pending, `mx worker broadcast` when nothing was delivered,
-  `mx worker spawn-team` on any partial team, `mx worker submit-result --fail`
-  once the failure is recorded, and `mx doctor` when it found problems.
-- The status channel `.mx/status/<stem>.status` is how a worker that cannot write
+  still pending, `mx worker spawn` when the task never reached the pane,
+  `mx worker broadcast` when nothing was delivered, `mx worker spawn-team` on any
+  partial team, `mx worker submit-result --fail` once the failure is recorded,
+  `mx worker prune` when a worker could not be removed, and `mx doctor` when it
+  found problems.
+- The status channel `<state>/status/<stem>.status` is how a worker that cannot write
   its own record reports a status. `spawn` clears a leftover channel first, so a
   stale report is never merged into the new record. `mx worker list` and
   `mx worker children` merge the channels with the project root.
@@ -46,13 +48,35 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   never changes a status because of what a screen says. That error is marked as inferred
   (`turn_failures` in the record), so the worker's own report still replaces it.
 - The feedback box is one machine-wide file, and any worker can `mx feedback
-  report` into it. Reading it back carries
-  the opposite gate (SEC-02): `mx feedback list`/`ls`, `path` and `prune` refuse a
-  caller resolved as a worker, so a worker may report into the box but never read
-  or erase what other projects filed.
+  report` into it. Reading it back carries the opposite gate (SEC-02):
+  `mx feedback list`/`ls`, `path` and `prune` refuse a caller resolved as a
+  worker, so a worker may report into the box but never read or erase what other
+  projects filed.
 
 ## tmux and sessions
 
+- tmux 2.6 is the oldest that can start a worker: the launch uses
+  `respawn-pane -c`, which that version added. `extended-keys` (3.2) is wanted by
+  free-pi only, and a tmux without it just loses that option.
+- The harness is started as `/bin/sh -c COMMAND` by the tmux *server*, not by your
+  login shell. So it gets the PATH that server started with: a PATH set only in
+  `config.fish` or `.zshenv` is not seen, and one you changed since is not either.
+  Name the binary by its full path in `command` when that bites.
+- tmux refuses a request over 16 KiB. A launch bigger than that goes through a
+  private script in `<state>/launch/`, which deletes itself when the pane reads
+  it (`tmux/launch.rs`). Above 128 KiB for the command or one variable, Linux
+  itself refuses, and mx says so before it stops or creates anything.
+- A record is written before its session exists, with a `starting` mark. While the
+  mark holds, a missing session is not an exit: refresh leaves the status alone,
+  `wait` counts the worker as pending, and `send`, `restart` and `restore` leave
+  it alone. The launch removes the mark; one left behind by a killed mx expires
+  after 60 s.
+- If mx dies between creating the session and starting the harness, the worker is
+  left with an inert pane that runs nothing for a minute, then a dead one.
+  `mx restore` sees a session and skips it; `mx worker restart NAME` repairs it.
+- `mx restore` holds `<state>/restore.lock` for the whole pass. Two dashboards
+  opened after a reboot do not start every worker twice: the second one waits,
+  then finds the sessions the first one opened.
 - tmux targets always use exact matching (`=name`, `=name:`), never prefixes:
   a prefix would attach to a sibling whose name shares the stem. Those two forms
   are built in exactly one place, `Tmux::session_target` / `Tmux::pane_target`
@@ -89,6 +113,8 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   built with `panic = "abort"`, so there a panic in any thread ends mx. A slow pass
   therefore degrades to a stale list plus a log line, never to a silently stuck
   dashboard.
+- `mx worker restart` has no such rule: a worker can restart a sibling or a parent.
+  Only its own session is refused. This is a known limit, not a promise.
 - `mx worker kill` closes the whole descendant subtree, deepest first; records stay as
   killed until `--forget`.
 - `mx worker kill` and `prune` let a worker close its own descendants only, never a
@@ -102,8 +128,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - `mx worker spawn` records the calling worker as the new record's parent; that link is
   what the dashboard tree, `depth` and `MX_PARENT` are drawn from.
 - `mx worker wait` returns as soon as **one** selected worker is finished
-  (status `done`, `error` or `killed`), not when every worker finishes: the
-  report names the finished worker and the ones still pending. It treats six
+  (status `done`, `error`, `killed`, `paused`, `denied` or `exited`, so a crashed
+  harness gives exit code 0 too), not when every worker finishes: the report names
+  the finished worker and the ones still pending. Wait for the rest with
+  `--pending`, or the finished one ends the next wait at once. It treats six
   seconds of unchanged output as an early end to the wait, not as completion:
   the worker stays in `pending` with an `(idle)` note while its status is still
   running. Every explicit scope (names, `--objective`, `--parent`) starts with
@@ -113,8 +141,13 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - Lifecycle events are deduplicated against the last event recorded for the
   same incarnation in `<state>/events.jsonl`, because refresh synthesizes
   `exited` in memory without persisting it and observes the same transition on
-  every tick. The finish hook is fire-and-forget in a child process and runs
-  once per finished incarnation; it never blocks or fails the status write.
+  every tick. The log rotates at 4 MiB to `events.jsonl.1`; `events.state` keeps
+  the last status per worker, so a rotation does not repeat events. An event that
+  could not be written is recorded by the next refresh.
+- The finish hook is fire-and-forget in a child process and never blocks or fails
+  the status write. It runs once each time a worker finishes, so again after a
+  `send` or a restart reopened it. mx has no daemon: a harness that just exits
+  fires nothing until some mx command refreshes the statuses.
 - `send_text` always waits 100 ms between the text keys and Enter: codex 0.169
   lost 1 in 6 back-to-back sends below 50 ms, so the gap is load-bearing. A
   `mx worker broadcast` therefore fans its sends out on at most 8
@@ -199,7 +232,7 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `inbox::append_line_path` also refuses a symlinked parent or grandparent
   under a worker's `sandbox/` tree: a worker could otherwise point
   `<dir>/sandbox` at another worker's channel. Host-owned paths are not
-  checked, so relocating `.mx` with a symlink still works.
+  checked, so relocating the state directory with a symlink still works.
   A cursor is an offset into an append-only file, monotone within one
   generation. A file replaced or truncated shorter than the stored offset is a
   new generation: the read restarts at zero with a warning and the new cursor
@@ -234,7 +267,8 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   `{model}` is expanded only in `model_args`; elsewhere it stays literal so a task
   text cannot leak it. `{uid}` is the effective uid and `{runtime}` is
   `XDG_RUNTIME_DIR`. `{objective}` is the shared objective slug, empty for a worker
-  that belongs to no objective. Expansion is single-pass, and unknown placeholders stay literal.
+  that belongs to no objective. Expansion is single-pass. An unknown placeholder in
+  the config is refused when the config loads.
 - OMP has no argv brief channel: `brief_args` stays `[]` (the legacy vector is
   auto-cleared at load) because `--append-system-prompt` replaces
   `.omp/APPEND_SYSTEM.md`. The capability text reaches OMP through the
@@ -243,16 +277,38 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - mx installs no OMP extension: there is no `tools/mx-omp.ts` and nothing to
   refresh at spawn, so an OMP worker is driven by the `mx` CLI on PATH alone.
 
+## Codex
+
+- Every launch passes `--profile mx-<worker>`, a file mx writes in `$CODEX_HOME`
+  that marks the worker's folder as trusted. Without it Codex asks, and the worker
+  waits for nobody. With it, Codex loads the repository's `.codex/config.toml`,
+  MCP servers included. The user's own `config.toml` is never touched.
+- Its sandbox gets `--add-dir <state>/status` and nothing more. The state directory
+  also holds `config.toml`, whose commands run outside the sandbox: opening it
+  whole would be a way out.
+
+## Resuming
+
+- Resuming was tested with fake harnesses only; `docs/agent-tools.md` has the
+  table.
+- Claude Code resumes when mx finds the conversation file under
+  `$CLAUDE_CONFIG_DIR` (else `~/.claude`). mx reads that variable in its own
+  environment and the harness gets the tmux server's: when the two differ, the
+  worker starts over.
+- An OpenCode config written by an old `mx init` holds `--session ses_{session}`.
+  That line wins, so every incarnation keeps the old shared session until you
+  delete it.
+
 ## Free-pi
 
 - free-pi parses its own argv before Pi's parser runs and exits 2 on anything it
   does not document: `-e`, `--append-system-prompt`, `--session-dir` and a
   positional prompt are all "unknown argument". Never add Pi flags to the
   `freepi` harness; the launch carries none.
-- mx writes no per-harness server configuration and no provider trust entry:
-  there is nothing for a harness to load. `mx install freepi` writes the project
-  instructions block and nothing else, so a project is never pinned to the
-  binary that installed it.
+- mx writes no server configuration and no trust entry for free-pi. (Codex is the
+  one harness it launches with the folder trusted: see above.) `mx install freepi` writes the
+  project instructions block and nothing else, so a project is never pinned to
+  the binary that installed it.
 - The harness gets the task through `send_text` after the pane paints. The
   wait is bounded (15 s) and not a readiness signal: if the harness opens a
   consent, login or "resume?" prompt, the typed text lands there instead. Check

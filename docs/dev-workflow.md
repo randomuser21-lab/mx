@@ -11,12 +11,15 @@ machine-wide harness config.
 | Run `./target/debug/mx ...` or `forge run -- ...` | Run the globally installed `mx` to test a change |
 | Build with `forge build` while iterating | Build release + LTO for every edit |
 | Install only from the main checkout after merge, deliberately | Run `install -m 755 ... ~/.local/bin/mx` from a worktree |
-| Keep the change inside its worktree | Run `mx install ...` from a worktree (it rewrites global config) |
+| Keep the change inside its worktree | Run `mx install ...` from a worktree (it rewrites the tracked `AGENTS.md`) |
 | `forge test --fast` before claiming done | Leave probe workers, stray files or a worktree behind |
 
 The installed `mx` is a released artifact. A worktree build is a preview: it
 should be possible to tell them apart with `./target/debug/mx --version`
 (commit + `.dirty`) and `command -v mx`.
+
+Forge is optional: every `forge <cmd>` here works as `cargo <cmd>`, without the
+`--fast` flag.
 
 ## The loop
 
@@ -27,8 +30,7 @@ git status --short          # only your intended changes; no unrelated work in p
 git worktree list           # see what already exists
 ```
 
-Local `.mx/` runtime state may appear in `git status`; it is not part
-of the feature (see Residual state). Do not use `git stash` to park work: the
+mx keeps its own state under `~/.mx`, never in the checkout (see Residual state). Do not use `git stash` to park work: the
 stash is shared by every worktree.
 
 ### 2. Create one worktree per feature
@@ -50,8 +52,7 @@ cd ../mx-<name>
   dependencies, so there is nothing to install. Do not copy or symlink another
   worktree's `target/`.
 - A worktree has no project config of its own: it uses compiled defaults plus
-  the global config. If you rely on a local `.mx/config.toml`, copy it
-  in yourself; it is not tracked.
+  the global config. Run `./target/debug/mx init` there if you need one.
 - A cold debug build is ~8s; a warm one ~1-4s. A release build belongs to
   installation, not to the edit loop.
 
@@ -72,7 +73,7 @@ forge build
 worker count. It is faster than debugging a spawn failure.
 
 When a command fails, `./target/debug/mx log` prints the tail of
-`.mx/mx.log`: every failed command and warning, one line per event, with the
+`mx.log`, in the project state directory: every failed command and warning, one line per event, with the
 `cmd=` that reproduced it.
 
 ### 4. Work from the local binary
@@ -89,7 +90,7 @@ Every command you would run as `mx` becomes `./target/debug/mx`:
 `mx` resolves its project root from the nearest `.git` / `.mx`, and a
 linked worktree has `.git` as a file. So a worktree is its own mx project:
 
-- its own `.mx/workers/` registry;
+- its own registry, under `~/.mx/projects/<key>/workers/`;
 - its own tmux socket by default, `mx-<dir>-<hash8>`;
 - its own dashboard and worker tree.
 
@@ -98,9 +99,8 @@ that dashboard inside the same worktree.
 
 A worker spawned by the local binary inherits `MX_BIN` pointing at
 `target/debug/mx`, so a nested `mx worker spawn` runs the same build. A harness
-started directly (`codex`, `claude`, ...) uses whatever mx wiring is already
-installed (global or project-level); do not "fix" that during feature work by
-re-running `mx install`.
+started directly (`codex`, `claude`, ...) reads the instructions block already in
+the project; do not "fix" that during feature work by re-running `mx install`.
 
 ### 5. Test
 
@@ -135,8 +135,7 @@ git status --short
 ```
 
 Check `git diff` and `git status`: only the feature, no `target/`, no generated
-harness files, no worktree paths, no probe worker records, no `.mx/`
-state.
+harness files, no worktree paths, no probe worker records.
 
 ### 7. Clean up
 
@@ -155,7 +154,7 @@ use `--force` until you are sure nothing is worth keeping.
 
 ## No global install
 
-Two kinds of command write harness wiring that outlives the worktree. Both are
+Two kinds of command have effects that outlive the worktree. Both are
 banned while a feature is in progress:
 
 1. `install -m 755 target/debug/mx ~/.local/bin/mx` replaces the user's `mx`.
@@ -225,7 +224,7 @@ registry expects the naming and the flock.
 |---|---|---|
 | A change has no effect | You are running the installed `mx` | `command -v mx` vs `./target/debug/mx --version` |
 | A worker is missing from the dashboard | Dashboard and worker are in different worktrees | Compare `pwd`, `MX_PROJECT`, `mx worker list --json` |
-| A spawn uses the wrong build | Global harness config pins another binary | `command =` in `~/.codex/config.toml`; `MX_BIN` in the worker env |
+| A nested `mx` call uses the wrong build | The worker's PATH finds the installed `mx` first | `command -v mx` in the worker; call `$MX_BIN` instead |
 | A `freepi` worker sits idle | The typed task landed in a login, trust or resume prompt | `mx worker capture NAME`; the `login` rows of `mx doctor` |
 | Tests pin an old argv | The matching `tests/` expectation was not updated | Read the fake tmux log assertion for that test |
 | A worktree cannot be removed | Dirty or untracked files inside it | `git status` in the worktree; commit or discard useful work first |

@@ -117,9 +117,7 @@ pub(crate) fn capability_cli_lines() -> Vec<String> {
     lines.push("  harness's background mode), so the main loop is not blocked;".to_string());
     lines.push("  wait returns as soon as one selected worker is finished.".to_string());
     lines.push("- When a worker finishes and you have its result, clean it up:".to_string());
-    lines.push(
-        "  `mx worker kill NAME --forget` (or `mx worker prune --done --forget`).".to_string(),
-    );
+    lines.push("  `mx worker kill NAME --forget` (or `mx worker prune --done --yes`).".to_string());
     lines.push("- mx documents itself: `mx worker spawn --help` and".to_string());
     lines.push("  `mx worker --help` print the exact options, so read them before".to_string());
     lines.push("  working around a missing feature.".to_string());

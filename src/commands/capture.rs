@@ -73,7 +73,7 @@ pub(crate) fn cmd_capture(root: &Path, _tmux: &Tmux, args: &[String]) -> Result<
     // output is exactly what an orchestrator wants to read.
     if !target.has_session(&agent.session) {
         return Err(format!(
-            "worker `{}` has no session",
+            "worker `{0}` has no session; start it again with `mx worker restart {0}`, or every stopped worker with `mx restore`",
             util::display_safe(&agent.name, false)
         ));
     }
