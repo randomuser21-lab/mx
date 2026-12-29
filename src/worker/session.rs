@@ -71,12 +71,14 @@ pub(crate) fn start_session(
     // The record was written before the lock was released, so a concurrent
     // `kill` may have removed it while the session was starting. A session no
     // record tracks is worse than a failed spawn: close it and say so. A
-    // record that is still ours but already terminal (a kill that only marked
-    // it, a denied approval) is the same leak in a quieter form: the harness
+    // record that is still ours but closed (a kill that only marked it, a denied
+    // approval) is the same leak in a quieter form: the harness
     // is live behind a record that says the worker is finished.
     let mut settled = None;
     let started = crate::registry::update(root, agent, |live| {
-        if is_terminal_status(&live.status) {
+        // A quick worker may have reported its result already: that is a launch
+        // that went well, whatever the status.
+        if matches!(&*live.status, "killed" | "denied") {
             settled = Some(live.status.clone());
             return false;
         }

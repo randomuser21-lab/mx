@@ -229,6 +229,20 @@ fn a_kill_during_a_relaunch_wins() {
     }
 }
 
+/// A worker may report its result before `mx` is done launching it. That is a
+/// success: its session stays and so does its status.
+#[test]
+fn a_result_during_a_launch_is_not_a_failure() {
+    let p = spawned("relaunch-quick");
+    let path = record_path(&p);
+    let done = "sed -i 's/\"status\": \"running\"/\"status\": \"done\"/'";
+    on_tmux(&p, "respawn-pane", &format!("{done} '{}'", path.display()));
+    ok(&p, &["worker", "restart", "w"]);
+    assert!(p.fake_sessions().contains("mx-w"), "its session was closed");
+    assert_eq!(field(&p, "status"), "done");
+    assert!(!record(&p).contains("\"starting\""));
+}
+
 /// P2-19: a worker that cannot be restored does not hide the others.
 #[test]
 fn restore_reports_every_worker() {
