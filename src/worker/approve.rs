@@ -19,8 +19,8 @@ pub(crate) fn approve(
     // The launch replaces the record under this same lock: a concurrent
     // `deny`, or a second `approve`, cannot slip in between.
     let lock = crate::registry::lock(root)?;
-    let pending = crate::registry::find(root, name)?
-        .ok_or_else(|| format!("worker `{}` does not exist", display_safe(name, false)))?;
+    let pending =
+        crate::registry::find(root, name)?.ok_or_else(|| super::unknown_worker_error(name))?;
     // The Approve row of the transition matrix (SPEC-01 §4) is the only
     // place that says a pending request may launch: this path mints the
     // worker's record instead of writing its status, so it asks the matrix
@@ -82,8 +82,8 @@ pub(crate) fn deny(root: &Path, name: &str, reason: &str) -> Result<Worker, Stri
     // uses: an approve landing between this snapshot and the write
     // must not be clobbered back to `denied` by a stale record,
     // and `update` re-checks the pending status under the lock.
-    let snapshot = crate::registry::find(root, name)?
-        .ok_or_else(|| format!("worker `{}` does not exist", display_safe(name, false)))?;
+    let snapshot =
+        crate::registry::find(root, name)?.ok_or_else(|| super::unknown_worker_error(name))?;
     if !can_transition(&snapshot.status, "denied", TransitionVia::Deny) {
         return Err(format!(
             "worker `{}` is `{}`; only a pending worker can be denied",

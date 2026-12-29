@@ -96,6 +96,14 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         "config      {}",
         util::display_safe(&project_config_path(root).display().to_string(), false)
     );
+    // Read by an older mx, and still a mark of the project root.
+    let old_config = root.join(".mx/config.toml");
+    if old_config.is_file() {
+        println!(
+            "warning     config      {} is not read; the project config is the file above",
+            util::display_safe(&old_config.display().to_string(), false)
+        );
+    }
     // The one number `--memory-budget` needs and mx cannot know on its own:
     // the budget is declared per worker, so the operator has to see what the
     // host actually has to set it against.
@@ -122,18 +130,17 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
                 format!(" (socket {})", util::display_safe(&tmux.socket, false))
             }
         );
-        // `paste-buffer -p` (bracketed paste) and `#{window_activity}` predate
-        // 2.4; an older server still runs but mis-delivers multiline input and
-        // reports no activity. Warn, never fail: the operator may be pinned.
+        // The newest thing a launch cannot do without is `respawn-pane -c`,
+        // which tmux has since 2.6.
         if let Some((major, minor)) = tmux.version() {
-            if (major, minor) < (2, 4) {
+            if (major, minor) < (2, 6) {
                 println!(
-                    "warning     tmux        version {major}.{minor} is older than 2.4: paste-buffer -p and window_activity may misbehave"
+                    "warning     tmux        version {major}.{minor} is older than 2.6: workers cannot start (respawn-pane has no -c)"
                 );
             }
         }
     } else {
-        println!("tmux        missing");
+        println!("tmux        missing  install tmux 2.6 or later and put it in PATH");
         problems += 1;
     }
     // `which` walks PATH with one `stat` per directory, and doctor asks for
@@ -167,6 +174,9 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
                 if required { ", default harness" } else { "" }
             );
             if required {
+                println!(
+                    "            install it, or set `default_harness` under [general] to one that is installed"
+                );
                 problems += 1;
             }
         }

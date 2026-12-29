@@ -42,11 +42,15 @@ fn push_files(files: &mut Vec<String>, value: &str) {
 /// liveness the record already carries. Refreshing that one record first is
 /// what makes the line true in a fresh process instead of `unknown`.
 fn print_status(root: &Path, name: &str) -> Result<i32, String> {
-    let record = registry::find(root, name)?
-        .ok_or_else(|| format!("unknown worker `{}`", util::display_safe(name, false)))?;
+    let record = registry::find(root, name)?.ok_or_else(|| {
+        format!(
+            "unknown worker `{}`; {}",
+            util::display_safe(name, false),
+            crate::identity::LIST_HINT
+        )
+    })?;
     let mut workers = [record];
-    // The same config `list` reads: a Prime harness's real state lives in the
-    // daemon roster, and a broken config must not hide the record.
+    // The same config `list` reads. A broken one must not hide the record.
     let cfg = Config::load(root).ok();
     // A tmux failure degrades the line, it does not fail it: the refresh
     // already synthesizes `exited`/unknown from what it could see, and the
@@ -397,8 +401,13 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
     // and the status write: a `send` that reopens the worker then sees both or
     // neither. A read-only caller cannot take it, and only queues its status.
     let _lock = registry::lock(root).ok();
-    let worker = registry::find(root, &name)?
-        .ok_or_else(|| format!("unknown worker `{}`", util::display_safe(&name, false)))?;
+    let worker = registry::find(root, &name)?.ok_or_else(|| {
+        format!(
+            "unknown worker `{}`; {}",
+            util::display_safe(&name, false),
+            crate::identity::LIST_HINT
+        )
+    })?;
     let summary = summary.unwrap_or_default();
     let blocked = blocked.unwrap_or_default();
     // The line format has no room for a newline: a second line would be read

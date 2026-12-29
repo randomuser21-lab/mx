@@ -145,7 +145,7 @@ pub(crate) fn cmd_back(cfg: &Config, tmux: &Tmux, args: &[String]) -> Result<i32
         .find(|server| server.has_session(&target))
         .ok_or_else(|| {
             format!(
-                "orchestrator session `{}` is not running",
+                "orchestrator session `{}` is not running; name another with `mx back SESSION`, or set `orchestrator_session` under [general] (`mx config` prints the file)",
                 util::display_safe(&target, false)
             )
         })?;
@@ -258,8 +258,8 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     }
     // CLI-04 exit codes for `wait`, read off the structured outcome
     // `worker::wait` produces: 0 when the wait completed -- a selected
-    // worker finished, every selected worker finished, or the wait ended
-    // early under the caller's own completion rule (an `--idle` settle, or
+    // worker finished (`paused`, `denied` and `exited` count), or the wait
+    // ended early under the caller's own completion rule (an `--idle` settle, or
     // a wedged pane reported under `errors:`). 1 when the deadline was reached with work
     // still unfinished (`outcome.timed_out`: live pending workers and
     // `pending_approval` workers alike, never an idle-settled one),
@@ -267,10 +267,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     // (`outcome.disappeared` non-empty: killed with `--forget`, or
     // respawned under the same name), which the report names under
     // `disappeared:`. Errors from `wait` itself (unknown name, empty
-    // scope, tmux unavailable) exit 1 via `main`'s `Err` arm. There
-    // is no `--json` form to carry a completion field: the text
-    // report printed above remains the human contract, and the
-    // outcome is the machine verdict both surfaces share. Sibling
+    // scope, tmux unavailable) exit 1 via `main`'s `Err` arm. Sibling
     // exits this aligns with, for the one code-side table:
     // `broadcast` exits 1 when nothing was delivered, `spawn-team`
     // exits 1 on any partial team, `submit-result --fail` exits 1 once

@@ -108,16 +108,22 @@ pub(crate) fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The next step after a name no record has.
+pub(crate) const LIST_HINT: &str = "`mx worker list` shows the workers that exist";
+
 /// The error every surface gives for a worker name with no record. One
 /// helper keeps `restart`, `kill` and `send_as` from drifting apart.
 pub(crate) fn unknown_worker_error(name: &str) -> String {
-    format!("worker `{}` does not exist", display_safe(name, false))
+    format!(
+        "worker `{}` does not exist; {LIST_HINT}",
+        display_safe(name, false)
+    )
 }
 
 /// The error `wait` gives for requested names that never resolved.
 pub(crate) fn unknown_wait_error(unknown: &[String]) -> String {
     format!(
-        "unknown worker `{}`",
+        "unknown worker `{}`; {LIST_HINT}",
         unknown
             .iter()
             .map(|n| display_safe(n, false))
