@@ -457,9 +457,9 @@ fn a_message_still_parked_in_the_composer_is_not_a_success() {
     write_config(&p.dir);
     let (ok, _, err) = p.run(&["worker", "spawn", "--name", "kid", "--task", "x"]);
     assert!(ok, "{err}");
-    // The fake pane capture is static, so the payload still shows on the
+    // The fake harness never submits, so the payload still shows on the
     // input line after the recovery Enter as well.
-    let pane = [("MX_FAKE_PANE", "composer: parked-tail")];
+    let pane = [("MX_FAKE_COMPOSER", "composer: ")];
     let stamp_lines = || {
         fs::read_to_string(p.dir.join("stamps.log"))
             .unwrap_or_default()
@@ -484,6 +484,37 @@ fn a_message_still_parked_in_the_composer_is_not_a_success() {
     let (ok, out, err) = p.run(&["worker", "messages", "kid", "--json"]);
     assert!(ok, "{err}");
     assert!(out.contains("\"lines\":[]"), "{out}");
+}
+
+/// A letter that a status bar happens to contain is not a parked message: no
+/// extra Enter, which could confirm a question, and no false failure.
+#[test]
+fn a_one_letter_message_is_not_found_in_the_status_bar() {
+    let p = Project::new("send-one-letter");
+    write_config(&p.dir);
+    spawn_one(&p, "kid");
+    let (ok, _, err) = p.run_env(
+        &["worker", "send", "kid", "y"],
+        &[("MX_FAKE_PANE", "> \n12s busy")],
+    );
+    assert!(ok, "{err}");
+    let stamps = fs::read_to_string(p.dir.join("stamps.log")).unwrap();
+    assert_eq!(stamps.lines().count(), 2, "text and one Enter: {stamps}");
+}
+
+/// The last line of a multi-line message is short and sits above a status bar:
+/// it is parked all the same.
+#[test]
+fn a_parked_multi_line_message_is_seen_above_a_status_bar() {
+    let p = Project::new("send-parked-lines");
+    write_config(&p.dir);
+    spawn_one(&p, "kid");
+    let (ok, _, err) = p.run_env(
+        &["worker", "send", "kid", "fix the test\ngo"],
+        &[("MX_FAKE_COMPOSER", "> ")],
+    );
+    assert!(!ok, "a parked message was reported as delivered");
+    assert!(err.contains("parked"), "{err}");
 }
 
 /// Locate one worker's on-disk record file (<stem>.json under the local

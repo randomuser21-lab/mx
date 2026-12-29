@@ -185,7 +185,11 @@ pub(crate) fn spawn_with_existing(
         agent.status = "pending".into();
         crate::registry::save(root, &agent)?;
         drop(lock);
-        return Ok(Spawned { agent, warnings });
+        return Ok(Spawned {
+            agent,
+            warnings,
+            undelivered: None,
+        });
     }
 
     let plan = kind.driver.spawn_plan(&crate::harness::HarnessCtx {
@@ -266,7 +270,7 @@ pub(crate) fn spawn_with_existing(
     start_session(
         root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent,
     )?;
-    warnings.extend(post_session_warnings(
+    let (notes, undelivered) = post_session_warnings(
         root,
         cfg,
         tmux,
@@ -279,6 +283,11 @@ pub(crate) fn spawn_with_existing(
         &brief_text,
         &harness.name,
         &agent.name,
-    ));
-    Ok(Spawned { agent, warnings })
+    );
+    warnings.extend(notes);
+    Ok(Spawned {
+        agent,
+        warnings,
+        undelivered,
+    })
 }

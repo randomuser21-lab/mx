@@ -37,9 +37,12 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - A harness that stays alive while its model endpoint fails (a 404 model, an
   unreachable provider, an exhausted quota) keeps status `running`/`waiting`:
   `health` is what tells it apart. It is derived from the pane
-  (`#{window_activity}` plus, past three quiet minutes, the sanitized tail), it
-  never writes `status`, and `mx worker wait` reports such a worker under
-  `errors:` rather than blocking until the timeout.
+  (`#{window_activity}` plus, past three quiet minutes, the last lines), it
+  does not write `status`, and `mx worker wait` reports such a worker under
+  `errors:` rather than blocking until the timeout. The one exception is a
+  provider turn failure: when it stays on an unchanged screen for the whole
+  `turn_retry_max` budget, mx writes `error`. That error is marked as inferred
+  (`turn_failures` in the record), so the worker's own report still replaces it.
 - The feedback box is one machine-wide file, and any worker can `mx feedback
   report` into it. Reading it back carries
   the opposite gate (SEC-02): `mx feedback list`/`ls`, `path` and `prune` refuse a

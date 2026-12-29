@@ -158,6 +158,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
     let mut objective = String::new();
     let mut parent = None;
     let mut idle_settle = None;
+    let mut pending_only = false;
     // The structured verdict `worker::wait` already carries, for a script:
     // the text report is the human contract, and a caller that wants to branch
     // on "timed out" or "disappeared" had to parse it.
@@ -196,13 +197,17 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
                 idle_settle = Some(false);
                 i += 1;
             }
+            "--pending" => {
+                pending_only = true;
+                i += 1;
+            }
             "--json" => {
                 json = true;
                 i += 1;
             }
             other if other.starts_with('-') && !named_in(&mut listed, root, &args[i]) => {
                 return Err(format!(
-                    "unknown wait option `{}`\n\n  usage: mx worker wait [NAME...] [--objective NAME] [--parent NAME]\n     [--idle|--no-idle] [--json] [--timeout SEC]",
+                    "unknown wait option `{}`\n\n  usage: mx worker wait [NAME...] [--objective NAME] [--parent NAME]\n     [--pending] [--idle|--no-idle] [--json] [--timeout SEC]",
                     util::display_safe(other, false)
                 ));
             }
@@ -226,6 +231,7 @@ pub(crate) fn cmd_wait(root: &Path, args: &[String]) -> Result<i32, String> {
             objective,
             parent,
             idle_settle,
+            pending_only,
             timeout_secs: timeout,
         },
     )?;

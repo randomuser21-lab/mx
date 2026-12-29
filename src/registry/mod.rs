@@ -33,7 +33,7 @@ pub(crate) use lock::{ensure_state, lock, workers_dir, RegistryLock};
 pub(crate) use lock::{reset_workers_dir_calls, workers_dir_calls};
 pub(crate) use record::{
     can_transition, is_finished_status, is_terminal_status, new_incarnation_token, TransitionVia,
-    Worker, KNOWN_STATUSES, SETTABLE_STATUSES,
+    TurnRecheck, Worker, KNOWN_STATUSES, SETTABLE_STATUSES,
 };
 // Re-exported so every existing `registry::file_stem` call site keeps its
 // spelling; the derivation itself lives in `util` (`src/util/file_stem.rs`).

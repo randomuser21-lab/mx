@@ -78,3 +78,27 @@ fn wedged_wait_ends_early_on_the_reason_and_stays_a_success() {
     assert!(out.contains("a15wedged (error)=running"), "{out}");
     assert!(!out.contains("finished: a15wedged"), "{out}");
 }
+
+/// Waiting for the rest of a scope must not return on the worker that was
+/// already finished, and an empty rest is a success that says so.
+#[test]
+fn pending_ignores_the_workers_that_already_finished() {
+    let p = Project::new("a1-wait-pending");
+    write_config(&p.dir);
+    spawn_one(&p, "early");
+    spawn_one(&p, "late");
+    let (ok, _, err) = p.run(&["worker", "status", "early", "done"]);
+    assert!(ok, "{err}");
+
+    let args = ["worker", "wait", "--parent", "", "--pending"];
+    let (ok, out, err) = p.run(&[&args[..], &["--timeout", "1"][..]].concat());
+    assert!(!ok, "the rest is still running: {err}\n{out}");
+    assert!(out.contains("finished: none. pending: late."), "{out}");
+    assert!(out.contains(". already finished: early=done"), "{out}");
+
+    let (ok, _, err) = p.run(&["worker", "status", "late", "done"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = p.run(&args);
+    assert!(ok, "{err}");
+    assert!(out.contains("nothing left to wait for"), "{out}");
+}

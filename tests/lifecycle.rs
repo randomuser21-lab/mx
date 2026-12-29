@@ -115,14 +115,14 @@ fn a_parked_message_gets_one_more_enter() {
     };
 
     // The pane still shows the payload: the harness swallowed the Enter.
-    // The fake capture is static, so the payload is still there after
+    // The fake never submits, so the payload is still there after
     // the recovery Enter too. That is T4's honest ack (comm04/comm10):
     // `confirm_submitted`'s result propagates through `send_as`, the
     // CLI exits non-zero instead of affirming a parked message.
     let before = keystrokes(&p.dir);
     let (ok, _, err) = p.run_env(
         &["worker", "send", "lead", "ping"],
-        &[("MX_FAKE_PANE", "ping")],
+        &[("MX_FAKE_COMPOSER", "> ")],
     );
     assert!(
         !ok,
@@ -3346,6 +3346,53 @@ fn a_turn_failure_loop_ends_in_error_status_and_a_log_line() {
     assert!(healthy.contains("\"status\":\"running\""), "{healthy}");
 }
 
+fn wait_on_a_failed_turn(tag: &str, envs: &[(&str, &str)]) -> (Project, bool, String) {
+    let p = Project::new(tag);
+    write_config(&p.dir);
+    tst02_add_general_config(&p, "turn_retry_max = 1\nturn_retry_backoff_ms = 1");
+    spawn_one(&p, "kid");
+    let (ok, out, err) = p.run_env(&["worker", "wait", "kid", "--timeout", "4"], envs);
+    assert!(err.is_empty() || err.contains("turn failed"), "{err}");
+    (p, ok, out)
+}
+
+/// A failed turn on a frozen screen spends the retry budget, and `wait` holds
+/// until it is spent. The `error` is only mx's guess, so the worker's own
+/// result replaces it; the result itself is final again.
+#[test]
+fn a_frozen_failed_turn_becomes_an_error_the_worker_can_override() {
+    let (p, ok, out) =
+        wait_on_a_failed_turn("turn-frozen", &[("MX_FAKE_PANE", "turn failed: 503")]);
+    assert!(ok, "{out}");
+    assert!(out.contains("finished: kid."), "{out}");
+    assert_eq!(tst02_disk_status(&p, "kid"), "error");
+
+    let submit = |flag: &str| {
+        p.run(&["worker", "submit-result", "kid", flag, "--summary", "end"])
+            .2
+    };
+    let err = submit("--fail");
+    assert!(!err.contains("refused"), "{err}");
+    let err = submit("--ok");
+    assert!(err.contains("refused"), "a reported error is final: {err}");
+}
+
+/// The words of a past failure stay on the screen of a worker that recovered.
+/// Its screen moves, so it is never condemned and `wait` keeps waiting.
+#[test]
+fn a_failed_turn_on_a_moving_screen_condemns_nobody() {
+    let (p, ok, out) = wait_on_a_failed_turn(
+        "turn-moving",
+        &[
+            ("MX_FAKE_PANE", "turn failed: 503"),
+            ("MX_FAKE_PANE_MOVES", "1"),
+        ],
+    );
+    assert!(!ok, "the wait must reach its timeout: {out}");
+    assert!(out.contains("pending: kid."), "{out}");
+    assert_eq!(tst02_disk_status(&p, "kid"), "running");
+}
+
 /// A status channel a previous incarnation of a name left behind is stale the
 /// moment the name is free again: `spawn` must clear it, or the next refresh
 /// merges the old report into the new record. The channel's timestamp can tie
@@ -4428,7 +4475,7 @@ fn parked_task_recovery_probes_both_capture_shapes() {
     // parked, the retry path runs, both capture shapes must appear.
     let (ok, _, err) = p.run_env(
         &["worker", "send", "lead", "ping"],
-        &[("MX_FAKE_PANE", "ping")],
+        &[("MX_FAKE_COMPOSER", "> ")],
     );
     assert!(!ok, "a parked message must fail the send: {err}");
     let log = p.logged();

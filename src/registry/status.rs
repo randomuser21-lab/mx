@@ -482,7 +482,7 @@ pub(crate) fn merge_status_channels_into(
             // worker is refused - consumed and logged once (D5), the
             // record is left untouched. Judging the snapshot instead
             // would let a concurrent settle slip a revival through.
-            if !can_transition(&live.status, status, TransitionVia::Channel) {
+            if !can_transition(live.reported_status(), status, TransitionVia::Channel) {
                 crate::log::warning(
                     "status channel",
                     &format!(
@@ -500,6 +500,7 @@ pub(crate) fn merge_status_channels_into(
             let prev_status = live.status.clone();
             let mut fresh = live;
             fresh.status = super::record::intern(status);
+            fresh.turn_failures = 0;
             fresh.updated = updated.max(fresh.updated);
             // A status merge is not crash-critical: skip the two fsyncs
             // `save` pays (the record is rebuilt from the channel on the next
@@ -509,6 +510,7 @@ pub(crate) fn merge_status_channels_into(
             if atomic_write_durable(&record_path, &text, false).is_ok() {
                 // Keep the caller's snapshot truthful about what was persisted.
                 w.status = fresh.status.clone();
+                w.turn_failures = 0;
                 w.updated = fresh.updated;
                 if status_changed {
                     super::events::record_transition(root, &fresh, &prev_status, None);

@@ -91,6 +91,9 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
     }
     field_json!("objective", &w.objective);
     field_json!("model", &w.model);
+    if !presentation && w.error_is_inferred() {
+        field!("turn_failures", w.turn_failures.to_string());
+    }
     if !presentation {
         // RG-01: re-emit the unknown pairs this process parsed off this
         // record, in the order it read them, so a downgrade rewrite cannot
