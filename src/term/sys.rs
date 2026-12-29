@@ -618,8 +618,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn flush_pending_drains_and_echoes() {
-        use crate::term::flush::FLUSH_PENDING_MAX;
+    fn drain_ready_empties_what_an_attach_left() {
+        use crate::term::FLUSH_PENDING_MAX;
         use std::io::Write as _;
         use std::os::unix::io::FromRawFd;
 

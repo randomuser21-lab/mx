@@ -741,7 +741,7 @@ fn handle_action(
             // tmux leaves its own input behind (mouse reports, a paste
             // marker). Drop it before the dashboard reads keys again, or the
             // next read turns it into commands.
-            let _ = terminal.flush_pending();
+            terminal.flush_pending();
             if let Err(e) = attached {
                 log::error("dashboard attach", &e);
                 app.toast = Some((format!("attach: {e}"), now_secs()));
