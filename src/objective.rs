@@ -118,10 +118,23 @@ pub(crate) fn write(root: &Path, slug: &str, text: &str) -> Result<PathBuf, Stri
     Ok(path)
 }
 
-/// The objective text, truncated to `MAX_BRIEF_CHARS`. `None` when the file
-/// does not exist, which is not an error: a parent may name an objective it
-/// has not written down yet, and the worker still belongs to that objective.
+/// The objective text for a brief, truncated to `MAX_BRIEF_CHARS`. `None` when
+/// the file does not exist, which is not an error: a parent may name an
+/// objective it has not written down yet, and the worker still belongs to that
+/// objective.
 pub(crate) fn read(root: &Path, slug: &str) -> Option<String> {
+    let text = read_document(root, slug)?;
+    if text.chars().count() <= MAX_BRIEF_CHARS {
+        return Some(text);
+    }
+    let mut cut = text.chars().take(MAX_BRIEF_CHARS).collect::<String>();
+    cut.push_str("\n[...truncated by mx; read the file in full]");
+    Some(cut)
+}
+
+/// The whole objective document, up to `MAX_OBJECTIVE_BYTES`; `None` as in
+/// [`read`].
+pub(crate) fn read_document(root: &Path, slug: &str) -> Option<String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     if slug.trim().is_empty() {
         return None;
@@ -155,16 +168,7 @@ pub(crate) fn read(root: &Path, slug: &str) -> Option<String> {
         .read_to_end(&mut bytes)
         .ok()?;
     let raw = String::from_utf8_lossy(&bytes);
-    let text = raw.trim_end_matches('\u{FFFD}').trim();
-    if text.is_empty() {
-        return Some(String::new());
-    }
-    if text.chars().count() <= MAX_BRIEF_CHARS {
-        return Some(text.to_string());
-    }
-    let mut cut = text.chars().take(MAX_BRIEF_CHARS).collect::<String>();
-    cut.push_str("\n[...truncated by mx; read the file in full]");
-    Some(cut)
+    Some(raw.trim_end_matches('\u{FFFD}').trim().to_string())
 }
 
 /// Every objective in the project, as (slug, path), sorted by slug.

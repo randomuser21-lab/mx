@@ -121,8 +121,21 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
                 ));
             }
             let slug = crate::objective::slug(name);
-            match crate::objective::read(root, &slug) {
+            match crate::objective::read_document(root, &slug) {
                 Some(text) if !text.is_empty() => {
+                    // Only a file mx did not write can pass the limit. Whoever
+                    // edits this output and writes it back must know.
+                    let path = crate::objective::path(root, &slug);
+                    let limit = crate::objective::MAX_OBJECTIVE_BYTES;
+                    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > limit as u64) {
+                        crate::log::warning(
+                            "objective",
+                            &format!(
+                                "only the first {limit} bytes of `{slug}` are shown; the whole document is {}",
+                                path.display()
+                            ),
+                        );
+                    }
                     // The document is written by the orchestrator but lives in
                     // a file mx does not control: keep its line breaks, drop
                     // any escape or control character.
@@ -145,9 +158,17 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
             let mut force = false;
             let mut name = None;
             let mut words = Vec::new();
+            let mut options = true;
             let mut cursor = ArgCursor::new(rest);
             while let Some(arg) = cursor.next() {
                 match arg {
+                    // After `--` every token is NAME or TEXT, so a goal can
+                    // quote `--force` or `--stdin`.
+                    "--" if options => options = false,
+                    other if !options => match name {
+                        None => name = Some(other.to_string()),
+                        Some(_) => words.push(other.to_string()),
+                    },
                     "--stdin" => stdin = true,
                     "--force" | "-f" => force = true,
                     // `--root`/`--socket` written in TEXT are payload, not
@@ -163,7 +184,7 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
                         return Err(unknown_option(
                             "objective",
                             other,
-                            "usage: mx objective write NAME [TEXT...] [--stdin] [--force]",
+                            "usage: mx objective write NAME [--stdin] [--force] [--] [TEXT...]",
                         ))
                     }
                     other => {
@@ -202,6 +223,16 @@ pub(crate) fn cmd_objective(root: &Path, args: &[String]) -> Result<i32, String>
                 ));
             }
             let path = crate::objective::write(root, &slug, &text)?;
+            let chars = text.trim().chars().count();
+            let brief = crate::objective::MAX_BRIEF_CHARS;
+            if chars > brief {
+                crate::log::warning(
+                    "objective",
+                    &format!(
+                        "`{slug}` is {chars} characters: a worker's brief carries the first {brief} and points at the file for the rest"
+                    ),
+                );
+            }
             println!(
                 "{} {}",
                 util::display_safe(&slug, false),

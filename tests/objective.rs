@@ -197,3 +197,28 @@ fn objective_accepts_root_after_the_command() {
     assert!(ok, "{err}");
     assert!(listed.contains("goal-r"), "{listed}");
 }
+
+/// `show` prints the whole document: an agent that reads it, edits it and
+/// writes it back must not lose the part a brief leaves out.
+#[test]
+fn objective_show_prints_a_long_document_in_full() {
+    let p = Project::new("objective-long");
+    write_config(&p.dir);
+    let text = format!("{} the end", "x".repeat(3000));
+    let (ok, _, err) = p.run(&["objective", "write", "long", &text]);
+    assert!(ok, "{err}");
+    assert!(err.contains("carries the first 2000"), "{err}");
+    let (ok, shown, err) = p.run(&["objective", "show", "long"]);
+    assert!(ok, "{err}");
+    assert_eq!(shown.trim_end(), text);
+}
+
+#[test]
+fn objective_write_takes_everything_after_a_double_dash_as_text() {
+    let p = Project::new("objective-dashes");
+    write_config(&p.dir);
+    let (ok, _, err) = p.run(&["objective", "write", "g", "--", "never", "--force", "it"]);
+    assert!(ok, "{err}");
+    let (_, shown, _) = p.run(&["objective", "show", "g"]);
+    assert_eq!(shown.trim_end(), "never --force it");
+}
