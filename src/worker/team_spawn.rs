@@ -1,94 +1,132 @@
 use super::{
-    build_brief, build_envs, check_name, depth_in, is_finished_status, launch_vars, plan_stream,
-    ready_to_start, refresh_statuses, request_parent, resolve_harness, resolve_objective,
-    resolve_working_dir, session_name, session_slug, spawn, MachineVars, SpawnRequest, Spawned,
-    StreamBudget, StreamPlan, TeamSpawned, MAX_TEAM,
+    build_brief, build_envs, check_name, depth_in, descendants_from, is_finished_status,
+    launch_vars, plan_stream, ready_to_start, refresh_statuses_full, request_parent,
+    resolve_harness, resolve_objective, resolve_working_dir, session_name, session_slug,
+    socket_ref, spawn, tmux_for, MachineVars, SpawnRequest, Spawned, StreamBudget, StreamPlan,
+    TeamSpawned, MAX_TEAM,
 };
 use crate::config::Config;
+use crate::registry::Listing;
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How many members are launched at the same time. The launches share one
 /// registry lock with a timeout, so an unbounded batch makes its own members
 /// fail on it.
 const MAX_LAUNCHES: usize = 8;
 
-/// Poll the registry until at least one of `names` reaches a finished status
-/// (or its pane is gone), or `timeout` elapses. Returns the names that settled
-/// and whether the timeout was hit.
+/// The pause between two looks at the started members.
+const POLL: Duration = Duration::from_millis(250);
+
+/// How long finished members may block the stream before mx says so. A harness
+/// that exits by itself after its report needs a moment to do it.
+const IDLE_WARN: Duration = Duration::from_secs(5);
+
+/// How long the stream waits for a finished member's process to end when
+/// nothing else can make room. It is long enough for a caller that kills its
+/// workers one by one, and it keeps the others from blocking for the whole
+/// stream timeout on something that may never happen.
+const IDLE_GRACE: Duration = Duration::from_secs(120);
+
+/// What a started member still uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Usage {
+    /// It works on its task: it holds a slot and its memory.
+    Running,
+    /// It reported, or never got its task, but its process is still there: it
+    /// holds its memory only.
+    Idle,
+    /// Its process ended.
+    Gone,
+}
+
+struct Started {
+    index: usize,
+    name: String,
+    /// The task never reached the pane, so no report will come.
+    undelivered: bool,
+    usage: Usage,
+    /// `close_done` could not close the session; it is not tried again.
+    close_failed: bool,
+}
+
+/// Read again what every started member uses. All of them are judged each
+/// time: a finished worker that gets a new message runs again, and so does one
+/// that was restarted.
 ///
-/// The stream needs "did anything free up", not the full `wait` report: it
-/// returns as soon as the first member settles so the next one can take that
-/// slot, and it must not call a quiet pane finished. A finished status or a
-/// dead pane is the only thing that frees memory, so it is the only thing
-/// that settles a member here.
-pub(crate) fn settle_any(
+/// With `close_done`, the session of a member that reported `done` is closed.
+/// Only `done`: an `error` can be a guess made from the screen, and its pane
+/// is the evidence. A member that still has unfinished children is left alone,
+/// or they would report to nobody.
+fn observe(
     root: &Path,
     cfg: &Config,
-    names: &[String],
-    timeout: Duration,
-) -> (Vec<String>, bool) {
-    let deadline = std::time::Instant::now() + timeout;
-    let mut settled = Vec::new();
-    let mut live: Vec<String> = names.to_vec();
-    // The previous pass's listing, recycled so an unchanged record is moved
-    // across instead of re-read and re-parsed on every poll.
-    let mut prev: Option<crate::registry::Listing> = None;
-    loop {
-        let Ok(crate::registry::Listing {
-            pass, mut workers, ..
-        }) = crate::registry::list_snapshot(root, prev.take())
-        else {
-            // A registry that cannot be read is not an empty one: retrying is
-            // the only honest answer, and the deadline still bounds it.
-            if std::time::Instant::now() >= deadline {
-                return (settled, true);
-            }
-            std::thread::sleep(Duration::from_millis(250));
+    started: &mut [Started],
+    close_done: bool,
+    prev: &mut Option<Listing>,
+) {
+    // A registry that cannot be read is not an empty one: keep the last answer
+    // and let the caller try again.
+    let Ok(Listing {
+        pass, mut workers, ..
+    }) = crate::registry::list_snapshot(root, prev.take())
+    else {
+        return;
+    };
+    let (warning, panes) = refresh_statuses_full(root, Some(cfg), &mut workers, true);
+    if let Some(warning) = warning {
+        crate::log::warning("team settle", &warning);
+    }
+    for member in started.iter_mut() {
+        let Some(worker) = workers.iter().find(|w| &*w.name == member.name.as_str()) else {
+            member.usage = Usage::Gone;
             continue;
         };
-        // The wait deadline is the contract here; a refresh warning is
-        // logged where the project log can find it, never swallowed.
-        let warning = refresh_statuses(root, Some(cfg), &mut workers, true);
-        if let Some(warning) = warning {
-            crate::log::warning("team settle", &warning);
-        }
-        live.retain(|name| {
-            let Some(worker) = workers.iter().find(|w| &*w.name == name.as_str()) else {
-                // A record that vanished is settled: it no longer holds a
-                // slot, and dropping it from `live` without reporting it
-                // would leave the caller's `running` spinning on a name that
-                // can never settle again.
-                settled.push(name.clone());
-                return false;
-            };
-            if is_finished_status(&worker.status) {
-                settled.push(name.clone());
-                return false;
+        // A server that did not answer says nothing about the process.
+        let alive = panes.get(socket_ref(worker)).is_none_or(|by| {
+            by.iter()
+                .any(|((session, _), pane)| *session == *worker.session && pane.alive)
+        });
+        member.usage = if !alive {
+            Usage::Gone
+        } else if member.undelivered || is_finished_status(&worker.status) {
+            Usage::Idle
+        } else {
+            Usage::Running
+        };
+        if close_done
+            && member.usage == Usage::Idle
+            && &*worker.status == "done"
+            && !member.close_failed
+            && descendants_from(&workers, &worker.name)
+                .iter()
+                .all(|child| is_finished_status(&child.status))
+        {
+            match tmux_for(worker).kill_session(&worker.session) {
+                Ok(()) => member.usage = Usage::Gone,
+                Err(e) => {
+                    member.close_failed = true;
+                    crate::log::warning(
+                        "spawn-team",
+                        &format!(
+                            "cannot close the session of `{}`: {}",
+                            display_safe(&worker.name, false),
+                            display_safe(&e, false)
+                        ),
+                    );
+                }
             }
-            true
-        });
-        // Return as soon as one member settles: the caller fills that slot
-        // with the next member instead of waiting for the whole running set.
-        if !settled.is_empty() {
-            return (settled, false);
         }
-        if live.is_empty() {
-            return (settled, false);
-        }
-        if std::time::Instant::now() >= deadline {
-            return (settled, true);
-        }
-        prev = Some(crate::registry::Listing {
-            pass,
-            steady: false,
-            workers,
-        });
-        std::thread::sleep(Duration::from_millis(250));
     }
+    *prev = Some(Listing {
+        pass,
+        steady: false,
+        workers,
+    });
 }
+
 /// How an error names one member: its place in the spec and its name.
 fn member_label(index: usize, request: &SpawnRequest) -> String {
     format!(
@@ -166,14 +204,12 @@ fn check_member_launch(
 /// return value says exactly which of them were created, and the caller
 /// decides whether a partial team is useful.
 ///
-/// The budget is optional, and with none this is the batch it always was:
-/// every member starts at once. With one, the members start in spec order, at
-/// most `cap` at a time and only while their declared memory adds up to the
-/// budget; as a member settles the next one takes its place. The call still
-/// returns once, with one report: it is synchronous from the caller's view,
-/// and the price of that is the settle timeout — a member that has not settled
-/// by then leaves the rest of the team in `deferred` instead of blocking
-/// forever.
+/// The budget is optional, and with none every member starts without waiting
+/// for another one to finish. With one, the members start in spec order, at
+/// most `cap` working at a time and only while the declared memory of the
+/// processes still there adds up to the budget. The call returns once, with
+/// one report, as soon as the last member is launched; when the stream has to
+/// stop before that, the members it did not start are in `deferred`.
 pub(crate) fn spawn_team(
     root: &Path,
     cfg: &Config,
@@ -310,6 +346,7 @@ pub(crate) fn spawn_team(
             requests,
             &plan,
             settle_timeout(budget.settle_secs),
+            budget.close_done,
             &mut launch,
         );
     } else {
@@ -328,11 +365,12 @@ pub(crate) fn spawn_team(
     Ok(launch)
 }
 
-/// How long a stream waits for members to settle before it stops and reports
-/// the rest as deferred. A batch run can take an hour, so the default is
-/// generous; `--stream-timeout` is the caller's own bound.
+/// How long a stream may take in all, from its first launch to its last. It is
+/// not a limit per member, and it does not cover the work of the members
+/// launched last: nothing waits for them. A batch run can take an hour, so the
+/// default is generous; `--stream-timeout` is the caller's own bound.
 pub(crate) const DEFAULT_SETTLE_SECS: u64 = 3600;
-/// Upper bound on one settle wait, so a typo cannot wedge a caller for a day.
+/// Upper bound on one stream, so a typo cannot wedge a caller for a day.
 pub(crate) const MAX_SETTLE_SECS: u64 = 86_400;
 
 pub(crate) fn settle_timeout(secs: u64) -> Duration {
@@ -401,75 +439,104 @@ fn spawn_batch(
         .collect()
 }
 
-/// Start the team in streaming order: as many as the plan allows, then wait
-/// for one to settle, then the next. See `spawn_team`.
-pub(crate) fn launch_streaming(
+/// Start the team in streaming order: as many as the plan allows, then the
+/// next ones as room appears, until the last member is launched. See
+/// `spawn_team`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one caller, which holds each of them as a separate value"
+)]
+fn launch_streaming(
     root: &Path,
     cfg: &Config,
     tmux: &Tmux,
     requests: Vec<SpawnRequest>,
     plan: &StreamPlan,
     timeout: Duration,
+    close_done: bool,
     out: &mut TeamSpawned,
 ) {
-    let mut slots: Vec<Option<SpawnRequest>> = requests.into_iter().map(Some).collect();
-    let deadline = std::time::Instant::now() + timeout;
-    let mut next = 0usize;
-    // In-flight members as (index, name): the slot is taken when a member
-    // starts, so the name has to be carried alongside the index.
-    let mut running: Vec<(usize, String)> = Vec::new();
-    while next < slots.len() || !running.is_empty() {
-        let in_flight: Vec<usize> = running.iter().map(|(index, _)| *index).collect();
-        let ready = ready_to_start(plan, &in_flight, next);
-        if !ready.is_empty() {
-            let batch: Vec<(usize, SpawnRequest)> = ready
+    let deadline = Instant::now() + timeout;
+    let mut waiting = requests.into_iter().enumerate().peekable();
+    let mut started: Vec<Started> = Vec::new();
+    let mut prev: Option<Listing> = None;
+    // Since when only finished members block the stream, and whether mx said so.
+    let mut blocked: Option<Instant> = None;
+    let mut warned = false;
+    while let Some(&(next, _)) = waiting.peek() {
+        if Instant::now() >= deadline {
+            out.stopped = Some("the stream timeout passed".to_string());
+            break;
+        }
+        let using = |usage: Usage| -> Vec<usize> {
+            started
                 .iter()
-                .map(|&index| {
-                    (
-                        index,
-                        slots[index].take().expect("a member starts at most once"),
-                    )
-                })
-                .collect();
-            next = ready[ready.len() - 1] + 1;
-            // A whole wave starts concurrently; the cap still bounds how
-            // many sessions are being created at once.
-            for (index, name, result) in spawn_batch(root, cfg, tmux, batch) {
-                match result {
-                    Ok(spawned) => {
-                        // A member without its task will never settle, so
-                        // it must not hold a slot.
-                        if spawned.undelivered.is_none() {
-                            running.push((index, name));
-                        }
-                        out.created.push(spawned);
-                    }
-                    Err(e) => out.failed.push((name, e)),
+                .filter(|member| member.usage == usage)
+                .map(|member| member.index)
+                .collect()
+        };
+        let (running, idle) = (using(Usage::Running), using(Usage::Idle));
+        let ready = ready_to_start(plan, &running, &idle, next);
+        if ready.is_empty() {
+            if running.is_empty() {
+                let since = *blocked.get_or_insert_with(Instant::now);
+                let holders = || {
+                    started
+                        .iter()
+                        .filter(|member| member.usage == Usage::Idle)
+                        .map(|member| display_safe(&member.name, false))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if since.elapsed() >= IDLE_GRACE {
+                    out.stopped = Some(format!(
+                        "no memory left: the sessions of finished members are still open ({})",
+                        holders()
+                    ));
+                    break;
                 }
+                if since.elapsed() >= IDLE_WARN && !warned {
+                    warned = true;
+                    crate::log::warning(
+                        "spawn-team",
+                        &format!(
+                            "waiting for memory: finished members keep their process ({}); close them with `mx worker kill NAME`, or start the team with --close-done",
+                            holders()
+                        ),
+                    );
+                }
+            } else {
+                blocked = None;
+            }
+            std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+            observe(root, cfg, &mut started, close_done, &mut prev);
+            continue;
+        }
+        blocked = None;
+        let batch: Vec<(usize, SpawnRequest)> = waiting.by_ref().take(ready.len()).collect();
+        for (index, name, result) in spawn_batch(root, cfg, tmux, batch) {
+            match result {
+                Ok(spawned) => {
+                    let undelivered = spawned.undelivered.is_some();
+                    started.push(Started {
+                        index,
+                        name,
+                        undelivered,
+                        usage: if undelivered {
+                            Usage::Idle
+                        } else {
+                            Usage::Running
+                        },
+                        close_failed: false,
+                    });
+                    out.created.push(spawned);
+                }
+                Err(e) => out.failed.push((name, e)),
             }
         }
-        if running.is_empty() && next >= slots.len() {
-            // Nothing in flight and nothing startable: the team is either
-            // done or the plan is stuck. A lone member over the budget is
-            // allowed through, so the stuck case needs a zero cap, which the
-            // plan never produces.
-            break;
-        }
-        let names: Vec<String> = running.iter().map(|(_, name)| name.clone()).collect();
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let (settled, hit_timeout) = settle_any(root, cfg, &names, remaining);
-        running.retain(|(_, name)| !settled.iter().any(|done| done == name));
-        // The settle budget is a deadline, not a "no progress" signal: once it
-        // passed, the members that never started are `deferred`, whatever the
-        // last poll also settled. Starting another wave here overran the
-        // caller's budget by a whole spawn.
-        if hit_timeout {
-            break;
-        }
     }
-    for slot in slots.iter().skip(next).flatten() {
-        out.deferred.push(slot.name.trim().to_string());
-    }
+    out.deferred
+        .extend(waiting.map(|(_, request)| request.name.trim().to_string()));
 }
 
 #[cfg(test)]

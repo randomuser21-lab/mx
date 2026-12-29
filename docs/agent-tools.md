@@ -83,7 +83,7 @@ reached".
 ```
 mx worker spawn-team SPEC.json [--open] [--approve|--no-approve]
                        [--max-in-flight N] [--memory-budget MB]
-                       [--stream-timeout SECS]
+                       [--stream-timeout SECS] [--close-done]
 mx worker spawn-team --file SPEC.json
 ```
 
@@ -129,11 +129,16 @@ rolled back — and the report names exactly which ones:
 
 `deferred` appears only when a stream stopped early. `--max-in-flight` and
 `--memory-budget` turn the batch into a stream: members start in spec order, at
-most N at a time and only while the declared memory of the running members adds
-up to the budget, and the next one starts as one finishes. A member that
-declares no `memory_mb` is assumed to cost an even share of the budget. The call
-is still synchronous: `--stream-timeout SECS` (default 3600) stops the stream
-and lists the members that never started under `deferred`.
+most N at a time and only while their declared memory adds up to the budget, and
+the next one starts as one finishes. A member's memory counts until its process
+ends, so a harness that waits at its prompt after its report still holds it:
+kill it, or pass `--close-done` (spec key `close_done`) to close the session of
+each `done` member while others wait. When only finished members hold the
+memory, the stream stops after two minutes. A member that declares no
+`memory_mb` is assumed to cost an even share of the budget. The call returns as
+soon as the last member is launched; `--stream-timeout SECS` (default 3600)
+bounds the whole launch, and the members that never started are listed under
+`deferred`.
 
 Exit status is 0 when every member either started or was recorded `pending` for
 approval, and 1 when no member started, when any member failed after preflight,

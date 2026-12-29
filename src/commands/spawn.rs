@@ -311,6 +311,7 @@ pub(crate) fn cmd_spawn_team(
     let mut max_in_flight: Option<usize> = None;
     let mut memory_budget: Option<u64> = None;
     let mut settle_secs: Option<u64> = None;
+    let mut close_done = false;
     // Approval gate: absent leaves general.default_approve in charge.
     let mut approve: Option<bool> = None;
     let mut cursor = ArgCursor::new(args);
@@ -321,6 +322,7 @@ pub(crate) fn cmd_spawn_team(
             }
             "--approve" => approve = Some(true),
             "--no-approve" => approve = Some(false),
+            "--close-done" => close_done = true,
             "--max-in-flight" => {
                 let raw = cursor.flag_value("--max-in-flight needs a number of members")?;
                 let members = stream_limit(raw, "--max-in-flight", "members")?;
@@ -345,7 +347,7 @@ pub(crate) fn cmd_spawn_team(
                 return Err(unknown_option(
                     "spawn-team",
                     other,
-                    "usage: mx worker spawn-team --file SPEC.json [--open] [--approve|--no-approve] [--max-in-flight N] [--memory-budget MB] [--stream-timeout SECS]\n  run `mx worker spawn-team --help` for the spec shape",
+                    "usage: mx worker spawn-team --file SPEC.json [--open] [--approve|--no-approve] [--max-in-flight N] [--memory-budget MB] [--stream-timeout SECS] [--close-done]\n  run `mx worker spawn-team --help` for the spec shape",
                 ))
             }
             other => {
@@ -394,7 +396,14 @@ pub(crate) fn cmd_spawn_team(
         max_in_flight: max_in_flight.or(spec_budget.max_in_flight),
         memory_mb: memory_budget.or(spec_budget.memory_mb),
         settle_secs: settle_secs.unwrap_or(spec_budget.settle_secs),
+        close_done: close_done || spec_budget.close_done,
     };
+    if budget.close_done && budget.max_in_flight.is_none() && budget.memory_mb.is_none() {
+        return Err(
+            "--close-done makes room for the members that wait for their turn: use it with --max-in-flight or --memory-budget"
+                .to_string(),
+        );
+    }
     let mut requests = spec.requests(Some(parent.as_str()), &cfg.general.default_harness);
     // Parity with single `spawn`: `TeamSpec::requests` leaves `pending` at
     // its default (`false`), so apply `--approve`/`--no-approve`, or
@@ -450,9 +459,10 @@ pub(crate) fn cmd_spawn_team(
         log::warning(
             "spawn-team",
             &format!(
-                "streaming stopped before {} of {} members started (settle timeout): {}",
+                "streaming stopped before {} of {} members started: {}; not started: {}",
                 team.deferred.len(),
                 team.created.len() + team.failed.len() + team.deferred.len(),
+                team.stopped.as_deref().unwrap_or("stopped"),
                 team.deferred.join(", ")
             ),
         );

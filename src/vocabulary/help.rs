@@ -490,7 +490,7 @@ Usage:
   mx worker spawn-team --file SPEC.json [--open]
                        [--approve|--no-approve]
                        [--max-in-flight N] [--memory-budget MB]
-                       [--stream-timeout SECS]
+                       [--stream-timeout SECS] [--close-done]
   mx worker spawn-team SPEC.json
 
 The spec is a plain JSON object, so a team a worker describes can be replayed
@@ -524,17 +524,21 @@ Streaming:
 By default every member starts at once. --max-in-flight N (spec key
 "max_in_flight") and --memory-budget MB (spec key "memory_budget_mb") turn
 the batch into a stream: members start in spec order, at most N at a
-time, and only while the memory the running members declare adds up to MB. As
-a member finishes (or its session dies) the next one takes its place. A member
-that declares no memory_mb is assumed to cost an even share of the budget, so
---memory-budget alone runs one member at a time unless members declare their
-own footprint.
+time, and only while the memory the members declare adds up to MB. As a member
+finishes (or its session dies) the next one takes its place. Its memory counts
+until its process ends: a harness that waits at its prompt after its report
+still uses it. Close it with `mx worker kill NAME`, or pass --close-done (spec
+key "close_done": true), which closes the session of each `done` member while
+others wait to start. When only finished members hold the memory, the stream
+stops after two minutes. A member that declares no memory_mb is assumed to cost
+an even share of the budget, so --memory-budget alone runs one member at a time
+unless members declare their own footprint.
 
-The call still returns once, with one report: it is synchronous from the
-caller's point of view. The price is --stream-timeout SECS (default 3600): a
-member that has not settled by then stops the stream, and the members that
-never started are listed in "deferred" instead of blocking forever. A team that
-was never fully started exits 1.
+The call returns once, with one report, as soon as the last member is launched:
+it does not wait for the work. --stream-timeout SECS (default 3600) is the time
+for the whole launch, not per member: when it passes, the stream stops and the
+members that never started are listed in "deferred". A team that was never fully
+started exits 1.
 
 Budget values are whole numbers: anything else is refused by name, on the
 command line and in a spec file. In a spec file null and 0 mean "not set"; the
@@ -569,8 +573,9 @@ Options:
   --file, -f PATH      path to the JSON spec
   --open               attach to the first created session
   --max-in-flight N    at most N members running at once
-  --memory-budget MB   declared memory the running members may add up to
-  --stream-timeout SECS  seconds to wait for a member to settle (default 3600)
+  --memory-budget MB   declared memory the open members may add up to
+  --stream-timeout SECS  seconds the whole launch may take (default 3600)
+  --close-done         close the session of a done member to make room
 
 Afterwards:
   mx worker list --objective de-risk-mx     the team and its statuses

@@ -885,23 +885,9 @@ fn spawn_team_accepts_any_spelling_of_its_directory() {
     }
 }
 
-/// Streaming replaces a finished member right away: with a cap of one, the
-/// next member starts as soon as the running one reports done, not when the
-/// whole team has finished.
-#[test]
-fn spawn_team_replaces_each_member_as_it_settles() {
-    let p = Project::new("team-rolling");
-    write_config(&p.dir);
-    let spec = p.dir.join("rolling.json");
-    fs::write(
-        &spec,
-        r#"{"workers": [
-  {"name": "one", "task": "a"},
-  {"name": "two", "task": "b"},
-  {"name": "three", "task": "c"}
-]}"#,
-    )
-    .unwrap();
+/// Run `spawn-team` in the background, for a stream that needs its members to
+/// report while it runs.
+fn start_team(p: &Project, spec: &str, flags: &[&str]) -> std::process::Child {
     let path = format!(
         "{}:{}",
         p.dir.display(),
@@ -909,83 +895,134 @@ fn spawn_team_replaces_each_member_as_it_settles() {
     );
     let mut command = Command::new(mx());
     command
-        .args([
-            "worker",
-            "spawn-team",
-            "--file",
-            spec.to_str().unwrap(),
-            "--max-in-flight",
-            "1",
-            "--stream-timeout",
-            "30",
-        ])
+        .args(["worker", "spawn-team", "--file", spec])
+        .args(flags)
         .current_dir(&p.dir)
         .env("PATH", path);
     scrub_worker_env(&mut command);
-    command.env("MX_STATE_HOME", p.dir.join("state-home"));
-    command.env("HOME", p.dir.join("test-home"));
-    let child = command
+    command
+        .env("MX_STATE_HOME", p.dir.join("state-home"))
+        .env("HOME", p.dir.join("test-home"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
-    let wait_for_session = |name: &str| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            if p.logged().contains(&format!("new-session -d -s {name}")) {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "session {name} did not start:\n{}",
-                p.logged()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        .unwrap()
+}
+
+/// Wait until the tmux log has `text` after the session `mx-<name>` was made.
+fn wait_in_log(p: &Project, name: &str, text: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let log = p.logged();
+        if log
+            .find(&format!("new-session -d -s mx-{name} "))
+            .is_some_and(|at| log[at..].contains(text))
+        {
+            return;
         }
-    };
-    // Wait until the spawn returned and the settle loop is running, so the
-    // status write cannot race the tail of `start_session`.
-    let wait_for_settle = |name: &str| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let log = p.logged();
-            if let Some(at) = log.find(&format!("new-session -d -s {name}")) {
-                if log[at..].contains("list-panes -a") {
-                    return;
-                }
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "session {name} did not finish starting:\n{}",
-                p.logged()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    };
-    wait_for_session("mx-one");
-    wait_for_settle("mx-one");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "`{text}` never followed the start of {name}:\n{log}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Streaming replaces a finished member right away: with a cap of one, the
+/// next member starts as soon as the running one reports done. The command
+/// returns after the last launch, while that member still works.
+#[test]
+fn spawn_team_replaces_each_member_as_it_settles() {
+    let p = Project::new("team-rolling");
+    write_config(&p.dir);
+    let spec = write_members(&p, 3, "");
+    let child = start_team(
+        &p,
+        &spec,
+        &["--max-in-flight", "1", "--stream-timeout", "30"],
+    );
+    // The listing is the stream looking at its members: the start is over, so
+    // the status write cannot race its tail.
+    wait_in_log(&p, "m1", "list-panes -a");
     assert!(
-        !p.logged().contains("new-session -d -s mx-two"),
+        !p.logged().contains("new-session -d -s mx-m2"),
         "a second member started while the first was still running:\n{}",
         p.logged()
     );
-    let (ok, _, err) = p.run(&["worker", "status", "one", "done"]);
+    let (ok, _, err) = p.run(&["worker", "status", "m1", "done"]);
     assert!(ok, "{err}");
-    wait_for_session("mx-two");
-    wait_for_settle("mx-two");
-    let (ok, _, err) = p.run(&["worker", "status", "two", "done"]);
+    wait_in_log(&p, "m2", "list-panes -a");
+    let (ok, _, err) = p.run(&["worker", "status", "m2", "done"]);
     assert!(ok, "{err}");
-    wait_for_session("mx-three");
-    wait_for_settle("mx-three");
-    let (ok, _, err) = p.run(&["worker", "status", "three", "done"]);
+    let settled = std::time::Instant::now();
+    let output = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    let err = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(output.status.success(), "{out}\n{err}");
+    assert!(
+        settled.elapsed() < std::time::Duration::from_secs(10),
+        "the command waited for the last member to finish"
+    );
+    assert!(!out.contains("deferred"), "{out}");
+    for name in ["m1", "m2", "m3"] {
+        assert!(out.contains(&format!("\"name\":\"{name}\"")), "{out}");
+    }
+}
+
+/// A finished harness that waits at its prompt still uses its memory, so its
+/// place is not given away while its session is open.
+#[test]
+fn a_done_member_keeps_its_share_of_the_memory_budget() {
+    let p = Project::new("team-memory");
+    write_config(&p.dir);
+    let spec = write_members(&p, 2, "");
+    let child = start_team(
+        &p,
+        &spec,
+        &["--memory-budget", "100", "--stream-timeout", "3"],
+    );
+    wait_in_log(&p, "m1", "list-panes -a");
+    let (ok, _, err) = p.run(&["worker", "status", "m1", "done"]);
     assert!(ok, "{err}");
     let output = child.wait_with_output().unwrap();
     let out = String::from_utf8_lossy(&output.stdout).to_string();
-    let err_out = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(output.status.success(), "{out}\n{err_out}");
+    assert!(!output.status.success(), "{out}");
+    assert!(out.contains("\"deferred\":[\"m2\"]"), "{out}");
+    assert_eq!(open_sessions(&p), ["mx-m1"]);
+}
+
+/// `--close-done` closes the session of a done member to make room, and its
+/// record still says `done`.
+#[test]
+fn close_done_makes_room_for_the_next_member() {
+    let p = Project::new("team-close-done");
+    write_config(&p.dir);
+    let spec = write_members(&p, 2, "");
+    let (ok, _, err) = p.run(&["worker", "spawn-team", "--file", &spec, "--close-done"]);
+    assert!(!ok && err.contains("--max-in-flight"), "{err}");
+    let child = start_team(
+        &p,
+        &spec,
+        &[
+            "--memory-budget",
+            "100",
+            "--close-done",
+            "--stream-timeout",
+            "30",
+        ],
+    );
+    wait_in_log(&p, "m1", "list-panes -a");
+    let (ok, _, err) = p.run(&["worker", "status", "m1", "done"]);
+    assert!(ok, "{err}");
+    let output = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "{out}");
     assert!(!out.contains("deferred"), "{out}");
-    for name in ["one", "two", "three"] {
-        assert!(out.contains(&format!("\"name\":\"{name}\"")), "{out}");
-    }
+    assert_eq!(open_sessions(&p), ["mx-m2"]);
+    let (_, json, _) = p.run(&["worker", "list", "--json"]);
+    assert!(
+        record_segment(&json, "m1").contains("\"status\":\"done\""),
+        "{json}"
+    );
 }
