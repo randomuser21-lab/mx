@@ -109,6 +109,11 @@ pub(crate) fn is_combining_mark(cp: u32) -> bool {
         .is_some_and(|&(lo, _hi)| lo <= cp)
 }
 
+/// The tag characters that spell a region after U+1F3F4 (the flag of England).
+fn is_emoji_tag(cp: u32) -> bool {
+    (0xe0020..=0xe007f).contains(&cp)
+}
+
 pub(crate) fn char_width(ch: char) -> usize {
     let cp = ch as u32;
     if cp == 0 || ch.is_control() {
@@ -129,17 +134,21 @@ pub(crate) fn char_width(ch: char) -> usize {
     // combining mark is U+0300 and every bidi control is far above it.
     if is_combining_mark(cp)
         || is_bidi_control(ch)
-        || cp == 0x200b
-        || cp == 0x200c
-        || cp == 0x200d
+        || (0x200b..=0x200f).contains(&cp)
+        || (0x2060..=0x2064).contains(&cp)
+        || cp == 0x061c
         || cp == 0xfeff
+        || is_emoji_tag(cp)
     {
         return 0;
     }
-    // East Asian wide/fullwidth ranges, enough for terminal layout.
-    // Emoji presentation and pictographs. Several blocks outside the
-    // 1F300-1F64F range are 2 columns wide in most terminals.
+    // East Asian wide/fullwidth ranges, enough for terminal layout. From
+    // U+1F000 up they follow the East_Asian_Width property: the pictograph
+    // blocks hold narrow symbols too (U+1F5A5, U+1F6E0), which only a VS16
+    // makes two columns wide.
     if cp == 0x2b50
+        || (0x2b1b..=0x2b1c).contains(&cp)
+        || (0x2329..=0x232a).contains(&cp)
         || cp == 0x2b55
         || cp == 0x231a
         || cp == 0x231b
@@ -174,17 +183,47 @@ pub(crate) fn char_width(ch: char) -> usize {
         || cp == 0x27bf
         || (0x1100..=0x115f).contains(&cp)
         || (0x2e80..=0xa4cf).contains(&cp)
+        || (0xa960..=0xa97c).contains(&cp)
         || (0xac00..=0xd7a3).contains(&cp)
         || (0xf900..=0xfaff).contains(&cp)
+        || (0xfe10..=0xfe19).contains(&cp)
         || (0xfe30..=0xfe6f).contains(&cp)
         || (0xff00..=0xff60).contains(&cp)
         || (0xffe0..=0xffe6).contains(&cp)
-        || (0x1f300..=0x1f64f).contains(&cp)
-        || (0x1f680..=0x1f6ff).contains(&cp)
-        || (0x1f700..=0x1f77f).contains(&cp)
-        || (0x1f780..=0x1f7ff).contains(&cp)
-        || (0x1f800..=0x1f8ff).contains(&cp)
-        || (0x1f900..=0x1f9ff).contains(&cp)
+        || (0x16fe0..=0x1b2ff).contains(&cp)
+        || cp == 0x1f004
+        || cp == 0x1f0cf
+        || cp == 0x1f18e
+        || (0x1f191..=0x1f19a).contains(&cp)
+        || (0x1f200..=0x1f320).contains(&cp)
+        || (0x1f32d..=0x1f335).contains(&cp)
+        || (0x1f337..=0x1f37c).contains(&cp)
+        || (0x1f37e..=0x1f393).contains(&cp)
+        || (0x1f3a0..=0x1f3ca).contains(&cp)
+        || (0x1f3cf..=0x1f3d3).contains(&cp)
+        || (0x1f3e0..=0x1f3f0).contains(&cp)
+        || cp == 0x1f3f4
+        || (0x1f3f8..=0x1f43e).contains(&cp)
+        || cp == 0x1f440
+        || (0x1f442..=0x1f4fc).contains(&cp)
+        || (0x1f4ff..=0x1f53d).contains(&cp)
+        || (0x1f54b..=0x1f54e).contains(&cp)
+        || (0x1f550..=0x1f567).contains(&cp)
+        || cp == 0x1f57a
+        || (0x1f595..=0x1f596).contains(&cp)
+        || cp == 0x1f5a4
+        || (0x1f5fb..=0x1f64f).contains(&cp)
+        || (0x1f680..=0x1f6c5).contains(&cp)
+        || cp == 0x1f6cc
+        || (0x1f6d0..=0x1f6d2).contains(&cp)
+        || (0x1f6d5..=0x1f6df).contains(&cp)
+        || (0x1f6eb..=0x1f6ec).contains(&cp)
+        || (0x1f6f4..=0x1f6fc).contains(&cp)
+        || (0x1f7e0..=0x1f7eb).contains(&cp)
+        || cp == 0x1f7f0
+        || (0x1f90c..=0x1f93a).contains(&cp)
+        || (0x1f93c..=0x1f945).contains(&cp)
+        || (0x1f947..=0x1f9ff).contains(&cp)
         || (0x1fa70..=0x1faff).contains(&cp)
         || (0x20000..=0x3fffd).contains(&cp)
     {
@@ -291,9 +330,13 @@ fn walk_cluster<I: Iterator<Item = char>>(
             if w == 1 {
                 w = 2;
             }
-        } else if n == 0xfe0e || (0x1f3fb..=0x1f3ff).contains(&n) || is_combining_mark(n) {
-            // Zero-width variation selector, a skin-tone modifier, or a
-            // combining mark (Mn/Me, per the frozen table): part of the
+        } else if n == 0xfe0e
+            || (0x1f3fb..=0x1f3ff).contains(&n)
+            || is_combining_mark(n)
+            || is_emoji_tag(n)
+        {
+            // Zero-width variation selector, a skin-tone modifier, a flag's
+            // tag character, or a combining mark (Mn/Me, per the frozen table): part of the
             // cluster, but no extra columns. Folding marks in here is what
             // keeps `clip`/`boundary_at` from cutting a base from its marks
             // at a row edge; FE0F above stays special because VS16 widens
@@ -478,6 +521,24 @@ impl Iterator for SanitizedChars<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbols_measure_their_east_asian_width() {
+        for (text, width) in [
+            ("\u{2b1b}", 2),
+            ("\u{1f004}", 2),
+            ("\u{1f19a}", 2),
+            ("\u{1f7e2}", 2),
+            ("\u{1f5a5}", 1),
+            ("\u{1f5a5}\u{fe0f}", 2),
+            ("\u{1f6e0}", 1),
+            ("\u{1f800}", 1),
+            ("a\u{200e}b", 2),
+            ("\u{1f3f4}\u{e0067}\u{e0062}\u{e007f}", 2),
+        ] {
+            assert_eq!(display_width(text), width, "{text:?}");
+        }
+    }
 
     #[test]
     fn boundary_width_matches_a_fresh_measure() {

@@ -13,6 +13,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 /// Rotate to `mx.log.1` before the file grows past this.
@@ -47,6 +48,24 @@ pub(crate) fn init(root: &Path) {
     let _ = CONTEXT.set(context);
 }
 
+/// Set while the dashboard owns the terminal: a line on stderr would land in
+/// the middle of its picture, and the diff would not repaint over it.
+static SCREEN_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Say whether the dashboard owns the terminal. Until it gives it back,
+/// warnings go to `mx.log` only.
+pub(crate) fn set_screen_taken(taken: bool) {
+    SCREEN_TAKEN.store(taken, Ordering::SeqCst);
+}
+
+/// One warning line for the user, unless the dashboard owns the terminal.
+/// Not `eprintln!`: a closed stderr would panic in the middle of the command.
+fn print_warning(out: &mut dyn Write, text: &str) {
+    if !SCREEN_TAKEN.load(Ordering::SeqCst) {
+        let _ = writeln!(out, "warning: {text}");
+    }
+}
+
 fn context() -> Option<&'static Context> {
     CONTEXT.get().and_then(|c| c.as_ref())
 }
@@ -74,7 +93,9 @@ fn record(level: &str, scope: &str, message: &str) {
 /// Build one `mx.log` event line. Every event - error or warning - carries
 /// the `cmd=` reproduction line (LOG-02: warnings used to omit it, so a
 /// warning in the trail could not be tied back to the invocation that
-/// produced it). `command` is already redacted by `command_line` callers.
+/// produced it). It comes last: the log overlay clips a line at the box, and
+/// what it cuts must not be the message. `command` is already redacted by
+/// `command_line` callers.
 fn event_line(level: &str, scope: &str, message: &str, command: &str) -> String {
     let mut line = String::with_capacity(160 + message.len());
     line.push_str(&iso8601(crate::util::now_secs()));
@@ -82,8 +103,6 @@ fn event_line(level: &str, scope: &str, message: &str, command: &str) -> String 
     line.push_str(&std::process::id().to_string());
     line.push_str(" v=");
     line.push_str(crate::util::version());
-    line.push_str(" cmd=");
-    line.push_str(command);
     line.push(' ');
     line.push_str(level);
     line.push(' ');
@@ -97,6 +116,8 @@ fn event_line(level: &str, scope: &str, message: &str, command: &str) -> String 
     let mut text = crate::util::display_safe(message, false);
     truncate(&mut text, MAX_MESSAGE);
     line.push_str(&text);
+    line.push_str(" cmd=");
+    line.push_str(command);
     line.push('\n');
     line
 }
@@ -110,12 +131,12 @@ fn warn(scope: &str, message: &str) {
 }
 
 /// Report a warning the way mx always has (one sanitized stderr line) and log
-/// it: the user sees it now, the next session finds it later.
+/// it: the user sees it now, the next session finds it later. Under the
+/// dashboard only the log gets it, see [`set_screen_taken`].
 pub(crate) fn warning(scope: &str, message: &str) {
     let text = crate::util::display_safe(message, false);
     warn(scope, &text);
-    // Not `eprintln!`: a closed stderr would panic in the middle of the command.
-    let _ = writeln!(std::io::stderr(), "warning: {text}");
+    print_warning(&mut std::io::stderr(), &text);
 }
 
 fn command_line() -> String {
@@ -381,12 +402,12 @@ fn append(path: &Path, line: &str) {
     // lock failure must be visible to the caller that lost the line without
     // this failure path re-entering the log (which would fail the same way).
     if let Err(e) = append_limited(path, line, MAX_BYTES) {
-        let _ = writeln!(
-            std::io::stderr(),
-            "warning: cannot append to {}: {}",
+        let text = format!(
+            "cannot append to {}: {}",
             crate::util::display_safe(&path.display().to_string(), false),
             crate::util::display_safe(&e.to_string(), false)
         );
+        print_warning(&mut std::io::stderr(), &text);
     }
 }
 
@@ -653,15 +674,25 @@ mod tests {
     }
 
     #[test]
+    fn a_warning_stays_off_the_terminal_the_dashboard_owns() {
+        let mut out = Vec::new();
+        set_screen_taken(true);
+        print_warning(&mut out, "hidden");
+        set_screen_taken(false);
+        print_warning(&mut out, "shown");
+        assert_eq!(out, b"warning: shown\n");
+    }
+
+    #[test]
     fn event_line_carries_cmd_for_warnings_too() {
         let warn = event_line("warn", "scope", "careful", "worker list --json");
         assert!(
-            warn.contains(" cmd=worker list --json warn scope careful"),
+            warn.ends_with(" warn scope careful cmd=worker list --json\n"),
             "{warn}"
         );
         let error = event_line("error", "cli", "boom", "worker capture ghost");
         assert!(
-            error.contains(" cmd=worker capture ghost error cli boom"),
+            error.ends_with(" error cli boom cmd=worker capture ghost\n"),
             "{error}"
         );
     }

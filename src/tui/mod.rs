@@ -4,6 +4,7 @@
 //! and frame composition and painting in [`paint`].
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::Config;
 use crate::registry::Worker;
@@ -57,7 +58,7 @@ pub(crate) const HELP_ROWS: [(&str, &str); 14] = [
     ("g / G", "jump to the top / bottom of the list"),
     ("enter, o", "attach to the selected session"),
     ("i", "type into the session (esc stops)"),
-    ("/", "filter the list"),
+    ("/", "filter the list (esc clears it)"),
     ("?", "this help"),
     ("L", "open the project log"),
     ("n", "new worker"),
@@ -115,9 +116,9 @@ pub(crate) struct App {
     /// The latest structured result per worker, from the refresh thread. Only
     /// the SELECTED row renders it, so this is one lookup per frame.
     pub(crate) results: HashMap<String, crate::inbox::ResultHead>,
-    /// True while keystrokes go to the selected worker's pane instead of the
-    /// dashboard: the worker's session becomes a terminal you can type into.
-    pub(crate) input: bool,
+    /// Set while keystrokes go to a worker's pane instead of the dashboard:
+    /// that worker's session becomes a terminal you can type into.
+    pub(crate) input: Option<Typing>,
     /// Memoized tree index for `workers`, rebuilt when the list changes at
     /// refresh: the parent index, the sibling `is_last` flags, and the count
     /// of distinct non-empty objectives. Read by every `compose` in between,
@@ -125,6 +126,30 @@ pub(crate) struct App {
     /// frame.
     pub(crate) tree: TreeIndex,
     pub(crate) objective_count: usize,
+}
+
+/// Typing mode, bound to the worker it was opened on. The selection may move
+/// under it (a refresh, a finished spawn); the keys must not follow.
+pub(crate) struct Typing {
+    /// The record as it was on entry: `same_incarnation` tells it from a
+    /// successor that took the same name.
+    worker: Worker,
+    /// Set once a key could not be delivered. The user may still be typing, so
+    /// keys are dropped, not read as commands, until Esc.
+    pub(crate) stopped: bool,
+}
+
+impl Typing {
+    pub(crate) fn on(worker: &Worker) -> Self {
+        Typing {
+            worker: worker.clone(),
+            stopped: false,
+        }
+    }
+
+    pub(crate) fn session(&self) -> &str {
+        &self.worker.session
+    }
 }
 
 pub(crate) struct Field {
@@ -220,6 +245,11 @@ impl Field {
 }
 
 pub(crate) struct NewAgentForm {
+    /// Which form this is: a finished spawn may only touch the one it came from.
+    pub(crate) id: u64,
+    /// The spawn was sent and no key was pressed since. A form edited after it
+    /// was sent holds new text, so the finished spawn must not close it.
+    pub(crate) sent: bool,
     pub(crate) name: Field,
     pub(crate) task: Field,
     pub(crate) harness_idx: usize,
@@ -234,8 +264,11 @@ pub(crate) struct NewAgentForm {
 
 impl NewAgentForm {
     pub(crate) fn new(cfg: &Config) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let harnesses: Vec<String> = cfg.enabled_harnesses().map(|h| h.name.clone()).collect();
         NewAgentForm {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            sent: false,
             name: Field::new(""),
             task: Field::new(""),
             harness_idx: harnesses
@@ -265,6 +298,15 @@ impl NewAgentForm {
 }
 
 impl App {
+    /// The worker typing mode sends to, `None` once keys must be dropped: the
+    /// record is gone, a successor took its name, or a send failed.
+    pub(crate) fn typing_target(&self) -> Option<&Worker> {
+        let typing = self.input.as_ref().filter(|typing| !typing.stopped)?;
+        self.workers
+            .iter()
+            .find(|w| w.name == typing.worker.name && w.same_incarnation(&typing.worker))
+    }
+
     /// Enabled harnesses whose executable is actually installed, in config
     /// order. The new-worker picker walks only these, so a harness the machine
     /// does not have is never offered.
@@ -381,6 +423,8 @@ pub(crate) enum Action {
     Quit,
     Open(String),
     Spawn {
+        /// The [`NewAgentForm::id`] that asked for it.
+        form: u64,
         name: String,
         harness: String,
         task: String,
@@ -393,10 +437,10 @@ pub(crate) enum Action {
     /// Read `.mx/mx.log` once and show it in the overlay. The read
     /// lives outside the tui module: key handling never touches the disk.
     OpenLog,
-    /// Forward this key to the selected worker's pane. Only produced while
+    /// Forward this key to the typed-into worker's pane. Only produced while
     /// `App::input` is set; the dashboard owns the tmux call.
     Input(Key),
-    /// Forward a whole bracketed paste to the selected worker's pane as
+    /// Forward a whole bracketed paste to the typed-into worker's pane as
     /// text (never key-by-key, so a pasted newline stays one paste in
     /// the pane instead of submitted fragments). Only produced while
     /// `App::input` is set; the dashboard owns the tmux call.

@@ -50,6 +50,14 @@ fn key_name(key: &crate::term::Key) -> Option<String> {
         Key::CtrlU => "C-u",
         Key::CtrlW => "C-w",
         Key::Ctrl(ch) => return Some(format!("C-{ch}")),
+        Key::Alt(key) => {
+            let name = match &**key {
+                Key::Char(' ') => "Space".to_string(),
+                Key::Char(ch) => ch.to_string(),
+                key => key_name(key)?,
+            };
+            return Some(format!("M-{name}"));
+        }
         // A paste travels as literal text (`type_text`), never as a
         // key name.
         Key::Char(_) | Key::Unknown | Key::Paste(_) => return None,
@@ -278,6 +286,9 @@ mod tests {
         assert_eq!(key_name(&Key::BackTab).as_deref(), Some("BTab"));
         assert_eq!(key_name(&Key::CtrlC).as_deref(), Some("C-c"));
         assert_eq!(key_name(&Key::Ctrl('x')).as_deref(), Some("C-x"));
+        let alt = |key| key_name(&Key::Alt(Box::new(key)));
+        assert_eq!(alt(Key::Char('d')).as_deref(), Some("M-d"));
+        assert_eq!(alt(Key::Enter).as_deref(), Some("M-Enter"));
         // Printable characters travel as literal text, not as a key name.
         assert_eq!(key_name(&Key::Char('a')), None);
         assert_eq!(key_name(&Key::Unknown), None);

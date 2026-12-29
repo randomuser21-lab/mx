@@ -32,6 +32,10 @@
 //! one terminal read batch, flushed at batch end, before any non-character
 //! key, before leaving input mode, and before any lifecycle/attach/quit
 //! action. One tmux fork per typed character becomes one fork per burst.
+//!
+//! What a completion may touch is bound to what asked for it, never to the
+//! current selection: a spawn closes and selects only from the form it was
+//! sent from, and a failed send stops only the typing mode it belongs to.
 
 use super::refresh_statuses;
 use crate::config::Config;
@@ -43,7 +47,9 @@ use crate::tui::{self, Action, App, Screen};
 use crate::util::{now_secs, sanitize_terminal_text};
 use crate::worker::{self, SpawnRequest};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Outstanding lifecycle jobs (queued + running) are capped: the channel
@@ -62,6 +68,12 @@ const INPUT_FLUSH_CHARS: usize = 1024;
 /// next refresh cadence. Aggregation only: the loop keeps handling keys
 /// between these wakes.
 const BUSY_POLL: Duration = Duration::from_millis(25);
+/// How long an interrupt waits for its turn in the input queue. Past that the
+/// input ahead of it is stuck behind the pane lock, and it goes out directly.
+const INTERRUPT_GRACE: Duration = Duration::from_millis(200);
+/// Shown on the first quit while jobs are outstanding. The quit goes through
+/// while this very toast is up, so it is also the armed state.
+const QUIT_WARNING: &str = "an action is still running - again to abandon it";
 
 /// Turn one buffered read into actions. Returns whether the action replaced
 /// `app.workers` *on this call*: with lifecycle jobs off-thread that is
@@ -109,6 +121,8 @@ struct LifecycleJob {
 /// recorded, in the same order it applied them.
 enum LifecycleOutcome {
     Spawn {
+        /// The form that asked for it, see [`tui::NewAgentForm::id`].
+        form: u64,
         name: String,
         outcome: Result<Vec<String>, String>,
         /// `Some` exactly when the spawn itself succeeded: the list read
@@ -150,10 +164,11 @@ struct RefreshedList {
 
 /// One coalesced unit of pane input: a burst of printable characters sent
 /// as a single `type_text`, or one non-character key sent as before.
-/// The typing runs under the same per-pane flock the message path holds
+/// Both run under the same per-pane flock the message path holds
 /// (`worker::acquire_pane_send_lock`, keyed by socket + session), so a
 /// dashboard keystroke can never merge into a concurrent CLI/dashboard send's
-/// composer line.
+/// composer line, nor a typed Enter submit it half-written.
+#[derive(Clone)]
 struct InputJob {
     root: PathBuf,
     target: Tmux,
@@ -161,9 +176,14 @@ struct InputJob {
     payload: InputPayload,
 }
 
+#[derive(Clone)]
 enum InputPayload {
     Text(String),
     Key(Key),
+    /// A key that stops the harness. It takes no pane lock: the send holding
+    /// it may be exactly what the user wants to stop. The flag is set by
+    /// whichever thread sends it, see [`ActionJobs::enqueue_interrupt`].
+    Interrupt(Key, Arc<AtomicBool>),
 }
 
 /// What either worker thread sends back. The completion channel itself is
@@ -172,7 +192,34 @@ enum InputPayload {
 /// capped, so the channel can never grow past the outstanding count.
 enum Completion {
     Lifecycle(LifecycleOutcome),
-    Input(Result<(), String>),
+    Input {
+        session: String,
+        result: Result<(), String>,
+    },
+}
+
+/// How many queued input jobs the input thread has finished, so an interrupt
+/// can tell whether its turn is coming.
+#[derive(Default)]
+struct InputProgress {
+    done: Mutex<u64>,
+    moved: Condvar,
+}
+
+impl InputProgress {
+    fn advance(&self) {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.moved.notify_all();
+    }
+
+    /// Wait until `target` jobs are done, at most `limit`. Returns whether they
+    /// are.
+    fn reaches(&self, target: u64, limit: Duration) -> bool {
+        let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        self.moved
+            .wait_timeout_while(done, limit, |done| *done < target)
+            .is_ok_and(|(done, _)| *done >= target)
+    }
 }
 
 /// The outcome of one [`ActionJobs::poll`] on the UI thread.
@@ -186,7 +233,7 @@ pub(super) struct PollOutcome {
 }
 
 /// A printable burst typed into a pane but not yet sent. The target is
-/// snapshotted from the selected worker when the burst starts, so a list
+/// snapshotted from the typed-into worker when the burst starts, so a list
 /// replacement landing mid-burst cannot retarget typed characters.
 struct PendingInput {
     target: Tmux,
@@ -205,6 +252,9 @@ pub(super) struct ActionJobs {
     lifecycle_tx: Option<SyncSender<LifecycleJob>>,
     input_tx: Option<SyncSender<InputJob>>,
     completions: Receiver<Completion>,
+    input_progress: Arc<InputProgress>,
+    /// Jobs admitted to the input queue so far, against `input_progress`.
+    input_queued: u64,
     lifecycle_outstanding: usize,
     input_outstanding: usize,
     /// Full text of the busy toast for the newest lifecycle job, kept so
@@ -227,8 +277,10 @@ impl ActionJobs {
             lifecycle_loop(lifecycle_rx, lifecycle_completion_tx);
         })
         .is_some();
+        let input_progress = Arc::new(InputProgress::default());
+        let progress = Arc::clone(&input_progress);
         let input_started = spawn_worker("mx-dashboard-input", move || {
-            input_loop(input_rx, completion_tx);
+            input_loop(input_rx, completion_tx, &progress);
         })
         .is_some();
         let lifecycle_tx = lifecycle_started.then_some(lifecycle_tx);
@@ -237,11 +289,25 @@ impl ActionJobs {
             lifecycle_tx,
             input_tx,
             completions,
+            input_progress,
+            input_queued: 0,
             lifecycle_outstanding: 0,
             input_outstanding: 0,
             busy_toast: None,
             pending_input: None,
         }
+    }
+
+    /// Whether leaving now must wait for a second request. The threads are
+    /// detached, so quitting ends a spawn, a kill or a restart half way: the
+    /// first request says so, and the next one leaves without waiting.
+    fn holds_quit(&self, app: &mut App) -> bool {
+        let armed = matches!(&app.toast, Some((text, _)) if text == QUIT_WARNING);
+        if armed || self.poll_wait().is_none() {
+            return false;
+        }
+        app.toast = Some((QUIT_WARNING.to_string(), now_secs()));
+        true
     }
 
     /// How long the loop should cap its wait, if at all, while work is
@@ -299,18 +365,19 @@ impl ActionJobs {
     }
 
     /// Queue one coalesced input job without blocking. A full queue drops
-    /// the burst with the same visible failure the old per-character
-    /// `send_key` error produced (toast + leave input mode).
+    /// the burst with a toast and stops the typing mode, like a failed send.
     fn enqueue_input(&mut self, app: &mut App, job: InputJob) -> bool {
         let Some(tx) = self.input_tx.as_ref() else {
             log::error("dashboard input", "input worker stopped");
             app.toast = Some(("input: worker stopped".to_string(), now_secs()));
-            app.input = false;
+            stop_typing(app, &job.session);
             return false;
         };
+        let session = job.session.clone();
         match tx.try_send(job) {
             Ok(()) => {
                 self.input_outstanding += 1;
+                self.input_queued += 1;
                 true
             }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
@@ -319,10 +386,30 @@ impl ActionJobs {
                     "input queue full; dropping buffered keys",
                 );
                 app.toast = Some(("input: queue full".to_string(), now_secs()));
-                app.input = false;
+                stop_typing(app, &session);
                 false
             }
         }
+    }
+
+    /// Queue an interrupt in its place, so it follows what was typed before it.
+    /// Input ahead of it can wait out the pane lock (10 s), and an interrupt
+    /// must not: a thread of its own sends it once its turn is late, and the
+    /// queue then skips it.
+    fn enqueue_interrupt(&mut self, app: &mut App, job: InputJob) {
+        if self.input_outstanding > 0 {
+            let progress = Arc::clone(&self.input_progress);
+            let ahead = self.input_queued;
+            let direct = job.clone();
+            spawn_worker("mx-dashboard-interrupt", move || {
+                if !progress.reaches(ahead, INTERRUPT_GRACE) {
+                    if let Err(e) = run_input(&direct) {
+                        log::error("dashboard input", &e);
+                    }
+                }
+            });
+        }
+        self.enqueue_input(app, job);
     }
 
     /// Fold one forwarded key into the pending burst. Printable
@@ -361,15 +448,18 @@ impl ActionJobs {
             }
             other => {
                 self.flush_pending_input(app, root);
-                self.enqueue_input(
-                    app,
-                    InputJob {
-                        root: root.to_path_buf(),
-                        target,
-                        session,
-                        payload: InputPayload::Key(other),
-                    },
-                );
+                let job = |payload| InputJob {
+                    root: root.to_path_buf(),
+                    target,
+                    session,
+                    payload,
+                };
+                if matches!(other, Key::CtrlC | Key::Esc) {
+                    let payload = InputPayload::Interrupt(other, Arc::default());
+                    self.enqueue_interrupt(app, job(payload));
+                } else {
+                    self.enqueue_input(app, job(InputPayload::Key(other)));
+                }
             }
         }
     }
@@ -420,12 +510,12 @@ impl ActionJobs {
                     }
                     replaced |= apply_lifecycle(app, outcome);
                 }
-                Completion::Input(result) => {
+                Completion::Input { session, result } => {
                     self.input_outstanding = self.input_outstanding.saturating_sub(1);
                     if let Err(e) = result {
                         log::error("dashboard input", &e);
                         app.toast = Some((format!("input: {e}"), now_secs()));
-                        app.input = false;
+                        stop_typing(app, &session);
                     }
                 }
             }
@@ -444,6 +534,14 @@ impl ActionJobs {
             }
         }
         PollOutcome { replaced, dirty }
+    }
+}
+
+/// Stop the typing mode that sends to `session`. It is not left: the user may
+/// be in the middle of a word, and the rest of it must not become commands.
+fn stop_typing(app: &mut App, session: &str) {
+    if let Some(typing) = app.input.as_mut().filter(|t| t.session() == session) {
+        typing.stopped = true;
     }
 }
 
@@ -477,27 +575,38 @@ fn lifecycle_loop(rx: Receiver<LifecycleJob>, tx: Sender<Completion>) {
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn input_loop(rx: Receiver<InputJob>, tx: Sender<Completion>) {
+fn input_loop(rx: Receiver<InputJob>, tx: Sender<Completion>, progress: &InputProgress) {
     while let Ok(job) = rx.recv() {
-        let result = match &job.payload {
-            // Same serialisation as the message path: take the per-pane
-            // flock before typing, so a dashboard keystroke cannot merge
-            // into a concurrent CLI/dashboard send's composer line. A lock
-            // failure is an honest `Err`; nothing is typed.
-            InputPayload::Text(text) => {
-                match crate::worker::acquire_pane_send_lock(
-                    &job.root,
-                    &job.target.socket,
-                    &job.session,
-                ) {
-                    Ok(_guard) => job.target.type_text(&job.session, text),
-                    Err(e) => Err(e),
-                }
-            }
-            InputPayload::Key(key) => job.target.send_key(&job.session, key.clone()),
+        let result = run_input(&job);
+        progress.advance();
+        let completion = Completion::Input {
+            session: job.session,
+            result,
         };
-        if tx.send(Completion::Input(result)).is_err() {
+        if tx.send(completion).is_err() {
             break;
+        }
+    }
+}
+
+/// Send one input job. Same serialisation as the message path: take the
+/// per-pane flock first. A lock failure is an honest `Err`; nothing is typed.
+fn run_input(job: &InputJob) -> Result<(), String> {
+    let lock = || worker::acquire_pane_send_lock(&job.root, &job.target.socket, &job.session);
+    match &job.payload {
+        InputPayload::Text(text) => {
+            let _guard = lock()?;
+            job.target.type_text(&job.session, text)
+        }
+        InputPayload::Key(key) => {
+            let _guard = lock()?;
+            job.target.send_key(&job.session, key.clone())
+        }
+        InputPayload::Interrupt(key, sent) => {
+            if sent.swap(true, Ordering::SeqCst) {
+                return Ok(());
+            }
+            job.target.send_key(&job.session, key.clone())
         }
     }
 }
@@ -530,17 +639,22 @@ fn replace_workers(app: &mut App, list: Vec<Worker>) {
 fn apply_lifecycle(app: &mut App, outcome: LifecycleOutcome) -> bool {
     match outcome {
         LifecycleOutcome::Spawn {
+            form: form_id,
             name,
             outcome,
             list,
         } => match outcome {
             Ok(warnings) => {
-                // The old handler landed on Browse from the New form. If
-                // the user already left the form while the spawn ran,
-                // closing the form now would still be right, but taking
-                // over an unrelated overlay they opened meanwhile would
-                // not: only the form itself is dismissed here.
-                if matches!(app.screen, Screen::New(_)) {
+                // Land on the new worker in Browse only from the form that
+                // asked for it, untouched since. Anywhere else the user has
+                // moved on: closing another form would lose its text, and a
+                // jumping selection would turn the next key on the wrong
+                // worker.
+                let from_form = matches!(
+                    &app.screen,
+                    Screen::New(form) if form.id == form_id && form.sent
+                );
+                if from_form {
                     app.screen = Screen::Browse;
                 }
                 let mut replaced = false;
@@ -558,11 +672,13 @@ fn apply_lifecycle(app: &mut App, outcome: LifecycleOutcome) -> bool {
                         }
                     }
                 }
-                app.selected = app
-                    .workers
-                    .iter()
-                    .position(|a| a.name.as_ref() == name.as_str())
-                    .unwrap_or(0);
+                if from_form {
+                    app.selected = app
+                        .workers
+                        .iter()
+                        .position(|a| a.name.as_ref() == name.as_str())
+                        .unwrap_or(0);
+                }
                 let message = if warnings.is_empty() {
                     format!("{name} started")
                 } else {
@@ -575,10 +691,9 @@ fn apply_lifecycle(app: &mut App, outcome: LifecycleOutcome) -> bool {
                 // The form is where the error belongs while it is still
                 // up; if the user already cancelled out of it, the toast
                 // is the only place the failure can still be seen.
-                if let Screen::New(form) = &mut app.screen {
-                    form.error = Some(e);
-                } else {
-                    app.toast = Some((e, now_secs()));
+                match &mut app.screen {
+                    Screen::New(form) if form.id == form_id => form.error = Some(e),
+                    _ => app.toast = Some((e, now_secs())),
                 }
                 false
             }
@@ -629,10 +744,11 @@ fn apply_lifecycle(app: &mut App, outcome: LifecycleOutcome) -> bool {
             app.log_scroll = 0;
             // Open only over Browse: if the user navigated into another
             // overlay or the New form while the read ran, hijacking the
-            // screen (and discarding the form) would lose their place.
-            // The text is stored either way; pressing `L` in Browse
-            // re-reads and opens it then.
-            if matches!(app.screen, Screen::Browse) {
+            // screen (and discarding the form) would lose their place, and
+            // under a filter prompt or typing mode it would take their text
+            // as its keys. The text is stored either way; pressing `L` in
+            // Browse re-reads and opens it then.
+            if matches!(app.screen, Screen::Browse) && !app.filtering && app.input.is_none() {
                 app.screen = Screen::Log;
             }
             false
@@ -695,6 +811,9 @@ fn handle_action(
         }
         Action::Quit => {
             jobs.flush_pending_input(app, root);
+            if jobs.holds_quit(app) {
+                return ActionFlow::Continue;
+            }
             ActionFlow::Quit
         }
         Action::Open(session) => {
@@ -712,12 +831,6 @@ fn handle_action(
             let target = worker
                 .as_ref()
                 .map_or_else(|| tmux.clone(), crate::worker::tmux_for);
-            // The preview is gone: attaching is now the moment a worker counts
-            // as read, so its unread badge clears here (keyed by record name,
-            // which is what the feed and `seen` use).
-            if let Some(worker) = worker.as_ref() {
-                tui::mark_viewed(app, &worker.name);
-            }
             if !target.session_live(&session) {
                 app.toast = Some((
                     format!("{session} is not running - press r to restart it"),
@@ -726,6 +839,10 @@ fn handle_action(
                 return ActionFlow::Continue;
             }
             if target.holds_client() {
+                // Switching leaves the dashboard, so it is a quit too.
+                if jobs.holds_quit(app) {
+                    return ActionFlow::Continue;
+                }
                 match target.switch_client(&session) {
                     Ok(()) => return ActionFlow::Quit,
                     Err(e) => {
@@ -741,14 +858,20 @@ fn handle_action(
             // tmux leaves its own input behind (mouse reports, a paste
             // marker). Drop it before the dashboard reads keys again, or the
             // next read turns it into commands.
-            let _ = terminal.flush_pending();
+            terminal.flush_pending();
             if let Err(e) = attached {
                 log::error("dashboard attach", &e);
                 app.toast = Some((format!("attach: {e}"), now_secs()));
+            } else if let Some(worker) = worker.as_ref() {
+                // The preview is gone: attaching is the moment a worker counts
+                // as read, so its unread badge clears here (keyed by record
+                // name, which is what the feed and `seen` use).
+                tui::mark_viewed(app, &worker.name);
             }
             ActionFlow::Continue
         }
         Action::Spawn {
+            form,
             name,
             harness,
             task,
@@ -794,6 +917,7 @@ fn handle_action(
                             }
                         });
                         LifecycleOutcome::Spawn {
+                            form,
                             name: outcome_name,
                             outcome: Ok(warnings),
                             list,
@@ -802,6 +926,7 @@ fn handle_action(
                     Err(e) => {
                         log::error("dashboard spawn", &e);
                         LifecycleOutcome::Spawn {
+                            form,
                             name: outcome_name,
                             outcome: Err(e),
                             list: None,
@@ -914,8 +1039,7 @@ fn handle_action(
             // Routed through the input worker like any other paste so
             // the per-pane flock serialises it against a concurrent
             // send; the buffered burst goes out first, in order.
-            let Some(worker) = app.workers.get(app.selected).cloned() else {
-                app.input = false;
+            let Some(worker) = app.typing_target().cloned() else {
                 return ActionFlow::Continue;
             };
             jobs.flush_pending_input(app, root);
@@ -934,9 +1058,8 @@ fn handle_action(
         Action::Input(key) => {
             // Coalesce, do not send: printable bursts accumulate here and
             // leave as one `type_text`; see `buffer_input_key`. The
-            // target snapshot is the selected worker at burst start.
-            let Some(worker) = app.workers.get(app.selected).cloned() else {
-                app.input = false;
+            // target is the worker typing mode was opened on.
+            let Some(worker) = app.typing_target().cloned() else {
                 return ActionFlow::Continue;
             };
             let target = crate::worker::tmux_for(&worker);
@@ -1044,7 +1167,7 @@ mod tests {
             feed: HashMap::new(),
             seen: HashMap::new(),
             results: HashMap::new(),
-            input: false,
+            input: None,
             tree: crate::tui::TreeIndex::default(),
             objective_count: 0,
         }
@@ -1069,6 +1192,8 @@ mod tests {
                 lifecycle_tx: Some(lifecycle_tx),
                 input_tx: Some(input_tx),
                 completions,
+                input_progress: Arc::default(),
+                input_queued: 0,
                 lifecycle_outstanding: 0,
                 input_outstanding: 0,
                 busy_toast: None,
@@ -1078,6 +1203,14 @@ mod tests {
             input_rx,
             completion_tx,
         )
+    }
+
+    /// A form whose spawn was just sent, and its id.
+    fn sent_form() -> (Screen, u64) {
+        let mut form = crate::tui::NewAgentForm::new(&Config::default());
+        form.sent = true;
+        let id = form.id;
+        (Screen::New(form), id)
     }
 
     fn dummy_status_outcome() -> LifecycleOutcome {
@@ -1176,7 +1309,7 @@ mod tests {
         assert_eq!(job.session, "mx-w1");
         match job.payload {
             InputPayload::Text(text) => assert_eq!(text, "ls"),
-            InputPayload::Key(_) => panic!("burst must travel as one text job"),
+            _ => panic!("burst must travel as one text job"),
         }
         assert_eq!(jobs.input_outstanding, 1);
         assert!(
@@ -1204,7 +1337,7 @@ mod tests {
         let first = input_rx.try_recv().expect("burst first");
         match first.payload {
             InputPayload::Text(text) => assert_eq!(text, "ab"),
-            InputPayload::Key(_) => panic!("burst must flush before Enter"),
+            _ => panic!("burst must flush before Enter"),
         }
         let second = input_rx.try_recv().expect("then the Enter key itself");
         match second.payload {
@@ -1234,10 +1367,12 @@ mod tests {
         jobs.lifecycle_outstanding = 1;
         jobs.busy_toast = Some("spawning w2...".to_string());
         let mut app = test_app(vec![worker_named("w1")]);
-        app.screen = Screen::New(crate::tui::NewAgentForm::new(&Config::default()));
+        let (form, id) = sent_form();
+        app.screen = form;
         app.toast = Some(("spawning w2...".to_string(), now_secs()));
         completion_tx
             .send(Completion::Lifecycle(LifecycleOutcome::Spawn {
+                form: id,
                 name: "w2".to_string(),
                 outcome: Ok(vec!["note".to_string()]),
                 list: Some(Ok(vec![worker_named("w1"), worker_named("w2")])),
@@ -1265,9 +1400,11 @@ mod tests {
         // Still on the New form: the error lands in the form, as inline.
         jobs.lifecycle_outstanding = 1;
         let mut app = test_app(Vec::new());
-        app.screen = Screen::New(crate::tui::NewAgentForm::new(&Config::default()));
+        let (form, id) = sent_form();
+        app.screen = form;
         completion_tx
             .send(Completion::Lifecycle(LifecycleOutcome::Spawn {
+                form: id,
                 name: "w1".to_string(),
                 outcome: Err("already exists".to_string()),
                 list: None,
@@ -1286,6 +1423,7 @@ mod tests {
         jobs.lifecycle_outstanding = 1;
         completion_tx
             .send(Completion::Lifecycle(LifecycleOutcome::Spawn {
+                form: id,
                 name: "w1".to_string(),
                 outcome: Err("already exists".to_string()),
                 list: None,
@@ -1296,6 +1434,78 @@ mod tests {
             app.toast.as_ref().map(|(text, _)| text.as_str()),
             Some("already exists")
         );
+    }
+
+    #[test]
+    fn a_finished_spawn_leaves_what_the_user_moved_on_to() {
+        let spawned = |form| LifecycleOutcome::Spawn {
+            form,
+            name: "a0".to_string(),
+            outcome: Ok(Vec::new()),
+            list: Some(Ok(vec![worker_named("a0"), worker_named("w1")])),
+        };
+        // Another form: its text and its error line are its own.
+        let mut app = test_app(vec![worker_named("w1")]);
+        let (_, first) = sent_form();
+        app.screen = sent_form().0;
+        apply_lifecycle(&mut app, spawned(first));
+        assert!(
+            matches!(app.screen, Screen::New(_)),
+            "the wrong form closed"
+        );
+        let failed = LifecycleOutcome::Spawn {
+            form: first,
+            name: "a0".to_string(),
+            outcome: Err("no tmux".to_string()),
+            list: None,
+        };
+        apply_lifecycle(&mut app, failed);
+        assert!(matches!(&app.screen, Screen::New(form) if form.error.is_none()));
+        // The same form, edited since it was sent.
+        let (form, id) = sent_form();
+        app.screen = form;
+        tui::handle_key(&mut app, Key::Char('d'));
+        apply_lifecycle(&mut app, spawned(id));
+        assert!(matches!(app.screen, Screen::New(_)), "the text was lost");
+        // Typing: the keys and the selection stay on their worker.
+        let mut app = test_app(vec![worker_named("w1")]);
+        tui::handle_key(&mut app, Key::Char('i'));
+        apply_lifecycle(&mut app, spawned(id));
+        assert_eq!(&*app.workers[app.selected].name, "w1");
+        assert_eq!(app.typing_target().map(|w| &*w.name), Some("w1"));
+    }
+
+    #[test]
+    fn quitting_with_a_job_running_takes_a_second_request() {
+        let (mut jobs, _lifecycle_rx, _input_rx, _completion_tx) = test_jobs(4, 64);
+        let mut app = test_app(Vec::new());
+        assert!(!jobs.holds_quit(&mut app), "nothing to abandon");
+        jobs.lifecycle_outstanding = 1;
+        assert!(jobs.holds_quit(&mut app));
+        assert!(!jobs.holds_quit(&mut app), "the second request leaves");
+        // Once the warning is gone, so is the consent.
+        app.toast = None;
+        assert!(jobs.holds_quit(&mut app));
+    }
+
+    #[test]
+    fn only_interrupts_travel_without_the_pane_lock() {
+        let (mut jobs, _lifecycle_rx, input_rx, _completion_tx) = test_jobs(4, 64);
+        let mut app = test_app(vec![worker_named("w1")]);
+        for key in [Key::CtrlC, Key::Enter] {
+            jobs.input_outstanding = 0;
+            jobs.buffer_input_key(
+                &mut app,
+                Path::new("test-root"),
+                Tmux::new("default"),
+                "mx-w1".to_string(),
+                key,
+            );
+        }
+        let first = input_rx.try_recv().unwrap().payload;
+        assert!(matches!(first, InputPayload::Interrupt(Key::CtrlC, _)));
+        let second = input_rx.try_recv().unwrap().payload;
+        assert!(matches!(second, InputPayload::Key(Key::Enter)));
     }
 
     #[test]
@@ -1324,16 +1534,25 @@ mod tests {
     }
 
     #[test]
-    fn input_error_completion_toasts_and_leaves_input_mode() {
+    fn input_error_completion_toasts_and_stops_typing_until_escape() {
         let (mut jobs, _lifecycle_rx, _input_rx, completion_tx) = test_jobs(4, 64);
         jobs.input_outstanding = 1;
         let mut app = test_app(vec![worker_named("w1")]);
-        app.input = true;
-        completion_tx
-            .send(Completion::Input(Err("no session".to_string())))
-            .unwrap();
-        jobs.poll(&mut app);
-        assert!(!app.input, "failed input leaves pane-input mode, as inline");
+        tui::handle_key(&mut app, Key::Char('i'));
+        // A late failure from another session is not this one's.
+        for (session, stopped) in [("mx-other", false), ("mx-w1", true)] {
+            completion_tx
+                .send(Completion::Input {
+                    session: session.to_string(),
+                    result: Err("no session".to_string()),
+                })
+                .unwrap();
+            jobs.poll(&mut app);
+            assert_eq!(app.input.as_ref().map(|t| t.stopped), Some(stopped));
+        }
+        // The rest of the sentence is dropped, not run as commands.
+        assert!(tui::handle_key(&mut app, Key::Char('d')).is_none());
+        assert!(app.input.is_some());
         assert_eq!(
             app.toast.as_ref().map(|(text, _)| text.as_str()),
             Some("input: no session")

@@ -66,9 +66,13 @@ fn draw_workers_inner(
             .unwrap_or(0)
     });
     let selected_pos = shown_pos.unwrap_or(app.selected);
+    let counter_row = shown_len > visible && height >= 2 && !app.filtering;
+    // The selected row's sub-line takes one of the rows the counter leaves, so
+    // the last window starts one worker later or its last worker never shows.
+    let fit = visible.saturating_sub(usize::from(counter_row)).max(1);
     let start = selected_pos
         .saturating_sub(visible / 2)
-        .min(shown_len.saturating_sub(visible));
+        .min(shown_len.saturating_sub(fit));
     // Only the rows the list can actually draw need a `TreeRow` (each carries
     // a heap `Vec<bool>` of guides): building one per worker for all N was the
     // 1000-worker cost. The O(n) ancestry pass still runs over everyone, but
@@ -93,7 +97,6 @@ fn draw_workers_inner(
         if row >= list_height {
             break;
         }
-        let counter_row = shown_len > visible && height >= 2 && !app.filtering;
         let last_row = if counter_row {
             list_height - 1
         } else {
@@ -117,7 +120,7 @@ fn draw_workers_inner(
         );
         pos += 1;
     }
-    if shown_len > visible && height >= 2 && !app.filtering {
+    if counter_row {
         let counter = format!("{}/{}", selected_pos + 1, shown_len);
         let mut line = Line::new(width);
         line.spaces(width.saturating_sub(display_width(&counter) + 1));
@@ -404,7 +407,7 @@ mod tests {
             feed: std::collections::HashMap::new(),
             seen: std::collections::HashMap::new(),
             results: std::collections::HashMap::new(),
-            input: false,
+            input: None,
             tree: super::super::super::TreeIndex::default(),
             objective_count: 0,
         }

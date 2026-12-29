@@ -147,7 +147,9 @@ const REFRESH_WATCHDOG: Duration = Duration::from_secs(10);
 
 /// Minimum gap between two respawns of a dead refresh thread (DB-02). A
 /// helper that panics on startup must not be respawned every tick; after
-/// the cooldown the next detection gets one more try.
+/// the cooldown the next detection gets one more try. This only helps a
+/// build that unwinds: the shipped `dist` profile sets `panic = "abort"`, so
+/// a panic in the helper ends mx (the panic hook restores the terminal).
 const RESPAWN_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// How a drain of the result channel ended.
@@ -826,7 +828,7 @@ mod tests {
             feed: std::collections::HashMap::new(),
             seen: std::collections::HashMap::new(),
             results: std::collections::HashMap::new(),
-            input: false,
+            input: None,
             tree: crate::tui::TreeIndex::default(),
             objective_count: 0,
         }

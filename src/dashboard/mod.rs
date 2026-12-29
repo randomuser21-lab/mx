@@ -159,8 +159,9 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
     // exits before the terminal is restored. `ActionJobs` is dropped the
     // same way but deliberately NOT joined: its threads are detached, so
     // quitting during a slow spawn leaves at once instead of parking on
-    // the launch sleeps DB-06 moved off the UI thread (the process exit
-    // that follows ends the detached threads).
+    // the launch sleeps DB-06 moved off the UI thread. The process exit
+    // that follows ends the detached threads wherever they are, which is
+    // why `q` asks twice while one of them is busy.
     drop(jobs);
     drop(refresh);
     terminal.leave_raw();
@@ -197,6 +198,8 @@ struct LoopState {
     /// Compose buffer reused across frames so the paint path does not
     /// reallocate every tick. Cleared before each paint.
     out: String,
+    /// `NO_COLOR` is set to something: draw without the palette.
+    no_color: bool,
 }
 
 impl LoopState {
@@ -218,6 +221,7 @@ impl LoopState {
             idle_passes: 0,
             held_pass: 0,
             out: String::with_capacity(256),
+            no_color: std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
         }
     }
 
@@ -292,7 +296,7 @@ fn bootstrap(
         feed: std::collections::HashMap::new(),
         seen: std::collections::HashMap::new(),
         results: std::collections::HashMap::new(),
-        input: false,
+        input: None,
         tree: tui::TreeIndex::default(),
         objective_count: 0,
     };

@@ -79,8 +79,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - The dashboard refresh thread is watched: a pass still in flight after 10 s is
   declared wedged, logged, and relaunched at once instead of freezing the list, and
   a dead helper thread is respawned at most once every 5 s, logged once per incident
-  (`dashboard/refresh.rs`). A slow pass therefore degrades to a stale list plus a
-  log line, never to a silently stuck dashboard.
+  (`dashboard/refresh.rs`). The respawn only exists in builds that unwind: `dist` is
+  built with `panic = "abort"`, so there a panic in any thread ends mx. A slow pass
+  therefore degrades to a stale list plus a log line, never to a silently stuck
+  dashboard.
 - `mx worker kill` closes the whole descendant subtree, deepest first; records stay as
   killed until `--forget`.
 - `mx worker kill` refuses a target whose subtree contains the caller: a worker that

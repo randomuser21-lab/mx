@@ -259,7 +259,7 @@ spawn or an inbox read, a dashboard action that did not stick — is appended
 to mx.log in the project state directory (`mx log --path`
 prints the exact path), one line per event:
 
-  2026-11-15T14:57:06Z pid=4242 v=0.1.0 cmd=worker spawn error spawn tmux ...
+  2026-11-15T14:57:06Z pid=4242 v=0.1.0 error spawn tmux ... cmd=worker spawn
 
 The file rotates to mx.log.1 at 1 MiB, so the newest problems are always the
 ones present. The log is written only when the project state directory already

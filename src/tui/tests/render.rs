@@ -401,3 +401,15 @@ fn a_result_summary_cannot_inject_escape_sequences() {
     assert!(!plain.contains('\u{9b}'), "C1 survived");
     assert!(!plain.contains('\x07'), "BEL survived");
 }
+
+#[test]
+fn no_color_keeps_everything_but_the_palette() {
+    let mut app = filter_app(vec![worker_named("able", "running")]);
+    app.screen = Screen::New(NewAgentForm::new(&Config::default()));
+    let painted = frame_text(&app, 100, 30, false);
+    let mut plain = painted.clone();
+    strip_colors(&mut plain);
+    assert!(painted.contains("8;5;") && !plain.contains("8;5;"));
+    assert!(plain.contains(BOLD) && plain.contains("\x1b[7m"));
+    assert_eq!(strip_escapes(&plain), strip_escapes(&painted));
+}
