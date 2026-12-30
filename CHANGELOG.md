@@ -10,11 +10,16 @@ No version has been tagged yet.
   every setting in full, so it hides later changes: Codex without its approval and
   sandbox options, for one. Run `mx init` in a new project to see the current file,
   all in comments, and delete from yours the lines you did not choose.
-- **OpenCode:** the same old file can hold `--session ses_{session}`. Until you
-  delete it, every restart opens that shared session.
+- **OpenCode:** the same old file can hold `--session ses_{session}`. mx now
+  ignores exactly that pair and chooses the session itself. A worker spawned before
+  the update continues the session it had, and `--fresh` leaves it.
 - `<root>/.mx/config.toml` is not read any more. `mx doctor` reports one.
 - A `[harnesses.codex-fast]` table (a name built on a built-in's) without a
-  `command` is now an error: it inherits nothing.
+  `command` cannot be started any more: it inherits nothing. The rest of the config
+  still loads, with a warning, and `mx doctor` shows that harness as broken.
+- mx adds its session flags for Claude Code and OpenCode only when the harness's
+  `command` is `claude` or `opencode` itself. Behind a wrapper of another name, a
+  restart gives the task again.
 - `mx worker spawn`, `approve` and `spawn-team` exit 1 when a worker started but
   its task never reached it. `prune` and `inbox --all` exit 1 when one worker
   could not be handled.
@@ -25,19 +30,28 @@ No version has been tagged yet.
 - `mx worker restart` and `mx restore` resume the conversation when the harness
   can. `--fresh` starts over. This was tested with fake harnesses, not yet with
   the real ones.
-- `mx worker send` reopens a worker that is done, error or paused.
-  `mx worker broadcast` never does.
+- `mx worker send` reopens a worker that is done, error or paused, before it types
+  the message, so a quick answer counts. If the message does not arrive, the worker
+  gets its status back. `mx worker broadcast` never reopens one.
+- A launch cut before the task was typed (free-pi, Freebuff) is remembered: the
+  next restart types it, unless you sent the worker something else.
 - A worker may close its own descendants and nobody else, `--force` or not.
   `prune` run by a worker follows the same rule.
 - `mx worker wait --pending` waits for the workers not finished yet.
 - A worker being launched is not taken for a stopped one, and two restores do not
-  start every worker twice.
+  start every worker twice. `mx restore` names a worker that is still starting.
 - A failed relaunch keeps the previous record.
 - A Codex worker can report its result: it may write to the `status/` folder of
   the project state, and nothing else there.
 - Results say which run they belong to. A refused one is kept, and exits 1.
 - The event log rotates at 4 MiB. `mx worker watch` refuses an unknown name.
-- The finish hook runs each time a worker finishes, not once in its life.
+- The finish hook runs each time a worker finishes, not once in its life. A failed
+  restart or message does not run it again, nor does a worker that seems to exit
+  and come back.
+- `mx worker prune` leaves a failed worker alone when mx only read the error on
+  its screen and its session still runs.
+- `mx worker submit-result` says so when the worker's folder was moved or deleted,
+  and does not create it again.
 - Words on a worker's screen no longer mark it as failed by themselves.
 - Reused names do not adopt the children of the previous worker.
 - `mx worker spawn-team` checks every member before it starts one, reserves their
@@ -50,7 +64,7 @@ No version has been tagged yet.
 - `q` asks twice while an action is running, and closing a worker that has
   descendants needs a `y`.
 - `NO_COLOR` is honoured.
-- Alt keys, broken pastes and wide symbols are read and drawn correctly.
+- Alt keys (over a slow link too), broken pastes and wide symbols are read and drawn correctly.
 
 ### Commands
 

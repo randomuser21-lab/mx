@@ -293,7 +293,10 @@ files says so on stderr. A `NAME` without a worker is an error.
 Each event carries `seq`, `event` (`worker.spawned`, `worker.status` or
 `worker.finished`), `name`, `status`, `prev_status`, `exit_code`, `report`,
 `dir`, `harness`, `incarnation` and `ts`. `report` is the summary of the latest
-result line when the worker wrote one.
+result line when the worker wrote one. A `worker.status` event with a finished
+status is no new end: a message that did not arrive had reopened the worker, which
+got its status back. It carries `since`, the time its last turn began.
+`"reopened":true` marks a worker set to work again after an `exited`.
 
 The finish hook runs once each time a worker finishes, in the background:
 
@@ -307,7 +310,9 @@ mx runs the command with `/bin/sh -c` and exports `MX_WORKER_NAME`,
 `MX_WORKER_EXIT_CODE` when known, `MX_WORKER_EVENT`, `MX_WORKER_INCARNATION`
 and `MX_PROJECT`). A status is finished when it is done, error, exited, killed,
 denied or paused. A worker that a message or a restart set to work again finishes
-again.
+again. `exited` is what mx concludes from tmux: when it takes that back and
+concludes it again, the hook does not run a second time, but a report that follows
+does run it.
 
 mx has no background service. A worker that submits a result triggers the hook
 itself, but a harness that just exits is noticed by the next mx command that
@@ -413,7 +418,8 @@ is refused, and an empty message is rejected. Success prints nothing.
 
 A message to a worker that is `done`, `error` or `paused` reopens it as
 `running`: it can submit a second result, and a wait waits for that one. A
-`waiting` worker goes back to `running` too. A worker that is still being
+`waiting` worker goes back to `running` too. The status changes before the text is
+typed, and changes back if the text does not arrive. A worker that is still being
 launched refuses the message; retry in a moment.
 
 The caller's name is recorded as `from` in the message log. The message thread's
@@ -491,7 +497,9 @@ The one command that leaves a report behind. It appends one JSON line to the
 worker's outbox, then sets the status: `--ok` (the default) means `done`,
 `--fail` / `--error` means `error`. A finished worker cannot finish again with
 another outcome until `mx worker send` or a restart reopens it. The line is kept
-even then: the command says that the status did not change, and exits 1.
+even then: the command says that the status did not change, and exits 1. When the
+worker's folder was moved or deleted there is no outbox to write: the command
+records nothing and exits 1, and `mx worker status NAME done` still sets the status.
 
 ```
 {"kind":"result","ok":true,"status":"done","summary":"…","files":["…"],
@@ -550,9 +558,11 @@ mx worker open NAME
 - `prune` kills and forgets finished workers in one pass: `done` only by
   default, `--failed` for error workers, `--dry-run` to preview, `--yes` to act
   (without `--yes` and without `--dry-run` it refuses and removes nothing).
-  A descendant that is not selected itself is left alone and named. Run by a
-  worker, it only considers that worker's descendants. A worker that cannot be
-  removed is named, the others still go, and the exit status is 1.
+  A descendant that is not selected itself is left alone and named. So is an
+  `error` that mx only read on the screen, while the session still runs: `kill`
+  closes that one. Run by a worker, it only considers that worker's descendants. A
+  worker that cannot be removed is named, the others still go, and the exit status
+  is 1.
 - `approve` launches a worker recorded `pending` by `--approve` or
   `general.default_approve`; `deny` leaves the record `denied` with the reason
   in the log and launches nothing.
@@ -563,15 +573,16 @@ mx worker open NAME
 
 `mx worker restart` and `mx restore` continue the conversation when the harness
 can. When it cannot, the worker gets its task again and mx prints a warning: work
-that was half done starts over.
+that was half done starts over. It also gets the task when the last launch ended
+before mx had typed it, unless a message was sent to it since.
 
 | Harness | On a restart |
 |---|---|
-| `claude` | resumes its own conversation (`--resume ID`); starts over when mx does not find the conversation file, when the worker was spawned by an mx that recorded no id, or when your `args` already choose a conversation |
+| `claude` | resumes its own conversation (`--resume ID`); starts over when mx does not find the conversation file, when the worker was spawned by an mx that recorded no id, when your `args` already choose a conversation, or when `command` is a wrapper that is not called `claude` |
 | `omp`, `unharnessed` | resume: mx gives each worker its own session folder |
 | `freepi` | resumes the latest conversation of the folder; starts over when another free-pi worker uses the same folder |
 | `freebuff` | same, but it files conversations by folder *name*: starts over when another freebuff worker has a folder of that name |
-| `opencode` | opens the session it was given; mx cannot see whether it still exists, so the prompt also repeats the task and says that this is a restart |
+| `opencode` | opens the session it was given; mx cannot see whether it still exists, so the prompt also repeats the task and says that this is a restart; starts over when `command` is a wrapper that is not called `opencode` |
 | `codex`, `pi` | cannot resume: the task again |
 | a custom harness | resumes with its `resume_args`; without them, the task again |
 
@@ -811,7 +822,8 @@ the name does not inherit the predecessor's results.
   also set `brief_args`, `model_args`, `resume_args` and the `models` keys; mx
   fills in none of them, and has no login check for it. A name built on a
   built-in's (`codex-fast`) is driven like that built-in but inherits none of its
-  settings: without a `command` the config does not load.
+  settings: without a `command` it cannot start. The config still loads, with a
+  warning, and `mx doctor` shows the harness as broken.
 
 ## Quick reference
 

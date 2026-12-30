@@ -246,9 +246,10 @@ pub(crate) fn launch(
         root,
         dir: &dir,
         session: &session,
+        command: &harness.command,
         args: &harness.args,
         conversation: opening.driver_id(),
-        resume: opening.resume,
+        resume: opening.resume && !opening.by_resume_args,
     })?;
     // Nothing is prepended any more: the command line is exactly the plan.
     let command_args = plan.args;
@@ -309,14 +310,22 @@ pub(crate) fn launch(
         // Nothing was asked of it yet, whatever task it once had.
         agent.status = "waiting".into();
     }
+    // A harness that refuses a prompt argument gets it typed once it is up. Not
+    // on a resume: the saved conversation has it, and typing it again would
+    // duplicate it.
+    let typed = kind.task_delivery() == crate::harness::TaskDelivery::Keys
+        && !opening.prompt.is_empty()
+        && !opening.resume;
     agent.launch.starting = Some(now);
+    agent.launch.undelivered = typed;
     agent.launch.conversation.clone_from(&opening.conversation);
     // Write the record while the lock is still held: the name is reserved
     // before the lock goes, so a concurrent spawn of the same name still fails
     // its duplicate check.
     let saved = match previous {
         None => crate::registry::save(root, &agent).map(|()| true),
-        Some(previous) => crate::registry::save_if_identity(root, previous, &agent),
+        // No event yet: a launch that fails puts `previous` back.
+        Some(previous) => crate::registry::replace_quietly(root, previous, &agent),
     };
     match saved {
         Ok(true) => {}
@@ -345,7 +354,7 @@ pub(crate) fn launch(
     // harness process and can block for seconds, which used to queue every
     // other registry writer behind the slowest spawn.
     drop(lock);
-    let agent = start_session(
+    let mut agent = start_session(
         root, cfg, tmux, harness, &session, &dir, &command, &envs, &agent, previous,
     )
     .map_err(|e| match closing {
@@ -363,14 +372,22 @@ pub(crate) fn launch(
         &session,
         &orchestrator,
         kind,
-        &opening.prompt,
-        opening.resume,
-        request.fresh,
+        typed.then_some(&*opening.prompt),
         &brief_text,
         &harness.name,
         &agent.name,
     );
     warnings.extend(notes);
+    if typed && undelivered.is_none() {
+        match crate::registry::update(root, &agent, |live| {
+            std::mem::take(&mut live.launch.undelivered)
+        }) {
+            Ok(Some(live)) => agent = live,
+            // Settled or removed meanwhile, or cleared by a message.
+            Ok(None) => agent.launch.undelivered = false,
+            Err(e) => crate::log::warning("spawn", &display_safe(&e, false)),
+        }
+    }
     Ok(Spawned {
         agent,
         warnings,

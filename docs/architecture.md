@@ -49,8 +49,8 @@ for the closing `has-session`.
 
 The record is written first, with a `starting` mark that the launch removes once
 the harness runs. While the mark holds, no command takes the missing session for
-an exit; it expires after 60 seconds, so a killed mx cannot leave it for ever. If
-the session cannot be created, the record is removed, or the previous one is put
+an exit; it expires after 60 seconds, so a killed mx cannot leave it for ever. The
+event log hears of a relaunch only once it worked. If the session cannot be created, the record is removed, or the previous one is put
 back when this was a restart. It is kept only when tmux did not say whether the
 session exists. `mx restore` holds `restore.lock` in the state directory, so two
 dashboards opened after a reboot do not start every worker twice.
@@ -392,7 +392,8 @@ unread counter is the other part of a refresh that grows with the registry: two
   The argv order is fixed: harness command, its `args`, the `model_args` (only
   when `--model` is given), the driver's spawn-plan args (`--profile` and
   `--add-dir` for Codex, `--session-dir` for OMP and Unharnessed, the
-  conversation id for Claude Code and OpenCode), the `brief_args`, then the
+  conversation id for Claude Code and OpenCode when `command` is that program and
+  not a wrapper), the `brief_args`, then the
   prompt — or, on a resume, `resume_args` in the prompt's place (a harness
   without them resumes through its driver's `saved_conversation`).
   `kill --forget` removes the conversation directory a driver reports through

@@ -98,6 +98,9 @@ fn write_json(out: &mut String, w: &Worker, presentation: bool, pretty: bool) {
         if let Some(at) = w.launch.starting {
             field!("starting", at.to_string());
         }
+        if w.launch.undelivered {
+            field!("undelivered", "true");
+        }
         if !w.launch.conversation.is_empty() {
             field_json!("conversation", &w.launch.conversation);
         }

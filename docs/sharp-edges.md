@@ -69,8 +69,12 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - A record is written before its session exists, with a `starting` mark. While the
   mark holds, a missing session is not an exit: refresh leaves the status alone,
   `wait` counts the worker as pending, and `send`, `restart` and `restore` leave
-  it alone. The launch removes the mark; one left behind by a killed mx expires
-  after 60 s.
+  it alone (`restore` names it and exits 0: most often another mx is launching it).
+  The launch removes the mark; one left behind by a killed mx expires after 60 s
+  and goes when a refresh sees the harness, or at the next message or report.
+- `undelivered` in a record means that the task must be typed and was not yet. A
+  relaunch then starts over with the task. A `send` that arrives clears it, since
+  the user took over; a `broadcast` does not.
 - If mx dies between creating the session and starting the harness, the worker is
   left with an inert pane that runs nothing for a minute, then a dead one.
   `mx restore` sees a session and skips it; `mx worker restart NAME` repairs it.
@@ -141,7 +145,9 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
 - Lifecycle events are deduplicated against the last event recorded for the
   same incarnation in `<state>/events.jsonl`, because refresh synthesizes
   `exited` in memory without persisting it and observes the same transition on
-  every tick. The log rotates at 4 MiB to `events.jsonl.1`; `events.state` keeps
+  every tick. Two observers that see different tmux servers log `exited` and
+  `running` in turn; the hook runs for the first `exited` only, until a `send` or a
+  restart. The log rotates at 4 MiB to `events.jsonl.1`; `events.state` keeps
   the last status per worker, so a rotation does not repeat events. An event that
   could not be written is recorded by the next refresh.
 - The finish hook is fire-and-forget in a child process and never blocks or fails
@@ -296,8 +302,10 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   environment and the harness gets the tmux server's: when the two differ, the
   worker starts over.
 - An OpenCode config written by an old `mx init` holds `--session ses_{session}`.
-  That line wins, so every incarnation keeps the old shared session until you
-  delete it.
+  mx drops exactly that pair at load. Any other `--session` is yours and wins.
+- mx adds a session flag for Claude Code and OpenCode only when `command` is that
+  program, by its file name: a wrapper may refuse flags it does not know. Give a
+  wrapper its own `resume_args`.
 
 ## Free-pi
 

@@ -512,6 +512,7 @@ pub(crate) fn merge_status_channels_into(
             let mut fresh = live;
             fresh.status = super::record::intern(status);
             fresh.turn_failures = 0;
+            fresh.clear_launch_marks(status == "done");
             fresh.updated = updated.max(fresh.updated);
             // The report is unlinked right after, so a new status must be on
             // disk by then. Losing a mere timestamp in a crash is harmless.
@@ -521,6 +522,7 @@ pub(crate) fn merge_status_channels_into(
                 // Keep the caller's snapshot truthful about what was persisted.
                 w.status = fresh.status.clone();
                 w.turn_failures = 0;
+                w.launch = fresh.launch.clone();
                 w.updated = fresh.updated;
                 if status_changed {
                     super::events::record_transition(root, &fresh, &prev_status, None);

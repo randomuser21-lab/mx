@@ -55,7 +55,7 @@ const MAX_LOG_BYTES: u64 = 16 << 20;
 const STATE_LAG_BYTES: u64 = 64 << 10;
 
 /// First line of `events.state`, up to its numbers.
-const STATE_HEADER: &str = "mx-events 1";
+const STATE_HEADER: &str = "mx-events 2";
 
 /// One lifecycle event as written to `events.jsonl`.
 #[derive(Clone, Debug)]
@@ -68,6 +68,11 @@ pub(crate) struct Event {
     pub exit_code: Option<i64>,
     pub report: String,
     pub incarnation: String,
+    /// The worker was put back to work, whatever the log said of it before.
+    reopened: bool,
+    /// Set when this takes back a reopening: when the turn that counts again
+    /// began.
+    since: Option<u64>,
     pub raw: String,
 }
 
@@ -112,6 +117,8 @@ fn parse_line(line: &str) -> Option<Event> {
         exit_code,
         report: string_field("report"),
         incarnation: string_field("incarnation"),
+        reopened: matches!(field(items, "reopened"), Some(Json::Bool(true))),
+        since: u64_field("since"),
         raw: line.trim_end_matches(['\r', '\n']).to_string(),
     })
 }
@@ -238,6 +245,10 @@ struct Last {
     /// When this turn of the incarnation began: its first event, or the one
     /// that took it out of a finished status. An older result is not its own.
     since: u64,
+    /// The hook ran for an `exited` that mx inferred. Two observers that do not
+    /// see the same tmux server report `exited` and `running` in turn, so it
+    /// does not run for the next one until something reopens the worker.
+    exit_told: bool,
 }
 
 /// The log, reduced to what recording the next event needs.
@@ -282,8 +293,9 @@ impl Digest {
             if line == "end" {
                 break;
             }
-            let mut fields = line.splitn(4, '\t');
-            let (status, since, incarnation, name) = (
+            let mut fields = line.splitn(5, '\t');
+            let (status, since, exit_told, incarnation, name) = (
+                fields.next()?,
                 fields.next()?,
                 fields.next()?,
                 fields.next()?,
@@ -295,6 +307,7 @@ impl Digest {
                     incarnation: incarnation.to_string(),
                     status: status.to_string(),
                     since: since.parse().ok()?,
+                    exit_told: exit_told == "1",
                 },
             );
         }
@@ -320,8 +333,11 @@ impl Digest {
             }
             let _ = writeln!(
                 text,
-                "{}\t{}\t{}\t{name}",
-                last.status, last.since, last.incarnation
+                "{}\t{}\t{}\t{}\t{name}",
+                last.status,
+                last.since,
+                u8::from(last.exit_told),
+                last.incarnation
             );
         }
         text.push_str("end\n");
@@ -340,7 +356,15 @@ impl Digest {
                 Some(last) if last.incarnation == event.incarnation => {
                     if finished(&last.status) && !finished(&event.status) {
                         last.since = event.ts;
+                        // What was reported ends only when somebody reopens
+                        // the worker. `exited` may just have been wrong.
+                        last.exit_told &= last.status == "exited";
                     }
+                    if let Some(since) = event.since {
+                        last.since = since;
+                    }
+                    last.exit_told &= !event.reopened;
+                    last.exit_told |= event.status == "exited";
                     last.status = event.status;
                 }
                 _ => {
@@ -348,6 +372,7 @@ impl Digest {
                         event.name,
                         Last {
                             incarnation: event.incarnation,
+                            exit_told: event.status == "exited",
                             status: event.status,
                             since: event.ts,
                         },
@@ -483,14 +508,22 @@ fn append(path: &Path, lines: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn exit_code(status: &str) -> Option<i64> {
+    match status {
+        "done" => Some(0),
+        "error" => Some(1),
+        _ => None,
+    }
+}
+
 fn render_event(
     seq: u64,
     ts: u64,
     kind: &str,
     worker: &Worker,
     prev_status: &str,
-    exit_code: Option<i64>,
     report: &str,
+    origin: Origin,
 ) -> String {
     let mut out = String::with_capacity(256);
     let _ = write!(out, "{{\"seq\":{seq},\"event\":");
@@ -502,7 +535,7 @@ fn render_event(
     out.push_str(",\"prev_status\":");
     super::json_string_into(&mut out, prev_status);
     out.push_str(",\"exit_code\":");
-    match exit_code {
+    match exit_code(&worker.status) {
         Some(code) => {
             let _ = write!(out, "{code}");
         }
@@ -516,8 +549,27 @@ fn render_event(
     super::json_string_into(&mut out, &worker.harness);
     out.push_str(",\"incarnation\":");
     super::json_string_into(&mut out, &incarnation_id(worker));
+    match origin {
+        Origin::Status => {}
+        Origin::Reopened => out.push_str(",\"reopened\":true"),
+        Origin::Undone(since) => {
+            let _ = write!(out, ",\"since\":{since}");
+        }
+    }
     let _ = write!(out, ",\"ts\":{ts}}}");
     out
+}
+
+/// Where an event comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// A status that was written, or seen by a refresh.
+    Status,
+    /// A message or a relaunch: the worker works again.
+    Reopened,
+    /// The reopening failed, and this is the status from before it. The value
+    /// is what [`turn_began`] said then.
+    Undone(u64),
 }
 
 /// Record a status transition for `worker`. `prev_status` is the status the
@@ -533,7 +585,19 @@ pub(crate) fn record_transition(
     prev_status: &str,
     cfg: Option<&Config>,
 ) {
-    record(root, &[(worker, prev_status)], cfg);
+    record(root, &[(worker, prev_status)], cfg, Origin::Status);
+}
+
+/// Record that a message or a relaunch of the same incarnation put `worker`
+/// back to work, so that its next end is news again.
+pub(crate) fn record_reopened(root: &Path, worker: &Worker, prev_status: &str) {
+    record(root, &[(worker, prev_status)], None, Origin::Reopened);
+}
+
+/// Record that `worker` is back to the status it was reopened from, with the
+/// turn that began at `since`. It ended before: the hook does not run.
+pub(crate) fn record_undone(root: &Path, worker: &Worker, since: u64) {
+    record(root, &[(worker, "running")], None, Origin::Undone(since));
 }
 
 /// Record what a refresh pass sees and the log does not say yet: an `exited` it
@@ -578,7 +642,7 @@ pub(crate) fn observe(
         .map(|(at, before)| (&workers[*at], &**before))
         .filter(|(worker, _)| still_true(root, worker))
         .collect();
-    record(root, &due, cfg);
+    record(root, &due, cfg, Origin::Status);
 }
 
 fn still_true(root: &Path, seen: &Worker) -> bool {
@@ -600,11 +664,11 @@ struct Finish<'a> {
     report: String,
 }
 
-fn record(root: &Path, batch: &[(&Worker, &str)], cfg: Option<&Config>) {
+fn record(root: &Path, batch: &[(&Worker, &str)], cfg: Option<&Config>, origin: Origin) {
     if batch.is_empty() {
         return;
     }
-    match append_events(root, batch) {
+    match append_events(root, batch, origin) {
         Ok(finishes) => {
             for finish in finishes {
                 run_hook(
@@ -631,7 +695,11 @@ fn record(root: &Path, batch: &[(&Worker, &str)], cfg: Option<&Config>) {
     }
 }
 
-fn append_events<'a>(root: &Path, batch: &[(&'a Worker, &str)]) -> Result<Vec<Finish<'a>>, String> {
+fn append_events<'a>(
+    root: &Path,
+    batch: &[(&'a Worker, &str)],
+    origin: Origin,
+) -> Result<Vec<Finish<'a>>, String> {
     let _lock = acquire_lock(root)?;
     let path = events_path(root);
     with_digest(root, |digest| {
@@ -647,23 +715,25 @@ fn append_events<'a>(root: &Path, batch: &[(&'a Worker, &str)]) -> Result<Vec<Fi
         let mut seq = digest.at.seq;
         for (worker, prev_status) in batch {
             let last = digest.last(worker, &incarnation_id(worker));
-            if last.is_some_and(|last| last.status == *worker.status) {
+            let exit_told = last.is_some_and(|last| last.exit_told);
+            let origin = match origin {
+                Origin::Reopened if !exit_told => Origin::Status,
+                origin => origin,
+            };
+            if origin != Origin::Reopened && last.is_some_and(|last| last.status == *worker.status)
+            {
                 continue;
             }
             let prev = last.map_or(*prev_status, |last| last.status.as_str());
-            let kind = if finished(&worker.status) {
+            let ended = finished(&worker.status) && !matches!(origin, Origin::Undone(_));
+            let kind = if ended {
                 "worker.finished"
             } else if last.is_none() && prev_status.is_empty() {
                 "worker.spawned"
             } else {
                 "worker.status"
             };
-            let exit_code = match &*worker.status {
-                "done" => Some(0),
-                "error" => Some(1),
-                _ => None,
-            };
-            let report = if finished(&worker.status) {
+            let report = if ended {
                 let since = last.map_or(worker.created, |last| last.since);
                 latest_report(root, worker, since)
             } else {
@@ -676,20 +746,21 @@ fn append_events<'a>(root: &Path, batch: &[(&'a Worker, &str)]) -> Result<Vec<Fi
                 kind,
                 worker,
                 prev,
-                exit_code,
                 &report,
+                origin,
             ));
             lines.push('\n');
             // A finished worker finishes once, whatever closes it afterwards.
             // Only a guess of mx (`exited`, an inferred `error`) can be followed
             // by a report, and that report is the real end.
-            let guessed = matches!(prev, "exited" | "error");
+            let guessed = exit_told || matches!(prev, "exited" | "error");
             let reported = matches!(&*worker.status, "done" | "error");
-            if finished(&worker.status) && (!finished(prev) || (guessed && reported)) {
+            let known = exit_told || finished(prev);
+            if ended && (!known || (guessed && reported)) {
                 finishes.push(Finish {
                     worker,
                     kind,
-                    exit_code,
+                    exit_code: exit_code(&worker.status),
                     report,
                 });
             }
@@ -843,7 +914,7 @@ mod tests {
         let mut worker = sample("w", 1);
         note(&root, &mut worker, "waiting");
         // One whole event that lacks its newline, then a fragment.
-        let line = render_event(2, 5, "worker.status", &worker, "", None, "");
+        let line = render_event(2, 5, "worker.status", &worker, "", "", Origin::Status);
         append(&path, &line.replace("waiting", "paused")).unwrap();
         note(&root, &mut worker, "running");
         append(&path, "{\"seq\":4,\"na").unwrap();

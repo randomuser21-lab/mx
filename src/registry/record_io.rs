@@ -42,6 +42,7 @@ const KNOWN_RECORD_KEYS: &[&str] = &[
     "objective",
     "model",
     "starting",
+    "undelivered",
     "conversation",
     "version",
     "turn_failures",
@@ -191,6 +192,7 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
     let mut objective = None;
     let mut model = None;
     let mut starting = None;
+    let mut undelivered = None;
     let mut conversation = None;
     let mut turn_failures = None;
     // Schema version: required, but its value is not kept. This build only
@@ -242,6 +244,9 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
             "objective" if objective.is_none() => objective = Some(scan.string()?),
             "model" if model.is_none() => model = Some(scan.string()?),
             "starting" if starting.is_none() => starting = scan.u64()?,
+            "undelivered" if undelivered.is_none() => {
+                undelivered = Some(matches!(scan.value_json(0)?, Json::Bool(true)));
+            }
             "conversation" if conversation.is_none() => conversation = Some(scan.string()?),
             "turn_failures" if turn_failures.is_none() => turn_failures = scan.u64()?,
             "version" if !version_seen => {
@@ -316,6 +321,7 @@ fn read_worker_text(text: &str, path: &Path) -> Result<Worker, String> {
         model: intern(&model.unwrap_or_default()),
         launch: Launch {
             starting,
+            undelivered: undelivered.unwrap_or(false),
             conversation: conversation.unwrap_or_default().into(),
         },
         // Present only on an error mx inferred.

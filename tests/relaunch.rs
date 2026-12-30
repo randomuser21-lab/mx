@@ -16,7 +16,9 @@ fn record_path(p: &Project) -> PathBuf {
     let mut records = fs::read_dir(state_dir(&p.dir).join("workers"))
         .unwrap()
         .flatten()
-        .map(|entry| entry.path());
+        .map(|entry| entry.path())
+        // A message leaves its log beside the record.
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"));
     let path = records.next().expect("no record");
     assert!(records.next().is_none(), "one worker per test");
     path
@@ -283,7 +285,9 @@ fn last_launch(p: &Project) -> String {
 /// or `--fresh` asks for a new one.
 #[test]
 fn claude_continues_its_own_conversation() {
-    let p = spawned("relaunch-claude");
+    let p = Project::new("relaunch-claude");
+    p.fake_bin("claude");
+    ok(&p, &["worker", "spawn", "--name", "w", "--task", TASK]);
     let id = field(&p, "conversation");
     let bytes = id.as_bytes();
     assert_eq!((id.len(), bytes[14]), (36, b'4'), "{id}");
@@ -378,9 +382,10 @@ fn freebuff_starts_over_when_a_sibling_shares_its_folder() {
     assert_eq!(sent_texts(&p).matches(TASK).count(), typed + 1);
 }
 
-/// A relaunch that could not type the task is not a success.
+/// A relaunch that could not type the task is not a success, and the next one
+/// types it, unless a message gave the worker something else to do.
 #[test]
-fn a_task_that_was_not_typed_fails_the_relaunch() {
+fn a_task_that_was_not_typed_is_typed_by_the_next_relaunch() {
     let p = Project::new("relaunch-untyped");
     p.fake_bin("freebuff");
     let spawn = ["worker", "spawn", "--name", "w", "--harness", "freebuff"];
@@ -389,8 +394,66 @@ fn a_task_that_was_not_typed_fails_the_relaunch() {
         ("MX_FAKE_SEND_KEYS_FAIL", "1"),
         ("MX_FAKE_PASTE_BUFFER_FAIL", "1"),
     ];
-    let (ok, out, err) = p.run_env(&["worker", "restart", "w", "--fresh"], &broken);
-    assert!(!ok && err.contains("without its task"), "{out}{err}");
+    let (worked, out, err) = p.run_env(&["worker", "restart", "w", "--fresh"], &broken);
+    assert!(!worked && err.contains("without its task"), "{out}{err}");
     assert_eq!(field(&p, "task"), TASK);
     assert!(p.fake_sessions().contains("mx-w"));
+    assert_eq!(field(&p, "undelivered"), "true");
+
+    let typed = sent_texts(&p).matches(TASK).count();
+    let (_, err) = ok(&p, &["worker", "restart", "w"]);
+    assert!(err.contains("before the task was typed"), "{err}");
+    assert!(!last_launch(&p).contains("--continue"));
+    assert_eq!(sent_texts(&p).matches(TASK).count(), typed + 1);
+    assert_eq!(field(&p, "undelivered"), "");
+
+    let (failed, ..) = p.run_env(&["worker", "restart", "w", "--fresh"], &broken);
+    assert!(!failed);
+    ok(&p, &["worker", "send", "w", "do this instead"]);
+    assert_eq!(field(&p, "undelivered"), "");
+    let typed = sent_texts(&p).matches(TASK).count();
+    ok(&p, &["worker", "restart", "w"]);
+    assert!(last_launch(&p).contains("--continue"));
+    assert_eq!(sent_texts(&p).matches(TASK).count(), typed);
+}
+
+/// A launcher that died once the harness was up leaves its mark. The task was
+/// delivered all the same, so a later restart must not start it over.
+#[test]
+fn a_mark_left_by_a_launch_that_worked_does_not_redo_the_task() {
+    for refreshed in [true, false] {
+        let p = Project::new("relaunch-mark");
+        p.fake_bin("omp");
+        let spawn = ["worker", "spawn", "--name", "w", "--harness", "omp"];
+        ok(&p, &[&spawn[..], &["--task", TASK]].concat());
+        let sessions = p.fake_sessions();
+        mark_starting(&p, 1);
+        p.set_fake_sessions(&sessions);
+        if refreshed {
+            ok(&p, &["worker", "list"]);
+            assert_eq!(field(&p, "starting"), "");
+        }
+        ok(&p, &["worker", "restart", "w"]);
+        let resumed = last_launch(&p);
+        assert!(resumed.contains("--continue"), "{resumed}");
+        assert!(!resumed.contains(TASK), "{resumed}");
+    }
+}
+
+/// A harness may answer a message while `send` still checks that it arrived.
+/// The worker is running by then, so its second result counts.
+#[test]
+fn a_result_during_a_send_counts() {
+    let p = spawned("relaunch-quick-answer");
+    let submit = ["worker", "submit-result", "w", "--summary", "one", "--fail"];
+    let _ = p.run(&submit);
+    assert_eq!(field(&p, "status"), "error");
+    let answer = format!(
+        "{} worker submit-result w --ok --summary two >/dev/null",
+        shell_quote(&mx().display().to_string())
+    );
+    on_tmux(&p, "send-keys", &answer);
+    ok(&p, &["worker", "send", "w", "try again"]);
+    assert_eq!(field(&p, "status"), "done");
+    assert_eq!(finished_events(&p), 2);
 }

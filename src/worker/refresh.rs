@@ -4,7 +4,7 @@ use super::{
 };
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
-use crate::tmux::Tmux;
+use crate::tmux::{Tmux, PLACEHOLDER};
 use crate::util::display_safe;
 use std::path::Path;
 
@@ -321,6 +321,16 @@ pub(crate) fn refresh_statuses_checking(
                 }
                 _ => "waiting".into(),
             };
+        }
+        // The launcher died, or could not write, once the harness was up.
+        if worker.launch.starting.is_some()
+            && pane.is_some_and(|pane| pane.alive && &*pane.command != PLACEHOLDER)
+        {
+            let cleared =
+                crate::registry::update(root, worker, |live| live.clear_launch_marks(false));
+            if let Ok(Some(live)) = cleared {
+                worker.launch = live.launch;
+            }
         }
         set_health(worker, &mut observed, pane, check, now);
         // After the health pass (so a terminal verdict is not overwritten),

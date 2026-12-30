@@ -236,15 +236,21 @@ impl KeyParser {
                 // lone ESC was even documented as a quit.
                 if !self.held_esc {
                     self.held_esc = true;
-                    self.esc_since = Some(std::time::Instant::now());
+                    self.esc_since = self.last_read;
                 }
                 return None;
             }
             // A second byte arrived: the held ESC resolves by shape.
-            // `[`/`O` continue into their branches below. Anything else
-            // was a bare Esc and then a key when the ESC came in an
-            // earlier read, an Alt-modified key when both came together.
-            let was_held = self.held_esc;
+            // `[`/`O` continue into their branches below. Anything else is
+            // an Alt-modified key when it came with the ESC, or right behind
+            // it: a slow link splits the pair, and reading it as `Esc` then a
+            // command key would run that command. Later than that, it was a
+            // bare Esc and then a key: no hand is that fast on two keys.
+            let was_held = self.held_esc
+                && self
+                    .esc_since
+                    .zip(self.last_read)
+                    .is_none_or(|(esc, now)| now.duration_since(esc) >= ESC_TIMEOUT);
             self.held_esc = false;
             self.esc_since = None;
             if is_reply_start(&self.buf) {
@@ -771,9 +777,17 @@ mod tests {
         assert_eq!(p.push(b"[A"), vec![Key::Up]);
         assert!(p.push(b"\x1b").is_empty());
         assert_eq!(p.push(b"OA"), vec![Key::Up]);
-        // A following ordinary byte proves the ESC was the key.
-        assert!(p.push(b"\x1b").is_empty());
-        assert_eq!(p.push(b"q"), vec![Key::Esc, Key::Char('q')]);
+        // An ordinary byte right behind it is an Alt key split in two; a
+        // later one proves the ESC was the key.
+        let now = std::time::Instant::now();
+        assert!(p.push_at(b"\x1b", now).is_empty());
+        let alt = Key::Alt(Box::new(Key::Char('q')));
+        assert_eq!(p.push_at(b"q", now + ESC_TIMEOUT / 2), vec![alt]);
+        assert!(p.push_at(b"\x1b", now).is_empty());
+        assert_eq!(
+            p.push_at(b"q", now + ESC_TIMEOUT),
+            vec![Key::Esc, Key::Char('q')]
+        );
     }
 
     #[test]

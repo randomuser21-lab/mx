@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use super::escape_status_text;
 use super::launch;
 use super::run::{stderr_of, tmux_error};
-use super::Tmux;
+use super::{Tmux, PLACEHOLDER};
 
 /// One tmux session-name check, shared by every caller that builds an
 /// exact-match target (`=name`, `=name:`) from untrusted text. Valid names
@@ -191,7 +191,17 @@ impl Tmux {
         // ends by itself, so such a worker then reads as exited.
         let mut create = self.limit_scrollback();
         create.extend(
-            ["new-session", "-d", "-s", name, "-c", &dir, "sleep", "60"].map(str::to_string),
+            [
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "-c",
+                &dir,
+                PLACEHOLDER,
+                "60",
+            ]
+            .map(str::to_string),
         );
         let out = self.run(&create)?;
         if !out.status.success() {

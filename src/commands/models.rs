@@ -81,7 +81,7 @@ pub(crate) fn resolve_harness<'a>(
     cfg: &'a Config,
     name: &str,
 ) -> Result<&'a crate::config::Harness, String> {
-    cfg.harness(name).ok_or_else(|| {
+    let harness = cfg.harness(name).ok_or_else(|| {
         format!(
             "no harness `{}` configured (known: {})",
             util::display_safe(name, false),
@@ -90,7 +90,11 @@ pub(crate) fn resolve_harness<'a>(
                 .collect::<Vec<_>>()
                 .join(", ")
         )
-    })
+    })?;
+    match harness.unusable() {
+        Some(why) => Err(why),
+        None => Ok(harness),
+    }
 }
 
 /// The harness's `models_command` as this machine must run it. The built-in one

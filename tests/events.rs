@@ -429,3 +429,71 @@ fn watch_filters_resumes_and_waits_for_whole_lines() {
     assert!(whole.unwrap().contains("\"seq\":5"));
     assert!(more.is_err(), "an event was printed twice: {more:?}");
 }
+
+/// What puts a finished worker back as it was, a restart or a message that
+/// failed, is not a second end. The next real one is.
+#[test]
+fn a_rollback_does_not_finish_a_worker_again() {
+    let p = Project::new("events-rollback");
+    write_config(&p.dir);
+    let hook_log = add_finish_hook(&p);
+    spawn_one(&p, "w");
+    run_ok(&p, &["worker", "submit-result", "w", "--summary", "one"]);
+    let finished = || {
+        let lines = event_lines(&p);
+        lines
+            .iter()
+            .filter(|l| l.contains("worker.finished"))
+            .count()
+    };
+    let broken = [
+        ("MX_FAKE_SEND_KEYS_FAIL", "1"),
+        ("MX_FAKE_PASTE_BUFFER_FAIL", "1"),
+    ];
+    let (ok, _, err) = p.run_env(&["worker", "send", "w", "more"], &broken);
+    assert!(!ok, "{err}");
+    run_ok(&p, &["worker", "list"]);
+    let (ok, _, err) = p.run_env(
+        &["worker", "restart", "w"],
+        &[("MX_FAKE_RESPAWN_PANE_FAIL", "1")],
+    );
+    assert!(!ok, "{err}");
+    let out = run_ok(&p, &["worker", "list", "--json"]);
+    assert!(out.contains("\"status\":\"done\""), "{out}");
+    assert_eq!(finished(), 1, "{:?}", event_lines(&p));
+    assert_eq!(hook_runs(&hook_log, 1).len(), 1);
+
+    run_ok(&p, &["worker", "restart", "w"]);
+    run_ok(&p, &["worker", "submit-result", "w", "--summary", "two"]);
+    assert_eq!(finished(), 2, "{:?}", event_lines(&p));
+    let runs = hook_runs(&hook_log, 2);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs.iter().any(|run| run.ends_with("|two")), "{runs:?}");
+}
+
+/// Two observers that see different tmux servers take turns at `exited` and
+/// `running`. The hook runs for the first `exited`, then for a report, or again
+/// once a message put the worker back to work.
+#[test]
+fn a_worker_that_only_one_observer_sees_is_reported_once() {
+    let p = Project::new("events-observers");
+    write_config(&p.dir);
+    let hook_log = add_finish_hook(&p);
+    spawn_one(&p, "w");
+    let look = |dead: &str| {
+        let (ok, _, err) = p.run_env(&["worker", "list"], &[("MX_FAKE_PANE_DEAD", dead)]);
+        assert!(ok, "{err}");
+    };
+    for dead in ["1", "0", "1", "0"] {
+        look(dead);
+    }
+    assert_eq!(hook_runs(&hook_log, 1).len(), 1, "{:?}", event_lines(&p));
+    run_ok(&p, &["worker", "send", "w", "go on"]);
+    look("1");
+    look("0");
+    assert_eq!(hook_runs(&hook_log, 2).len(), 2, "{:?}", event_lines(&p));
+    run_ok(&p, &["worker", "submit-result", "w", "--summary", "end"]);
+    let runs = hook_runs(&hook_log, 3);
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    assert!(runs.iter().any(|run| run.ends_with("|end")), "{runs:?}");
+}

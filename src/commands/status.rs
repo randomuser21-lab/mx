@@ -408,6 +408,15 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             crate::identity::LIST_HINT
         )
     })?;
+    // The outbox is in the worker's folder. Appending would create that folder
+    // again, where nobody looks.
+    if !worker.dir.is_dir() {
+        let name = util::display_safe(&name, false);
+        return Err(format!(
+            "cannot record the result: the outbox of `{name}` is in its folder {}, which was moved or deleted; report the status alone with `mx worker status {name} {target}`",
+            util::display_safe(&worker.dir.display().to_string(), false)
+        ));
+    }
     let summary = summary.unwrap_or_default();
     let blocked = blocked.unwrap_or_default();
     // The line format has no room for a newline: a second line would be read

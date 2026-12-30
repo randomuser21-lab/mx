@@ -85,8 +85,9 @@ Exit codes:
                              general.default_approve no member starts: all are
                              recorded pending and the exit status is 0
   mx worker submit-result 1 when the recorded result is --fail/--error
-                             (the line is still written; --ok exits 0), or
-                             when the record refused the status
+                             (the line is still written; --ok exits 0), when
+                             the record refused the status, or when the
+                             worker's folder is gone
   mx worker prune         1 when a selected worker could not be removed (the
                              others still go)
   mx worker inbox --all, messages --all
@@ -431,7 +432,8 @@ the dashboard.
 
 A worker resumes its conversation when its harness can, and otherwise gets its
 task again, with a warning: `mx docs agents` has the table. Two restores never
-run at once: the second one waits, then finds nothing left to do.
+run at once: the second one waits, then finds nothing left to do. A worker whose
+launch began less than a minute ago is named as still starting and left alone.
 
 If mx was killed in the middle of a launch, the worker can be left with an empty
 session. `restore` sees a live session and skips it: use `mx worker restart NAME`.
@@ -773,9 +775,9 @@ re-submit, the send is reported as not confirmed delivered (it may still be
 sitting there) instead of as a success.
 
 A message to a worker that is done, error or paused reopens it as `running`: it
-can then submit a second result, and `mx worker wait` waits for that one. Only a
-report that lands while the message is being typed keeps its status. `mx worker
-broadcast` delivers to such a worker too, but never reopens it.
+can then submit a second result, and `mx worker wait` waits for that one. The
+status changes before the text is typed, and changes back if the text does not
+arrive. `mx worker broadcast` delivers to such a worker too, but never reopens it.
 ";
 
 pub(crate) const WORKER_CAPTURE_HELP: &str = r"mx worker capture — read a worker's terminal
@@ -934,7 +936,9 @@ instead of losing it.
 
 A finished worker cannot finish again with another outcome until `mx worker
 send` or a restart reopens it. The result line is kept even then: the command
-says that the status did not change, and exits 1.
+says that the status did not change, and exits 1. When the worker's folder was
+moved or deleted there is no outbox to write: nothing is recorded, and the exit
+code is 1.
 
 A long write-up belongs in a file: pass its path with --artifact (repeatable) so the
 line stays a short record your parent can read in one go.
@@ -1069,7 +1073,9 @@ those two files says so on stderr. A NAME without a worker is an error.
 Each JSON event carries `seq`, `event` (`worker.spawned`, `worker.status` or
 `worker.finished`), `name`, `status`, `prev_status`, `exit_code`, `report`,
 `dir`, `harness`, `incarnation` and `ts`. `report` is the summary of the latest
-`mx worker submit-result` line of this run of the worker, when one exists.
+`mx worker submit-result` line of this run of the worker, when one exists. A
+`worker.status` event with a finished status is no new end: a message that did
+not arrive had reopened the worker, which got its status back.
 
 Without `--since` the watch starts at the current end of the log and prints
 transitions observed from then on. With `--since` it first replays the log
@@ -1087,7 +1093,8 @@ MX_WORKER_EXIT_CODE when known, MX_WORKER_EVENT, MX_WORKER_INCARNATION and
 MX_PROJECT). The hook runs once each time a worker finishes, in the background,
 without blocking the mx command that observed the transition. A worker that a
 message or a restart set to work again finishes again, and so does one whose
-report arrives after mx took it for exited or failed.
+report arrives after mx took it for exited or failed. A worker that seems to exit
+and come back runs the hook once.
 
 There is no background service. A worker that reports its result triggers the
 hook itself; a harness that just exits is noticed by the next mx command that
@@ -1145,7 +1152,9 @@ The selection is by status:
 
 Without --yes and without --dry-run, prune refuses and removes nothing. Run by a
 worker, it only considers that worker's descendants. A worker that cannot be
-removed is named, the others still go, and the exit code is 1.
+removed is named, the others still go, and the exit code is 1. An error that mx
+only read on the screen is skipped while the session still runs: look at that
+worker, or close it with `mx worker kill NAME --forget`.
 
 Examples:
   mx worker prune --dry-run        # preview the done workers
