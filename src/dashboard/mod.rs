@@ -4,7 +4,7 @@
 //!
 //! The loop itself lives here; the pieces it drives are split out:
 //! [`refresh`] owns the registry-scan thread and the result-head reader,
-//! [`draw`] owns the frame pipeline, and [`actions`] turns a key into a
+//! [`mod@draw`] owns the frame pipeline, and [`actions`] turns a key into a
 //! lifecycle call.
 
 mod actions;

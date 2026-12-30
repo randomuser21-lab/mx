@@ -93,7 +93,7 @@ files.
 
 ```sh
 cargo build     # target/debug/mx
-cargo test      # needs python3; uses a fake tmux and no real harness
+cargo test      # uses a fake tmux and no real harness
 ```
 
 | Doc | Contents |

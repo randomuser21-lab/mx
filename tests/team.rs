@@ -2,7 +2,6 @@ mod common;
 
 use common::*;
 use std::fs;
-use std::process::{Command, Stdio};
 
 /// The order of a wait report's pending list is not a contract (it follows
 /// registry slot order), so compare the names as sets.
@@ -345,6 +344,8 @@ fn spawn_team_json_carries_a_parked_task_warning() {
         text.replace("status_hint = false", "status_hint = false\nbrief = false"),
     )
     .unwrap();
+    // free-pi starts through npx.
+    p.fake_bin("npx");
     let spec = p.dir.join("parked.json");
     fs::write(
         &spec,
@@ -888,26 +889,9 @@ fn spawn_team_accepts_any_spelling_of_its_directory() {
 /// Run `spawn-team` in the background, for a stream that needs its members to
 /// report while it runs.
 fn start_team(p: &Project, spec: &str, flags: &[&str]) -> std::process::Child {
-    let path = format!(
-        "{}:{}",
-        p.dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut command = Command::new(mx());
-    command
-        .args(["worker", "spawn-team", "--file", spec])
-        .args(flags)
-        .current_dir(&p.dir)
-        .env("PATH", path);
-    scrub_worker_env(&mut command);
-    command
-        .env("MX_STATE_HOME", p.dir.join("state-home"))
-        .env("HOME", p.dir.join("test-home"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+    let mut args = vec!["worker", "spawn-team", "--file", spec];
+    args.extend(flags);
+    p.start(&args)
 }
 
 /// Wait until the tmux log has `text` after the session `mx-<name>` was made.
