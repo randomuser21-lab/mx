@@ -509,9 +509,21 @@ pub(crate) fn cmd_prune(root: &Path, args: &[String]) -> Result<i32, String> {
         skipped
     };
     if dry_run {
-        println!("would prune {} worker(s):", selected.len());
-        for name in &selected {
-            println!("  {}", util::display_safe(name, false));
+        let (left, pruned): (Vec<_>, Vec<_>) = all
+            .iter()
+            .filter(|w| selected_set.contains(&*w.name))
+            .map(|w| (w, worker::prune_refusal(w)))
+            .partition(|(_, why)| why.is_some());
+        println!("would prune {} worker(s):", pruned.len());
+        for (worker, _) in &pruned {
+            println!("  {}", util::display_safe(&worker.name, false));
+        }
+        for (worker, why) in &left {
+            println!(
+                "would skip {}: {}",
+                util::display_safe(&worker.name, false),
+                util::display_safe(why.as_deref().unwrap_or_default(), false)
+            );
         }
         let skipped = skipped_descendants(&all);
         if !skipped.is_empty() {

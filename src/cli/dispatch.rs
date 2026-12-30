@@ -45,9 +45,9 @@ fn answer_help(path: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-/// Whether a command only reads or closes workers. Such a command must still
-/// answer when the project's folder was moved or deleted: its workers keep
-/// running. Everything else starts a worker or writes into the folder.
+/// Whether a command only reads or closes workers, or lets one report. Such a
+/// command must still answer when the project's folder was moved or deleted: its
+/// workers keep running. Everything else starts a worker or writes into the folder.
 fn needs_state_only(rest: &[String]) -> bool {
     match rest.first().map(String::as_str) {
         Some("doctor" | "log" | "logs" | "config") => true,
@@ -64,6 +64,7 @@ fn needs_state_only(rest: &[String]) -> bool {
                             | "inbox"
                             | "messages"
                             | "status"
+                            | "submit-result"
                             | "wait"
                             | "watch"
                             | "deny"

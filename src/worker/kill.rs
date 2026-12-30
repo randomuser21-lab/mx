@@ -541,6 +541,20 @@ pub(crate) struct PruneOutcome {
     pub excluded_descendants: Vec<(String, String)>,
 }
 
+/// Why prune leaves an eligible worker alone: mx read its `error` off the
+/// screen, nobody reported it, and the harness may still get over it. A tmux
+/// that does not answer is left to the kill, which fails on it.
+pub(crate) fn prune_refusal(worker: &Worker) -> Option<String> {
+    (worker.error_is_inferred() && tmux_for(worker).locate_pane(&worker.session).is_ok()).then(
+        || {
+            format!(
+                "its error was only read off its screen and its session still runs; look at it, or close it with `mx worker kill {} --forget`",
+                display_safe(&worker.name, false)
+            )
+        },
+    )
+}
+
 /// Prune one worker: forget it only if, re-listed fresh under the lock, it
 /// still matches the prune scope (`want_done`/`want_failed` statuses and the
 /// optional direct-parent scope) and `caller`, when it is a worker, is one of
@@ -592,6 +606,13 @@ pub(crate) fn kill_for_prune(
         return Ok(PruneOutcome {
             removed: false,
             skip_reason: Some("not a descendant of the calling worker".to_string()),
+            excluded_descendants: Vec::new(),
+        });
+    }
+    if let Some(why) = prune_refusal(&target) {
+        return Ok(PruneOutcome {
+            removed: false,
+            skip_reason: Some(why),
             excluded_descendants: Vec::new(),
         });
     }
