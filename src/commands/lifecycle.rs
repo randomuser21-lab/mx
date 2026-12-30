@@ -386,38 +386,14 @@ pub(crate) fn cmd_kill(root: &Path, tmux: &Tmux, args: &[String]) -> Result<i32,
     Ok(0)
 }
 
-/// `mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes]`.
-///
-/// Bulk-remove finished workers. After a wave the only way to clear a screen
-/// full of done sessions was a `kill --forget` loop, one process per worker;
-/// prune does the same kill+forget for every selected record in a single pass.
-///
-/// Scope is the safe default: with no selector, only `done` workers are
-/// touched. `--failed` widens the set to the `error` workers (the status the
-/// registry stores for a failed run); `--done` makes the default explicit and
-/// unions with `--failed` when both are given.
-///
-/// Forgetting the record is what prune always does - the point is to clear the
-/// list, not just close panes. `--forget` is accepted so `prune --done
-/// --forget` reads the same as `kill NAME --forget`, but it changes nothing.
-/// `--dry-run` lists the set and removes nothing. A real removal requires
-/// `--yes`: without `--yes` and without `--dry-run`, prune refuses before
-/// listing or removing anything.
-///
-/// Revalidation (LC-06): the listing that selects the set is only a
-/// candidate list. Each removal goes through
-/// [`worker::kill_for_prune`], which re-lists the registry under the lock
-/// and re-checks status and `--parent` scope at kill time, so a worker
-/// restarted out of `done` since the listing is skipped, not pruned. There
-/// is no silent cascade: a descendant that is not itself in the selected
-/// set -- still living, or outside the `--parent` scope -- is excluded and
-/// named in the output (in the dry-run preview too, under its own heading),
-/// while a selected descendant is removed by its own step. The final
-/// counter is the number of records actually removed. A worker that cannot be
-/// removed is reported and the others still go; the command then fails.
-///
-/// Run by a worker, prune only sees the workers below it.
-pub(crate) fn cmd_prune(root: &Path, args: &[String]) -> Result<i32, String> {
+struct PruneArgs {
+    want_done: bool,
+    failed: bool,
+    dry_run: bool,
+    parent: Option<String>,
+}
+
+fn parse_prune_args(args: &[String]) -> Result<PruneArgs, String> {
     let mut done = false;
     let mut failed = false;
     let mut dry_run = false;
@@ -462,6 +438,52 @@ pub(crate) fn cmd_prune(root: &Path, args: &[String]) -> Result<i32, String> {
     }
     // Default scope is done only; --failed widens it to the error workers.
     let want_done = done || !failed;
+    Ok(PruneArgs {
+        want_done,
+        failed,
+        dry_run,
+        parent,
+    })
+}
+
+/// `mx worker prune [--done] [--failed] [--forget] [--dry-run] [--yes]`.
+///
+/// Bulk-remove finished workers. After a wave the only way to clear a screen
+/// full of done sessions was a `kill --forget` loop, one process per worker;
+/// prune does the same kill+forget for every selected record in a single pass.
+///
+/// Scope is the safe default: with no selector, only `done` workers are
+/// touched. `--failed` widens the set to the `error` workers (the status the
+/// registry stores for a failed run); `--done` makes the default explicit and
+/// unions with `--failed` when both are given.
+///
+/// Forgetting the record is what prune always does - the point is to clear the
+/// list, not just close panes. `--forget` is accepted so `prune --done
+/// --forget` reads the same as `kill NAME --forget`, but it changes nothing.
+/// `--dry-run` lists the set and removes nothing. A real removal requires
+/// `--yes`: without `--yes` and without `--dry-run`, prune refuses before
+/// listing or removing anything.
+///
+/// Revalidation (LC-06): the listing that selects the set is only a
+/// candidate list. Each removal goes through
+/// [`worker::kill_for_prune`], which re-lists the registry under the lock
+/// and re-checks status and `--parent` scope at kill time, so a worker
+/// restarted out of `done` since the listing is skipped, not pruned. There
+/// is no silent cascade: a descendant that is not itself in the selected
+/// set -- still living, or outside the `--parent` scope -- is excluded and
+/// named in the output (in the dry-run preview too, under its own heading),
+/// while a selected descendant is removed by its own step. The final
+/// counter is the number of records actually removed. A worker that cannot be
+/// removed is reported and the others still go; the command then fails.
+///
+/// Run by a worker, prune only sees the workers below it.
+pub(crate) fn cmd_prune(root: &Path, args: &[String]) -> Result<i32, String> {
+    let PruneArgs {
+        want_done,
+        failed,
+        dry_run,
+        parent,
+    } = parse_prune_args(args)?;
     let caller = worker::caller_identity(root);
     if let Some(caller) = &caller {
         log::warning(
@@ -492,56 +514,8 @@ pub(crate) fn cmd_prune(root: &Path, args: &[String]) -> Result<i32, String> {
         println!("no matching workers to prune");
         return Ok(0);
     }
-    let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
-    // Descendants a cascade would have taken but this prune will not: every
-    // descendant of a selected worker that is not itself selected. Computed
-    // once for the dry-run preview; the real run recomputes per worker at
-    // kill time and reports the same shape.
-    let skipped_descendants = |all: &[Worker]| -> Vec<(String, String)> {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut skipped = Vec::new();
-        for name in &selected {
-            for descendant in worker::descendants_from(all, name) {
-                if !selected_set.contains(&*descendant.name)
-                    && seen.insert(descendant.name.to_string())
-                {
-                    skipped.push((descendant.name.to_string(), descendant.status.to_string()));
-                }
-            }
-        }
-        skipped
-    };
     if dry_run {
-        let (left, pruned): (Vec<_>, Vec<_>) = all
-            .iter()
-            .filter(|w| selected_set.contains(&*w.name))
-            .map(|w| (w, worker::prune_refusal(w)))
-            .partition(|(_, why)| why.is_some());
-        println!("would prune {} worker(s):", pruned.len());
-        for (worker, _) in &pruned {
-            println!("  {}", util::display_safe(&worker.name, false));
-        }
-        for (worker, why) in &left {
-            println!(
-                "would skip {}: {}",
-                util::display_safe(&worker.name, false),
-                util::display_safe(why.as_deref().unwrap_or_default(), false)
-            );
-        }
-        let skipped = skipped_descendants(&all);
-        if !skipped.is_empty() {
-            println!(
-                "would skip {} descendant(s) not in the prune set:",
-                skipped.len()
-            );
-            for (name, status) in &skipped {
-                println!(
-                    "  {} ({})",
-                    util::display_safe(name, false),
-                    util::display_safe(status, false)
-                );
-            }
-        }
+        print_prune_preview(&all, &selected);
         return Ok(0);
     }
     let mut removed = 0;
@@ -601,6 +575,54 @@ pub(crate) fn cmd_prune(root: &Path, args: &[String]) -> Result<i32, String> {
     }
     Ok(0)
 }
+
+/// What `--dry-run` prints: the workers that would go, and those that stay.
+fn print_prune_preview(all: &[Worker], selected: &[String]) {
+    let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
+    let (left, pruned): (Vec<_>, Vec<_>) = all
+        .iter()
+        .filter(|w| selected_set.contains(&*w.name))
+        .map(|w| (w, worker::prune_refusal(w)))
+        .partition(|(_, why)| why.is_some());
+    println!("would prune {} worker(s):", pruned.len());
+    for (worker, _) in &pruned {
+        println!("  {}", util::display_safe(&worker.name, false));
+    }
+    for (worker, why) in &left {
+        println!(
+            "would skip {}: {}",
+            util::display_safe(&worker.name, false),
+            util::display_safe(why.as_deref().unwrap_or_default(), false)
+        );
+    }
+    // Descendants a cascade would have taken but this prune will not: every
+    // descendant of a selected worker that is not itself selected. The real run
+    // recomputes them per worker at kill time and reports the same shape.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut skipped = Vec::new();
+    for name in selected {
+        for descendant in worker::descendants_from(all, name) {
+            if !selected_set.contains(&*descendant.name) && seen.insert(descendant.name.to_string())
+            {
+                skipped.push((descendant.name.to_string(), descendant.status.to_string()));
+            }
+        }
+    }
+    if !skipped.is_empty() {
+        println!(
+            "would skip {} descendant(s) not in the prune set:",
+            skipped.len()
+        );
+        for (name, status) in &skipped {
+            println!(
+                "  {} ({})",
+                util::display_safe(name, false),
+                util::display_safe(status, false)
+            );
+        }
+    }
+}
+
 pub(crate) fn find_agent(root: &Path, name: &str) -> Result<Worker, String> {
     // Exact name first: a file read, not a full listing. A miss reuses the one
     // listing `find_with_listing` built to also build the hint, so a failed

@@ -10,16 +10,23 @@ use crate::tmux::Tmux;
 use crate::util;
 use crate::worker::{self, SpawnRequest};
 use std::path::{Path, PathBuf};
-pub(crate) fn cmd_spawn(
-    root: &Path,
-    cfg: &Config,
-    tmux: &Tmux,
-    args: &[String],
-) -> Result<i32, String> {
-    // The caller is resolved once (pane first, SPEC-02) and reused below as
-    // the child's parent: the environment alone must not reparent a
-    // grandchild to the root (ID-01).
-    let caller = worker::resolve_caller(root);
+
+struct SpawnArgs {
+    name: Option<String>,
+    harness: Option<String>,
+    task: Option<String>,
+    dir: Option<String>,
+    objective: String,
+    model: String,
+    open: bool,
+    /// `--approve` records the worker and stops; the harness starts only after
+    /// `mx worker approve NAME`. The config default applies when neither the
+    /// flag nor its negation is given.
+    approve: Option<bool>,
+    approve_timeout: Option<u64>,
+}
+
+fn parse_spawn_args(args: &[String]) -> Result<SpawnArgs, String> {
     let mut name = None;
     let mut harness = None;
     let mut task = None;
@@ -27,9 +34,6 @@ pub(crate) fn cmd_spawn(
     let mut objective = String::new();
     let mut model = String::new();
     let mut open = false;
-    // `--approve` records the worker and stops; the harness starts only after
-    // `mx worker approve NAME`. The config default applies when neither the
-    // flag nor its negation is given.
     let mut approve: Option<bool> = None;
     let mut approve_timeout: Option<u64> = None;
     let mut cursor = ArgCursor::new(args);
@@ -110,6 +114,40 @@ pub(crate) fn cmd_spawn(
             }
         }
     }
+    Ok(SpawnArgs {
+        name,
+        harness,
+        task,
+        dir,
+        objective,
+        model,
+        open,
+        approve,
+        approve_timeout,
+    })
+}
+
+pub(crate) fn cmd_spawn(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    args: &[String],
+) -> Result<i32, String> {
+    // The caller is resolved once (pane first, SPEC-02) and reused below as
+    // the child's parent: the environment alone must not reparent a
+    // grandchild to the root (ID-01).
+    let caller = worker::resolve_caller(root);
+    let SpawnArgs {
+        name,
+        harness,
+        task,
+        dir,
+        objective,
+        model,
+        open,
+        approve,
+        approve_timeout,
+    } = parse_spawn_args(args)?;
     let task = task.unwrap_or_default();
     let name = name.unwrap_or_else(worker::generate_name);
     let harness = harness.unwrap_or_else(|| cfg.general.default_harness.clone());
@@ -291,28 +329,26 @@ fn stream_limit(raw: &str, flag: &str, unit: &str) -> Result<u64, String> {
     })
 }
 
-/// Start several workers from one JSON specification.
-///
-/// The spec is a plain JSON object, so a spec a harness writes can be replayed
-/// by hand, and a spec debugged by hand can be handed to a harness unchanged.
-pub(crate) fn cmd_spawn_team(
-    root: &Path,
-    cfg: &Config,
-    tmux: &Tmux,
-    args: &[String],
-) -> Result<i32, String> {
-    // Same resolved caller as a single spawn (ID-02): team members are
-    // parented to the caller, never to whatever `MX_PARENT` claims.
-    let caller = worker::resolve_caller(root);
-    let mut file = None;
-    let mut open = false;
+struct TeamArgs {
+    path: String,
+    open: bool,
     // Streaming overrides: each is optional, and an absent one leaves the
     // spec's own value (or no budget at all) in place.
+    max_in_flight: Option<usize>,
+    memory_budget: Option<u64>,
+    settle_secs: Option<u64>,
+    close_done: bool,
+    /// Approval gate: absent leaves `general.default_approve` in charge.
+    approve: Option<bool>,
+}
+
+fn parse_team_args(args: &[String]) -> Result<TeamArgs, String> {
+    let mut file = None;
+    let mut open = false;
     let mut max_in_flight: Option<usize> = None;
     let mut memory_budget: Option<u64> = None;
     let mut settle_secs: Option<u64> = None;
     let mut close_done = false;
-    // Approval gate: absent leaves general.default_approve in charge.
     let mut approve: Option<bool> = None;
     let mut cursor = ArgCursor::new(args);
     while let Some(arg) = cursor.next() {
@@ -361,28 +397,65 @@ pub(crate) fn cmd_spawn_team(
     let path = file.ok_or(
         "mx worker spawn-team needs a spec file: mx worker spawn-team --file team.json\n\n  run `mx worker spawn-team --help` for the spec shape",
     )?;
+    Ok(TeamArgs {
+        path,
+        open,
+        max_in_flight,
+        memory_budget,
+        settle_secs,
+        close_done,
+        approve,
+    })
+}
+
+fn read_team_spec(path: &str) -> Result<worker::TeamSpec, String> {
     // The path is read raw, but every message that carries it is display text.
-    let text = std::fs::read_to_string(&path).map_err(|e| {
+    let text = std::fs::read_to_string(path).map_err(|e| {
         format!(
             "cannot read {}: {}",
-            util::display_safe(&path, false),
+            util::display_safe(path, false),
             util::display_safe(&e.to_string(), false)
         )
     })?;
     let spec = registry::Json::parse(&text).map_err(|e| {
         format!(
             "{}: {}",
-            util::display_safe(&path, false),
+            util::display_safe(path, false),
             util::display_safe(&e, false)
         )
     })?;
-    let spec = worker::team_spec_from_json(&spec).map_err(|e| {
+    worker::team_spec_from_json(&spec).map_err(|e| {
         format!(
             "{}: {}",
-            util::display_safe(&path, false),
+            util::display_safe(path, false),
             util::display_safe(&e, false)
         )
-    })?;
+    })
+}
+
+/// Start several workers from one JSON specification.
+///
+/// The spec is a plain JSON object, so a spec a harness writes can be replayed
+/// by hand, and a spec debugged by hand can be handed to a harness unchanged.
+pub(crate) fn cmd_spawn_team(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    args: &[String],
+) -> Result<i32, String> {
+    // Same resolved caller as a single spawn (ID-02): team members are
+    // parented to the caller, never to whatever `MX_PARENT` claims.
+    let caller = worker::resolve_caller(root);
+    let TeamArgs {
+        path,
+        open,
+        max_in_flight,
+        memory_budget,
+        settle_secs,
+        close_done,
+        approve,
+    } = parse_team_args(args)?;
+    let spec = read_team_spec(&path)?;
     // The members' parent is the resolved caller's spawn parent (`""` is an
     // explicit root), decided once above - never `MX_PARENT` from the
     // caller's environment, which named the grandparent and rooted the

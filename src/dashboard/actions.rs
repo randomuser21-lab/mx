@@ -803,72 +803,20 @@ fn handle_action(
     jobs: &mut ActionJobs,
     action: Action,
 ) -> ActionFlow {
+    // Every action but the two pane inputs sends the buffered burst out first.
+    // Those two decide for themselves: a paste only when it has a target, and
+    // a key joins the burst.
+    if !matches!(action, Action::InputPaste(_) | Action::Input(_)) {
+        jobs.flush_pending_input(app, root);
+    }
     match action {
-        Action::None => {
-            jobs.flush_pending_input(app, root);
-            ActionFlow::Continue
-        }
+        Action::None => {}
         Action::Quit => {
-            jobs.flush_pending_input(app, root);
-            if jobs.holds_quit(app) {
-                return ActionFlow::Continue;
+            if !jobs.holds_quit(app) {
+                return ActionFlow::Quit;
             }
-            ActionFlow::Quit
         }
-        Action::Open(session) => {
-            // DB-06 boundary (see module doc): attach stays synchronous
-            // because it owns the terminal. Buffered input goes out
-            // first, on the input thread, before the tty is handed over.
-            jobs.flush_pending_input(app, root);
-            // Resolve the worker's own socket: a session created before the
-            // move to per-project servers lives on the shared one.
-            let worker = app
-                .workers
-                .iter()
-                .find(|w| w.session.as_ref() == session.as_str())
-                .cloned();
-            let target = worker
-                .as_ref()
-                .map_or_else(|| tmux.clone(), crate::worker::tmux_for);
-            if !target.session_live(&session) {
-                app.toast = Some((
-                    format!("{session} is not running - press r to restart it"),
-                    now_secs(),
-                ));
-                return ActionFlow::Continue;
-            }
-            if target.holds_client() {
-                // Switching leaves the dashboard, so it is a quit too.
-                if jobs.holds_quit(app) {
-                    return ActionFlow::Continue;
-                }
-                match target.switch_client(&session) {
-                    Ok(()) => return ActionFlow::Quit,
-                    Err(e) => {
-                        log::error("dashboard switch_client", &e);
-                        app.toast = Some((format!("switch: {e}"), now_secs()));
-                        return ActionFlow::Continue;
-                    }
-                }
-            }
-            terminal.suspend();
-            let attached = target.attach(&session);
-            terminal.resume();
-            // tmux leaves its own input behind (mouse reports, a paste
-            // marker). Drop it before the dashboard reads keys again, or the
-            // next read turns it into commands.
-            terminal.flush_pending();
-            if let Err(e) = attached {
-                log::error("dashboard attach", &e);
-                app.toast = Some((format!("attach: {e}"), now_secs()));
-            } else if let Some(worker) = worker.as_ref() {
-                // The preview is gone: attaching is the moment a worker counts
-                // as read, so its unread badge clears here (keyed by record
-                // name, which is what the feed and `seen` use).
-                tui::mark_viewed(app, &worker.name);
-            }
-            ActionFlow::Continue
-        }
+        Action::Open(session) => return open_session(app, tmux, terminal, jobs, &session),
         Action::Spawn {
             form,
             name,
@@ -876,13 +824,8 @@ fn handle_action(
             task,
             model,
         } => {
-            jobs.flush_pending_input(app, root);
-            let job_root: PathBuf = root.to_path_buf();
-            let job_cfg: Config = app.cfg.clone();
-            let job_tmux = tmux.clone();
-            let outcome_name = name.clone();
             let request = SpawnRequest {
-                name: name.clone(),
+                name,
                 harness,
                 task,
                 dir: None,
@@ -902,199 +845,240 @@ fn handle_action(
                 pending: app.cfg.general.default_approve,
                 approve_timeout_secs: 0,
             };
-            jobs.enqueue_lifecycle(
-                app,
-                &format!("spawning {name}"),
-                move || match worker::spawn(&job_root, &job_cfg, &job_tmux, &request) {
-                    Ok(spawned) => {
-                        let warnings = spawned.warnings;
-                        let list = Some(match registry::list(&job_root) {
-                            Ok(list) => Ok(list),
-                            Err(e) => {
-                                log::error("dashboard list", &e);
-                                Err(e)
-                            }
-                        });
-                        LifecycleOutcome::Spawn {
-                            form,
-                            name: outcome_name,
-                            outcome: Ok(warnings),
-                            list,
-                        }
-                    }
-                    Err(e) => {
-                        log::error("dashboard spawn", &e);
-                        LifecycleOutcome::Spawn {
-                            form,
-                            name: outcome_name,
-                            outcome: Err(e),
-                            list: None,
-                        }
-                    }
-                },
-            );
-            ActionFlow::Continue
+            start_spawn(app, root, tmux, jobs, form, request);
         }
-        Action::Restart(name) => {
-            jobs.flush_pending_input(app, root);
-            let job_root: PathBuf = root.to_path_buf();
-            let job_cfg: Config = app.cfg.clone();
-            // The confirm screen already gated this keypress
-            // synchronously in `tui`; the restart itself is a registry +
-            // tmux sequence (with launch sleeps) and goes async.
-            jobs.enqueue_lifecycle(app, &format!("restarting {name}"), move || {
-                let outcome = match worker::restart(&job_root, &job_cfg, &name, false) {
-                    Ok(a) => Ok(a.name.to_string()),
-                    Err(e) => {
-                        log::error("dashboard restart", &e);
-                        Err(e)
-                    }
-                };
-                let list = match registry::list(&job_root) {
-                    Ok(list) => Ok(list),
-                    Err(e) => {
-                        log::error("dashboard list", &e);
-                        Err(e)
-                    }
-                };
-                LifecycleOutcome::Restart { outcome, list }
-            });
-            ActionFlow::Continue
-        }
-        Action::Kill(name) => {
-            jobs.flush_pending_input(app, root);
-            let job_root: PathBuf = root.to_path_buf();
-            let job_cfg: Config = app.cfg.clone();
-            let job_tmux = tmux.clone();
-            let outcome_name = name.clone();
-            jobs.enqueue_lifecycle(app, &format!("killing {name}"), move || {
-                let outcome = match worker::kill(&job_root, &job_tmux, &name, false, false) {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        log::error("dashboard kill", &e);
-                        Err(e)
-                    }
-                };
-                LifecycleOutcome::Kill {
-                    name: outcome_name,
-                    outcome,
-                    list: refreshed_list(&job_root, &job_cfg),
-                }
-            });
-            ActionFlow::Continue
-        }
-        Action::Delete(name) => {
-            jobs.flush_pending_input(app, root);
-            // As restart: the delete confirmation already happened
-            // synchronously in `tui` key handling; the kill-with-forget
-            // plus registry re-read go async.
-            let job_root: PathBuf = root.to_path_buf();
-            let job_cfg: Config = app.cfg.clone();
-            let job_tmux = tmux.clone();
-            let outcome_name = name.clone();
-            jobs.enqueue_lifecycle(app, &format!("deleting {name}"), move || {
-                let outcome = match worker::kill(&job_root, &job_tmux, &name, true, false) {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        log::error("dashboard delete", &e);
-                        Err(e)
-                    }
-                };
-                LifecycleOutcome::Delete {
-                    name: outcome_name,
-                    outcome,
-                    list: refreshed_list(&job_root, &job_cfg),
-                }
-            });
-            ActionFlow::Continue
-        }
-        Action::OpenLog => {
-            jobs.flush_pending_input(app, root);
-            // Read the tail once, off-thread, and hand the overlay text
-            // that is already sanitized: `draw_log` and the scroll keys
-            // work on a `Vec<String>` and never touch the file again.
-            let job_root: PathBuf = root.to_path_buf();
-            jobs.enqueue_lifecycle(app, "reading log", move || {
-                let lines = match crate::log::candidate(&job_root) {
-                    Some(path) if path.exists() => {
-                        match crate::log::read_tail(&path, crate::tui::LOG_LINES) {
-                            Ok(lines) => lines
-                                .iter()
-                                .map(|line| sanitize_terminal_text(line))
-                                .collect(),
-                            Err(e) => vec![format!("cannot read {}: {}", path.display(), e)],
-                        }
-                    }
-                    _ => Vec::new(),
-                };
-                LifecycleOutcome::OpenLog { lines }
-            });
-            ActionFlow::Continue
-        }
-        Action::InputPaste(text) => {
-            // TUI-03 (minimal hook, see submit-result): one paste goes
-            // to the pane as text via `type_text` — multiline pastes
-            // travel as a single bracketed block, nothing is submitted.
-            // Routed through the input worker like any other paste so
-            // the per-pane flock serialises it against a concurrent
-            // send; the buffered burst goes out first, in order.
-            let Some(worker) = app.typing_target().cloned() else {
-                return ActionFlow::Continue;
-            };
-            jobs.flush_pending_input(app, root);
-            let target = crate::worker::tmux_for(&worker);
-            jobs.enqueue_input(
-                app,
-                InputJob {
-                    root: root.to_path_buf(),
-                    target,
-                    session: worker.session.to_string(),
-                    payload: InputPayload::Text(text),
-                },
-            );
-            ActionFlow::Continue
-        }
+        Action::Restart(name) => start_restart(app, root, jobs, name),
+        Action::Kill(name) => start_kill(app, root, tmux, jobs, name),
+        Action::Delete(name) => start_delete(app, root, tmux, jobs, name),
+        Action::OpenLog => start_log_read(app, root, jobs),
+        Action::InputPaste(text) => send_paste(app, root, jobs, text),
         Action::Input(key) => {
             // Coalesce, do not send: printable bursts accumulate here and
             // leave as one `type_text`; see `buffer_input_key`. The
             // target is the worker typing mode was opened on.
-            let Some(worker) = app.typing_target().cloned() else {
-                return ActionFlow::Continue;
-            };
-            let target = crate::worker::tmux_for(&worker);
-            jobs.buffer_input_key(app, root, target, worker.session.to_string(), key);
-            ActionFlow::Continue
+            if let Some(worker) = app.typing_target().cloned() {
+                let target = crate::worker::tmux_for(&worker);
+                jobs.buffer_input_key(app, root, target, worker.session.to_string(), key);
+            }
         }
-        Action::Status(name, status) => {
-            jobs.flush_pending_input(app, root);
-            let job_root: PathBuf = root.to_path_buf();
-            let outcome_name = name.clone();
-            let outcome_status = status.clone();
-            jobs.enqueue_lifecycle(app, &format!("setting {name} {status}"), move || {
-                let outcome = match worker::set_status(&job_root, &name, &status) {
-                    Ok(_) => Ok(()),
-                    Err(e) => {
-                        log::error("dashboard status", &e);
-                        Err(e)
-                    }
-                };
-                let list = match registry::list(&job_root) {
-                    Ok(list) => Ok(list),
-                    Err(e) => {
-                        log::error("dashboard list", &e);
-                        Err(e)
-                    }
-                };
-                LifecycleOutcome::Status {
-                    name: outcome_name,
-                    status: outcome_status,
-                    outcome,
-                    list,
-                }
-            });
-            ActionFlow::Continue
+        Action::Status(name, status) => start_status(app, root, jobs, name, status),
+    }
+    ActionFlow::Continue
+}
+
+/// Hand the terminal to the worker's session, or switch the tmux client to it.
+///
+/// DB-06 boundary (see module doc): attach stays synchronous because it owns
+/// the terminal. Buffered input has gone out by now, on the input thread,
+/// before the tty is handed over.
+fn open_session(
+    app: &mut App,
+    tmux: &Tmux,
+    terminal: &mut Terminal,
+    jobs: &ActionJobs,
+    session: &str,
+) -> ActionFlow {
+    // Resolve the worker's own socket: a session created before the
+    // move to per-project servers lives on the shared one.
+    let worker = app
+        .workers
+        .iter()
+        .find(|w| w.session.as_ref() == session)
+        .cloned();
+    let target = worker
+        .as_ref()
+        .map_or_else(|| tmux.clone(), crate::worker::tmux_for);
+    if !target.session_live(session) {
+        app.toast = Some((
+            format!("{session} is not running - press r to restart it"),
+            now_secs(),
+        ));
+        return ActionFlow::Continue;
+    }
+    if target.holds_client() {
+        // Switching leaves the dashboard, so it is a quit too.
+        if jobs.holds_quit(app) {
+            return ActionFlow::Continue;
+        }
+        match target.switch_client(session) {
+            Ok(()) => return ActionFlow::Quit,
+            Err(e) => {
+                log::error("dashboard switch_client", &e);
+                app.toast = Some((format!("switch: {e}"), now_secs()));
+                return ActionFlow::Continue;
+            }
         }
     }
+    terminal.suspend();
+    let attached = target.attach(session);
+    terminal.resume();
+    // tmux leaves its own input behind (mouse reports, a paste
+    // marker). Drop it before the dashboard reads keys again, or the
+    // next read turns it into commands.
+    terminal.flush_pending();
+    if let Err(e) = attached {
+        log::error("dashboard attach", &e);
+        app.toast = Some((format!("attach: {e}"), now_secs()));
+    } else if let Some(worker) = worker.as_ref() {
+        // The preview is gone: attaching is the moment a worker counts
+        // as read, so its unread badge clears here (keyed by record
+        // name, which is what the feed and `seen` use).
+        tui::mark_viewed(app, &worker.name);
+    }
+    ActionFlow::Continue
+}
+
+fn start_spawn(
+    app: &mut App,
+    root: &Path,
+    tmux: &Tmux,
+    jobs: &mut ActionJobs,
+    form: u64,
+    request: SpawnRequest,
+) {
+    let job_root: PathBuf = root.to_path_buf();
+    let job_cfg: Config = app.cfg.clone();
+    let job_tmux = tmux.clone();
+    let busy = format!("spawning {}", request.name);
+    jobs.enqueue_lifecycle(app, &busy, move || {
+        let outcome = logged(
+            "dashboard spawn",
+            worker::spawn(&job_root, &job_cfg, &job_tmux, &request),
+        )
+        .map(|spawned| spawned.warnings);
+        let list = outcome.is_ok().then(|| listed(&job_root));
+        LifecycleOutcome::Spawn {
+            form,
+            name: request.name,
+            outcome,
+            list,
+        }
+    });
+}
+
+/// The confirm screen already gated this keypress synchronously in `tui`; the
+/// restart itself is a registry + tmux sequence (with launch sleeps) and goes
+/// async.
+fn start_restart(app: &mut App, root: &Path, jobs: &mut ActionJobs, name: String) {
+    let job_root: PathBuf = root.to_path_buf();
+    let job_cfg: Config = app.cfg.clone();
+    jobs.enqueue_lifecycle(app, &format!("restarting {name}"), move || {
+        let outcome = logged(
+            "dashboard restart",
+            worker::restart(&job_root, &job_cfg, &name, false),
+        )
+        .map(|a| a.name.to_string());
+        LifecycleOutcome::Restart {
+            outcome,
+            list: listed(&job_root),
+        }
+    });
+}
+
+fn start_kill(app: &mut App, root: &Path, tmux: &Tmux, jobs: &mut ActionJobs, name: String) {
+    let job_root: PathBuf = root.to_path_buf();
+    let job_cfg: Config = app.cfg.clone();
+    let job_tmux = tmux.clone();
+    jobs.enqueue_lifecycle(app, &format!("killing {name}"), move || {
+        let outcome = logged(
+            "dashboard kill",
+            worker::kill(&job_root, &job_tmux, &name, false, false),
+        );
+        LifecycleOutcome::Kill {
+            name,
+            outcome,
+            list: refreshed_list(&job_root, &job_cfg),
+        }
+    });
+}
+
+/// As restart: the delete confirmation already happened synchronously in `tui`
+/// key handling; the kill-with-forget plus registry re-read go async.
+fn start_delete(app: &mut App, root: &Path, tmux: &Tmux, jobs: &mut ActionJobs, name: String) {
+    let job_root: PathBuf = root.to_path_buf();
+    let job_cfg: Config = app.cfg.clone();
+    let job_tmux = tmux.clone();
+    jobs.enqueue_lifecycle(app, &format!("deleting {name}"), move || {
+        let outcome = logged(
+            "dashboard delete",
+            worker::kill(&job_root, &job_tmux, &name, true, false),
+        );
+        LifecycleOutcome::Delete {
+            name,
+            outcome,
+            list: refreshed_list(&job_root, &job_cfg),
+        }
+    });
+}
+
+/// Read the tail once, off-thread, and hand the overlay text that is already
+/// sanitized: `draw_log` and the scroll keys work on a `Vec<String>` and never
+/// touch the file again.
+fn start_log_read(app: &mut App, root: &Path, jobs: &mut ActionJobs) {
+    let job_root: PathBuf = root.to_path_buf();
+    jobs.enqueue_lifecycle(app, "reading log", move || {
+        let lines = match crate::log::candidate(&job_root) {
+            Some(path) if path.exists() => {
+                match crate::log::read_tail(&path, crate::tui::LOG_LINES) {
+                    Ok(lines) => lines
+                        .iter()
+                        .map(|line| sanitize_terminal_text(line))
+                        .collect(),
+                    Err(e) => vec![format!("cannot read {}: {}", path.display(), e)],
+                }
+            }
+            _ => Vec::new(),
+        };
+        LifecycleOutcome::OpenLog { lines }
+    });
+}
+
+/// TUI-03 (minimal hook, see submit-result): one paste goes to the pane as text
+/// via `type_text` — multiline pastes travel as a single bracketed block,
+/// nothing is submitted. Routed through the input worker like any other paste
+/// so the per-pane flock serialises it against a concurrent send; the buffered
+/// burst goes out first, in order.
+fn send_paste(app: &mut App, root: &Path, jobs: &mut ActionJobs, text: String) {
+    let Some(worker) = app.typing_target().cloned() else {
+        return;
+    };
+    jobs.flush_pending_input(app, root);
+    let target = crate::worker::tmux_for(&worker);
+    jobs.enqueue_input(
+        app,
+        InputJob {
+            root: root.to_path_buf(),
+            target,
+            session: worker.session.to_string(),
+            payload: InputPayload::Text(text),
+        },
+    );
+}
+
+fn start_status(app: &mut App, root: &Path, jobs: &mut ActionJobs, name: String, status: String) {
+    let job_root: PathBuf = root.to_path_buf();
+    jobs.enqueue_lifecycle(app, &format!("setting {name} {status}"), move || {
+        let outcome = logged(
+            "dashboard status",
+            worker::set_status(&job_root, &name, &status),
+        )
+        .map(|_| ());
+        LifecycleOutcome::Status {
+            name,
+            status,
+            outcome,
+            list: listed(&job_root),
+        }
+    });
+}
+
+/// A job's error goes to the log as well as to the UI thread.
+fn logged<T>(scope: &str, result: Result<T, String>) -> Result<T, String> {
+    result.inspect_err(|e| log::error(scope, e))
+}
+
+fn listed(root: &Path) -> Result<Vec<Worker>, String> {
+    logged("dashboard list", registry::list(root))
 }
 
 /// The kill/delete tail the old handler ran inline after the kill call:
@@ -1102,19 +1086,9 @@ fn handle_action(
 /// Shared by both actions because only the kill's `forget` flag and the
 /// log scope differ.
 fn refreshed_list(root: &Path, cfg: &Config) -> Result<RefreshedList, String> {
-    match registry::list(root) {
-        Ok(mut list) => {
-            let warning = worker::refresh_statuses_once(root, Some(cfg), &mut list, true);
-            Ok(RefreshedList {
-                workers: list,
-                warning,
-            })
-        }
-        Err(e) => {
-            log::error("dashboard list", &e);
-            Err(e)
-        }
-    }
+    let mut workers = listed(root)?;
+    let warning = worker::refresh_statuses_once(root, Some(cfg), &mut workers, true);
+    Ok(RefreshedList { workers, warning })
 }
 
 #[cfg(test)]
