@@ -413,8 +413,109 @@ fn no_color_keeps_everything_but_the_palette() {
     app.screen = Screen::New(NewAgentForm::new(&Config::default()));
     let painted = frame_text(&app, 100, 30, false);
     let mut plain = painted.clone();
-    strip_colors(&mut plain);
+    Palette::Plain.apply(&mut plain);
     assert!(painted.contains("8;5;") && !plain.contains("8;5;"));
     assert!(plain.contains(BOLD) && plain.contains("\x1b[7m"));
     assert_eq!(strip_escapes(&plain), strip_escapes(&painted));
+}
+
+#[test]
+fn the_palette_follows_no_color_then_the_config_then_the_terminal() {
+    use crate::config::Theme::{Auto, Dark, Light};
+    for (theme, no_color, terminal, want) in [
+        (Auto, false, None, Palette::Dark),
+        (Auto, false, Some("0;15"), Palette::Light),
+        (Auto, false, Some("0;default;7"), Palette::Light),
+        (Auto, false, Some("15;0"), Palette::Dark),
+        (Auto, false, Some("0;default"), Palette::Dark),
+        (Auto, false, Some(""), Palette::Dark),
+        (Dark, false, Some("0;15"), Palette::Dark),
+        (Light, false, Some("15;0"), Palette::Light),
+        (Light, true, Some("0;15"), Palette::Plain),
+    ] {
+        let got = Palette::choose(theme, no_color, terminal);
+        assert_eq!(got, want, "{theme:?} {no_color} {terminal:?}");
+    }
+}
+
+/// WCAG relative luminance of a `38;5;N` or `48;5;N` sequence, N from 16 up.
+fn luminance(sequence: &str) -> f64 {
+    let index = sequence.trim_end_matches('m').rsplit(';').next().unwrap();
+    let n: u32 = index.parse().unwrap();
+    let rgb = if n >= 232 {
+        [8 + 10 * (n - 232); 3]
+    } else {
+        [(n - 16) / 36, (n - 16) / 6 % 6, (n - 16) % 6]
+            .map(|c| if c == 0 { 0 } else { 55 + 40 * c })
+    };
+    luminance_of(rgb)
+}
+
+fn luminance_of(rgb: [u32; 3]) -> f64 {
+    let [r, g, b] = rgb.map(|c| {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+#[test]
+fn light_text_is_readable_on_every_light_ground() {
+    // The terminal's own: white, and the cream of Solarized Light.
+    let mut grounds = vec![1.0, luminance_of([0xfd, 0xf6, 0xe3])];
+    let is_ground = |sequence: &str| sequence.starts_with("\x1b[48;");
+    let toast = LIGHT.iter().find(|(dark, _)| *dark == BG_TOAST).unwrap().1;
+    for (dark, light) in LIGHT {
+        assert_eq!(is_ground(dark), is_ground(light));
+        if is_ground(light) && light != toast {
+            grounds.push(luminance(light));
+        }
+    }
+    let contrast = |ground: f64, text: &str| (ground + 0.05) / (luminance(text) + 0.05);
+    for (dark, light) in LIGHT {
+        if is_ground(dark) {
+            continue;
+        }
+        let least = if dark == FAINT { 3.0 } else { 4.5 };
+        for ground in &grounds {
+            let got = contrast(*ground, light);
+            assert!(got >= least, "{light:?} on {ground:.3}: {got:.2}");
+        }
+        if dark == FG {
+            assert!(contrast(luminance(toast), light) >= 4.5);
+        }
+    }
+}
+
+#[test]
+fn the_light_palette_leaves_no_dark_colour_behind() {
+    let mut app = filter_app(vec![worker_named("able", "running")]);
+    app.toast = Some(("saved".to_string(), 0));
+    for screen in [
+        Screen::Browse,
+        Screen::New(NewAgentForm::new(&Config::default())),
+        Screen::ConfirmKill("able".into()),
+        Screen::Help { scroll: 0 },
+        Screen::Log,
+    ] {
+        app.screen = screen;
+        let painted = frame_text(&app, 100, 30, false);
+        let mut light = painted.clone();
+        Palette::Light.apply(&mut light);
+        assert_eq!(strip_escapes(&light), strip_escapes(&painted));
+        for part in light.split("\x1b[").skip(1) {
+            if part.starts_with("38;5;") || part.starts_with("48;5;") {
+                let end = part.find('m').unwrap();
+                let colour = format!("\x1b[{}", &part[..=end]);
+                assert!(
+                    LIGHT.iter().any(|(_, light)| *light == colour),
+                    "{colour:?}"
+                );
+            }
+        }
+    }
 }

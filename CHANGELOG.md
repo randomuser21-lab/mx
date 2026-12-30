@@ -64,6 +64,8 @@ No version has been tagged yet.
 - `q` asks twice while an action is running, and closing a worker that has
   descendants needs a `y`.
 - `NO_COLOR` is honoured.
+- A palette for light terminals: `general.theme` is `auto`, `dark` or `light`.
+  `auto`, the default, reads `COLORFGBG` and stays dark without it.
 - Alt keys (over a slow link too), broken pastes and wide symbols are read and drawn correctly.
 
 ### Commands

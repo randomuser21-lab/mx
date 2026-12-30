@@ -354,6 +354,8 @@ wins. An unknown section, key or placeholder is an error.
   turn_retry_max         looks at a failed provider turn before `error` (3)
   turn_retry_backoff_ms  delay before the next look; doubles, at most 30 s (1000)
   idle_timeout_secs      show a quiet running worker as `waiting` (0: never)
+  theme                  background the dashboard's colours are for: "dark",
+                         "light", or "auto", which asks COLORFGBG ("auto")
 
 [notifications]
   on_worker_finish       command run when a worker finishes (see
@@ -387,6 +389,7 @@ Environment variables read:
   UNHARNESSED_CODING_AGENT_DIR
                          where that harness keeps its files
   NO_COLOR               no colours in the dashboard, when not empty
+  COLORFGBG              background of the terminal, when general.theme is "auto"
   COLUMNS, LINES         dashboard size, when the terminal does not tell
 "#;
 
@@ -465,8 +468,12 @@ Keys:
                  the first one warns and the second one leaves it half done
 
 The dashboard refreshes every two seconds. When nothing changes it slows down,
-to 10 and then 30 seconds; any key brings the two seconds back. NO_COLOR turns
-the colours off.
+to 10 and then 30 seconds; any key brings the two seconds back.
+
+The colours are made for a dark background, or for a light one when the terminal
+says so in COLORFGBG. Many terminals do not, and inside tmux the variable can be
+out of date: set general.theme to `light` or `dark` then. NO_COLOR turns the
+colours off.
 ";
 
 pub(crate) const BACK_HELP: &str = r"mx back — return to the orchestrator session

@@ -87,6 +87,15 @@ fn warn_unusable_once(name: &str, why: &str) {
     }
 }
 
+/// The background the dashboard draws its colours for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Theme {
+    /// What `COLORFGBG` says, else dark.
+    Auto,
+    Dark,
+    Light,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct General {
     pub default_harness: String,
@@ -124,6 +133,7 @@ pub(crate) struct General {
     /// Seconds a pending worker may wait for approval before it is denied.
     /// 0 disables the deadline.
     pub approve_timeout_secs: u64,
+    pub theme: Theme,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -163,6 +173,7 @@ struct GeneralLayer {
     idle_timeout_secs: Option<u64>,
     default_approve: Option<bool>,
     approve_timeout_secs: Option<u64>,
+    theme: Option<Theme>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -215,6 +226,7 @@ impl Default for Config {
                 idle_timeout_secs: 0,
                 default_approve: false,
                 approve_timeout_secs: 0,
+                theme: Theme::Auto,
             },
             harnesses: builtin_harnesses(),
         }
@@ -336,6 +348,7 @@ impl Config {
             &mut g.approve_timeout_secs,
             layer.general.approve_timeout_secs,
         );
+        overlay(&mut g.theme, layer.general.theme);
         overlay(
             &mut self.notifications.on_worker_finish,
             layer.notifications.on_worker_finish,

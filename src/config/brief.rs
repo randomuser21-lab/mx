@@ -54,8 +54,11 @@ pub(crate) fn default_config_text() -> String {
     );
     let _ = writeln!(
         out,
-        "approve_timeout_secs = {}   # deny an unanswered approval request (0 = wait forever)\n",
+        "approve_timeout_secs = {}   # deny an unanswered approval request (0 = wait forever)",
         cfg.general.approve_timeout_secs
+    );
+    out.push_str(
+        "theme = \"auto\"            # dashboard colours: auto, dark or light background\n\n",
     );
     out.push_str(
         "[notifications]\n# on_worker_finish = \"tmux display-message 'worker done'\"\n\n",
