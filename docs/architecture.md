@@ -496,7 +496,8 @@ is the serial fallback). It needs `sh` on PATH, but no tmux and no
 real harness.
 
 - Unit tests live beside the code (`#[cfg(test)]` in the module).
-- `tests/` (one crate per file, shared `tests/common/mod.rs`) prepends a fake
+- `tests/` (one crate per file, `tests/lifecycle/` being one crate with a module
+  per subject, shared `tests/common/mod.rs`) prepends a fake
   `tmux` script to PATH and asserts on the argv it logged. That log is the
   contract for spawn/restart/kill/send, installs and JSON output. The fake's state is per tmux socket, not one shared file:
   each `-L` socket gets its own session state file (seeded from the fixture on
