@@ -557,6 +557,31 @@ pub(super) fn load_cursor_with_generation(
     cursor_file: &Path,
     label: &str,
 ) -> (Cursor, Option<Generation>, Option<String>) {
+    let text = match read_cursor_text(cursor_file, label) {
+        Ok(Some(text)) => text,
+        Ok(None) => return (Cursor::default(), None, None),
+        Err(warning) => return (Cursor::default(), None, Some(warning)),
+    };
+    // Fast path: `save_cursor` writes the two long-named fields one per line,
+    // so the common cursor is read without a JSON tree. Anything else (a
+    // hand-edited file, a cursor from an older mx) falls through to the parser.
+    match parse_cursor_file(&text).or_else(|| parse_cursor_tree(&text)) {
+        Some((cursor, generation)) => (cursor, generation, None),
+        None => (
+            Cursor::default(),
+            None,
+            Some(format!(
+                "{}: unreadable {} cursor, reading from the start",
+                display_safe(&cursor_file.display().to_string(), false),
+                label
+            )),
+        ),
+    }
+}
+
+/// The text of a persisted cursor file, `None` when there is none, or the
+/// warning that says why it cannot be used.
+fn read_cursor_text(cursor_file: &Path, label: &str) -> Result<Option<String>, String> {
     let unreadable = |detail: String| {
         format!(
             "{}: unreadable {} cursor ({}), reading from the start",
@@ -579,59 +604,39 @@ pub(super) fn load_cursor_with_generation(
     // and stays silent.
     let meta = match fs::symlink_metadata(cursor_file) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return (Cursor::default(), None, None)
-        }
-        Err(e) => return (Cursor::default(), None, Some(cannot_read(&e))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(cannot_read(&e)),
     };
     if !meta.file_type().is_file() {
-        return (
-            Cursor::default(),
-            None,
-            Some(unreadable("not a regular file".to_string())),
-        );
+        return Err(unreadable("not a regular file".to_string()));
     }
     if meta.len() > MAX_CURSOR_FILE_BYTES {
-        return (
-            Cursor::default(),
-            None,
-            Some(unreadable(format!(
-                "too large: {} bytes, cap {}",
-                meta.len(),
-                MAX_CURSOR_FILE_BYTES
-            ))),
-        );
+        return Err(unreadable(format!(
+            "too large: {} bytes, cap {}",
+            meta.len(),
+            MAX_CURSOR_FILE_BYTES
+        )));
     }
     let mut file = match fs::File::open(cursor_file) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return (Cursor::default(), None, None)
-        }
-        Err(e) => return (Cursor::default(), None, Some(cannot_read(&e))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(cannot_read(&e)),
     };
     // Re-check the opened inode, so a swap between the stat above and the
     // open (to a device or a huge file) cannot stream past the cap.
     match file.metadata() {
         Ok(opened) if !opened.file_type().is_file() => {
-            return (
-                Cursor::default(),
-                None,
-                Some(unreadable("not a regular file".to_string())),
-            )
+            return Err(unreadable("not a regular file".to_string()))
         }
         Ok(opened) if opened.len() > MAX_CURSOR_FILE_BYTES => {
-            return (
-                Cursor::default(),
-                None,
-                Some(unreadable(format!(
-                    "too large: {} bytes, cap {}",
-                    opened.len(),
-                    MAX_CURSOR_FILE_BYTES
-                ))),
-            )
+            return Err(unreadable(format!(
+                "too large: {} bytes, cap {}",
+                opened.len(),
+                MAX_CURSOR_FILE_BYTES
+            )))
         }
         Ok(_) => {}
-        Err(e) => return (Cursor::default(), None, Some(cannot_read(&e))),
+        Err(e) => return Err(cannot_read(&e)),
     }
     // The bounded read keeps the allocation capped even if the file
     // grows between the checks above and this read; the extra byte is
@@ -641,73 +646,45 @@ pub(super) fn load_cursor_with_generation(
         .take(MAX_CURSOR_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
     {
-        return (Cursor::default(), None, Some(cannot_read(&e)));
+        return Err(cannot_read(&e));
     }
     if bytes.len() as u64 > MAX_CURSOR_FILE_BYTES {
-        return (
-            Cursor::default(),
-            None,
-            Some(unreadable(format!(
-                "too large: {} bytes, cap {}",
-                bytes.len(),
-                MAX_CURSOR_FILE_BYTES
-            ))),
-        );
+        return Err(unreadable(format!(
+            "too large: {} bytes, cap {}",
+            bytes.len(),
+            MAX_CURSOR_FILE_BYTES
+        )));
     }
-    let text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(e) => {
-            return (
-                Cursor::default(),
-                None,
-                Some(format!(
-                    "cannot read {}: {}",
-                    display_safe(&cursor_file.display().to_string(), false),
-                    display_safe(&e.to_string(), false)
-                )),
-            )
-        }
+    String::from_utf8(bytes).map(Some).map_err(|e| {
+        format!(
+            "cannot read {}: {}",
+            display_safe(&cursor_file.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })
+}
+
+/// Any other JSON spelling of a cursor file.
+fn parse_cursor_tree(text: &str) -> Option<(Cursor, Option<Generation>)> {
+    let value = Json::parse(text).ok()?;
+    let obj = value.as_object()?;
+    let field = |key: &str| {
+        obj.iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+            .and_then(Json::as_u64)
     };
-    // Fast path: `save_cursor` writes the two long-named fields one per line,
-    // so the common cursor is read without a JSON tree. Anything else (a
-    // hand-edited file, a cursor from an older mx) falls through to the parser.
-    let parsed = parse_cursor_file(&text).or_else(|| {
-        let parsed = Json::parse(&text)
-            .ok()
-            .filter(|value| value.as_object().is_some());
-        parsed.and_then(|value| {
-            let obj = value.as_object()?;
-            let field = |key: &str| {
-                obj.iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| v)
-                    .and_then(Json::as_u64)
-            };
-            let generation = field("generation").map(|file| Generation {
-                file,
-                born: field("born"),
-            });
-            Some((
-                Cursor {
-                    byte_offset: field("byte_offset")?,
-                    last_line: field("last_line").unwrap_or(0),
-                },
-                generation,
-            ))
-        })
+    let generation = field("generation").map(|file| Generation {
+        file,
+        born: field("born"),
     });
-    match parsed {
-        Some((cursor, generation)) => (cursor, generation, None),
-        None => (
-            Cursor::default(),
-            None,
-            Some(format!(
-                "{}: unreadable {} cursor, reading from the start",
-                display_safe(&cursor_file.display().to_string(), false),
-                label
-            )),
-        ),
-    }
+    Some((
+        Cursor {
+            byte_offset: field("byte_offset")?,
+            last_line: field("last_line").unwrap_or(0),
+        },
+        generation,
+    ))
 }
 
 /// The pretty shape `save_cursor` writes, read without a JSON tree:
