@@ -1,5 +1,5 @@
 //! The caller-identity helpers the CLI surfaces share. Identity is the
-//! resolved [`Caller`](crate::worker::Caller) (SPEC-02): a pane worker by its
+//! resolved [`Caller`] (SPEC-02): a pane worker by its
 //! record, a no-tty claimed name only when a record backs it, a pane without
 //! a record with no claim, and only then the orchestrator.
 

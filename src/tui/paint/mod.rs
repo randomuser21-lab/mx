@@ -68,7 +68,7 @@ pub(crate) fn compose(app: &App, width: usize, height: usize) -> Frame {
     frame
 }
 
-/// The same picture as [`compose`], composed into an existing frame.
+/// The same picture as `compose`, composed into an existing frame.
 ///
 /// The dashboard keeps two frames alive and alternates between them, so a
 /// repaint reuses every row allocation it made last time instead of building a

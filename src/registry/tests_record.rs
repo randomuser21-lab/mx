@@ -1156,7 +1156,7 @@ fn a_version_field_of_any_shape_is_tolerated_and_rewritten_once_as_1() {
     for (index, shape) in shapes.iter().enumerate() {
         let name = format!("t02version{index}");
         let base = t02_record(&name, 730_701 + index as u64);
-        let text = format!("{{\"version\":{shape},{}", &base[1..]);
+        let text = t02_replaced(&base, "\"version\":1", &format!("\"version\":{shape}"));
         let worker = t02_scan(&root, &format!("version{index}.json"), text.as_str()).unwrap();
         assert_eq!(&*worker.name, name.as_str());
         let written = to_json(&worker);

@@ -110,14 +110,13 @@ forge test --fast --test lifecycle <filter>  # one integration test
 forge test --fast <filter>                     # one unit test
 ```
 
-Two tests need tools the build does not: `python3` (two of them) and
-`script` + `stty` plus a writable pty (`dashboard_repaint`). Nothing declares
-them, and a bare container has neither — they are the tests to skip when the
-suite fails on a machine that only has the Rust toolchain.
+The repaint tests need `script`, `stty` and a writable pty, which a bare
+container may lack: skip them there. Tests that need a refused write skip
+themselves as root.
 
 `.config/nextest.toml` is what CI's `cargo nextest run` reads: a one-minute
-slow-test budget, and retries only for the tests that poll a real clock
-(`wait`, the repaint). A deterministic failure is never retried.
+slow-test budget, and retries for the few tests it names, which act on a running
+`wait` or dashboard after a fixed sleep. No other failure is retried.
 
 `forge test --fast` runs every test in its own process, in parallel across the
 whole suite, so the slow end-to-end binaries overlap (121s sequential to ~45s).

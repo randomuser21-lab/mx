@@ -17,7 +17,6 @@ mod common;
 
 use common::*;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 
 const FAKE_BIN: &str = "mx-fake-harness";
 
@@ -105,16 +104,6 @@ const ALL: &[&str] = &[
     "unharnessed",
 ];
 
-/// A harmless executable on PATH (the temp project is prepended to PATH), so a
-/// spawn succeeds without the real agent and the binary-existence check passes.
-fn install_fake_bin(p: &Project) {
-    let bin = p.dir.join(FAKE_BIN);
-    fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-    let mut perms = fs::metadata(&bin).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&bin, perms).unwrap();
-}
-
 /// Redirect every home-derived path into the project so nothing is written to
 /// the real home directory.
 fn iso_env(p: &Project) -> Vec<(String, String)> {
@@ -166,7 +155,7 @@ fn respawns(p: &Project) -> Vec<String> {
 /// tests below so nextest runs them in parallel instead of one 47s loop.
 fn check_spawnable(e: &Expect) {
     let p = Project::new(&format!("harness-{}", e.name));
-    install_fake_bin(&p);
+    p.fake_bin(FAKE_BIN);
     write_config(&p, e.name);
     let task = "do the thing";
 
@@ -384,6 +373,8 @@ fn forget_removes_the_conversation_directory_of_every_isolating_harness() {
 #[test]
 fn a_declared_alias_names_the_harness() {
     let p = Project::new("harness-alias");
+    p.fake_bin("npx");
+    p.fake_bin("unharnessed");
     for alias in ["free-pi", "Free_Pi", "un-harnessed"] {
         let (ok, out, err) = p.run(&["models", alias]);
         assert!(ok, "[{alias}] mx models refused a declared alias: {err}");

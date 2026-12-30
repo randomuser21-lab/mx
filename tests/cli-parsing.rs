@@ -2,6 +2,7 @@ mod common;
 
 use common::*;
 use std::fs;
+use std::path::Path;
 
 /// P2-B: a `--root`/`--socket`/`-C` sitting in the *value* slot of a
 /// command's own flag is payload for that flag, never the global option.
@@ -422,30 +423,36 @@ fn the_retired_send_spellings_are_gone() {
 /// A reader that stops early (`| head`) is not an mx failure, on the `println!`
 /// path and on the streamed JSON path alike. The socket's other end is closed
 /// before mx starts, so every write really is refused.
-#[test]
-fn a_closed_stdout_ends_quietly() {
+fn a_closed_stdout_ends_quietly_in(binary: &Path) {
     let p = Project::new("cli-parsing-epipe");
     write_config(&p.dir);
     for args in [&["help"][..], &["worker", "list", "--json"]] {
         let (stdout, reader) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(reader);
-        let mut command = std::process::Command::new(mx());
-        scrub_worker_env(&mut command);
-        let out = command
-            .args(args)
-            .current_dir(&p.dir)
-            .env("MX_STATE_HOME", p.dir.join("state-home"))
-            .env("HOME", p.dir.join("test-home"))
+        let out = isolated_command(binary, &p.dir, args)
             .stdout(std::process::Stdio::from(std::os::fd::OwnedFd::from(
                 stdout,
             )))
-            .stderr(std::process::Stdio::piped())
             .output()
             .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(0), "{args:?}: {err}");
         assert!(err.is_empty(), "{args:?}: {err}");
     }
+}
+
+#[test]
+fn a_closed_stdout_ends_quietly() {
+    a_closed_stdout_ends_quietly_in(&mx());
+}
+
+/// The same for the shipped profile, which aborts on a panic instead of
+/// unwinding. Building it takes minutes, so CI names the one it just built.
+#[test]
+#[ignore = "needs MX_DIST_BIN, the absolute path of a `--profile dist` build"]
+fn a_closed_stdout_ends_quietly_in_the_dist_build() {
+    let binary = std::env::var_os("MX_DIST_BIN").expect("MX_DIST_BIN names the dist binary");
+    a_closed_stdout_ends_quietly_in(Path::new(&binary));
 }
 
 /// An unknown `--name` is a typo in both output modes.

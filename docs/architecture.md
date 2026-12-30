@@ -150,15 +150,9 @@ Why the tricky edges go one way:
   it, and `worker` re-exports the same items.
 - `ResultHead` lives in `inbox`, so `tui` no longer references `dashboard`.
 
-Method (reproducible, Python): for each `src/**/*.rs`, the source module is
-the first component below `src/`. Exclude whole-file test modules (`tests.rs`,
-`*_tests.rs`, `tests_record.rs`, `tests_snapshot.rs`, `test_support.rs`,
-`*/tests/*`) and `src/robustness.rs`, then remove every inline
-`#[cfg(test)] mod <name> { ... }` block. Count `crate::(<name>)` with a regex,
-keep targets among the modules declared by `mod` in `src/main.rs`, drop
-self-references, and check that the graph has no cycle (Tarjan/Kosaraju).
-References are textual, so intra-doc links outside test modules count; link a
-module only when its layer allows it.
+`the_module_graph_has_no_cycle` in `src/doc_refs.rs` checks it. References are
+textual there, so an intra-doc link outside test modules counts: link a module
+only when its layer allows it.
 
 ## Where to change what
 
@@ -498,7 +492,7 @@ one-record read.
 ## Testing
 
 `forge test --fast` is the gate (~45s, parallel across all binaries; `cargo test`
-is the serial fallback). It needs `python3` and `sh` on PATH, but no tmux and no
+is the serial fallback). It needs `sh` on PATH, but no tmux and no
 real harness.
 
 - Unit tests live beside the code (`#[cfg(test)]` in the module).

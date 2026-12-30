@@ -3,13 +3,13 @@
 //!
 //! Split into submodules, each a single concern:
 //! - [`record`] — the [`Worker`] struct and value interning.
-//! - [`lock`] — the advisory project lock and state-directory hygiene.
+//! - [`mod@lock`] — the advisory project lock and state-directory hygiene.
 //! - [`scan`] — low-level JSON scanning primitives shared by both readers.
 //! - [`record_io`] — reading a record off disk (`Scan`, `read_worker`).
 //! - [`json`] — the materialising [`Json`] value and `json_string` helpers.
-//! - [`write`] — the record's JSON serialisation (`to_json`).
+//! - [`mod@write`] — the record's JSON serialisation (`to_json`).
 //! - [`result`] — which outbox result line speaks for a worker.
-//! - [`tree`] — depth-first [`tree_order`].
+//! - [`tree`] — depth-first [`tree_order`](tree::tree_order).
 //! - [`snapshot`] — the listing pass and its per-record memo.
 //! - [`store`] — `find`/`save`/`update`/`remove`.
 //! - [`status`] — the per-worker status channel and its merge.

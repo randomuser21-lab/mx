@@ -148,6 +148,7 @@ fn spawn_writes_no_harness_config_into_the_project() {
 #[test]
 fn freepi_spawn_types_the_task_and_resumes_the_conversation() {
     let p = Project::new("freepi-spawn");
+    p.fake_bin("npx");
     // The default config, so the shipped command and resume flag are pinned.
     let home = p.dir.join("home");
     fs::create_dir_all(&home).unwrap();
@@ -236,6 +237,7 @@ fn freepi_spawn_types_the_task_and_resumes_the_conversation() {
 #[test]
 fn freepi_spawn_pastes_a_task_too_long_for_one_send_keys() {
     let p = Project::new("freepi-big-task");
+    p.fake_bin("npx");
     let home = p.dir.join("home");
     fs::create_dir_all(&home).unwrap();
     let home_s = home.to_str().unwrap().to_string();
@@ -296,6 +298,7 @@ fn freepi_spawn_pastes_a_task_too_long_for_one_send_keys() {
 #[test]
 fn a_task_that_cannot_be_typed_is_reported_and_logged() {
     let p = Project::new("freepi-typing-fails");
+    p.fake_bin("npx");
     let home = p.dir.join("home");
     fs::create_dir_all(&home).unwrap();
     let home_s = home.to_str().unwrap().to_string();

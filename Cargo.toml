@@ -29,6 +29,10 @@ unused = { level = "warn", priority = -1 }
 unreachable_pub = "warn"
 unfulfilled_lint_expectations = "warn"
 
+# Read by `cargo doc` alone, which CI runs.
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }

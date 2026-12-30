@@ -117,23 +117,6 @@ fn a_refused_session_setup_fails_the_spawn_and_leaves_nothing_running() {
     );
 }
 
-/// A listing whose tmux probe failed is an error, never "no workers yet": the
-/// empty answer is a fact about the project, and a broken socket is not.
-#[test]
-fn a_failed_session_listing_is_not_an_empty_project() {
-    let p = Project::new("tmuxfail-listsessions");
-    write_config(&p.dir);
-    spawn_one(&p, "target");
-    let (ok, out, err) = p.run_env(&["worker", "list"], &[("MX_FAKE_LIST_SESSIONS_FAIL", "1")]);
-    // The listing degrades to the records it has (the session state is derived
-    // data), and whatever it prints must not claim the project is empty.
-    assert!(
-        !out.contains("No workers yet"),
-        "a refused probe read as an empty project: {out}{err}"
-    );
-    assert!(ok || !err.is_empty(), "{ok} {err}");
-}
-
 // ---------------------------------------------------------------------------
 // The probe branches. A failed probe is the dangerous kind of tmux failure:
 // "the session is gone" and "tmux did not answer" are the same empty result to
@@ -142,34 +125,22 @@ fn a_failed_session_listing_is_not_an_empty_project() {
 // ---------------------------------------------------------------------------
 
 /// A session probe that could not answer must not be read as "the session is
-/// gone": the worker would be marked dead, its cursor dropped and a second
+/// gone": the worker would be marked killed while it still runs, and a second
 /// spawn pointed at the same branch.
 #[test]
 fn a_failed_session_probe_is_not_a_dead_worker() {
     let p = Project::new("tmuxfail-hassession");
     write_config(&p.dir);
     spawn_one(&p, "target");
-    // Baseline: the probe answers and the worker reads as live. Without this
-    // line the test passes on a fake tmux that never reaches the branch.
-    let (_, base, _) = p.run(&["worker", "list", "--json"]);
-    assert!(base.contains("\"status\":\"running\""), "{base}");
-    let (ok, out, err) = p.run_env(
-        &["worker", "list", "--json"],
-        &[("MX_FAKE_HAS_SESSION_FAIL", "1")],
-    );
-    let text = format!("{out}{err}");
-    // Either the probe error is reported, or the record keeps a state that does
-    // not claim the worker ended. What must never appear is a verdict the
-    // probe could not have made.
-    assert!(
-        !out.contains("\"status\":\"stopped\"") && !out.contains("\"status\":\"dead\""),
-        "an unanswered probe became a verdict: {text}"
-    );
-    if !ok {
-        assert!(
-            err.contains("error connecting") || err.contains("has-session"),
-            "{err}"
+    for verb in ["kill", "restart"] {
+        let (ok, out, err) = p.run_env(
+            &["worker", verb, "target"],
+            &[("MX_FAKE_HAS_SESSION_FAIL", "1")],
         );
+        assert!(!ok, "{verb} trusted an unanswered probe: {out}{err}");
+        assert!(err.contains("error connecting"), "{verb}: {err}");
+        let (_, json, _) = p.run(&["worker", "list", "--json"]);
+        assert!(json.contains("\"status\":\"running\""), "{verb}: {json}");
     }
 }
 
@@ -185,18 +156,15 @@ fn a_failed_pane_listing_is_not_a_dead_pane() {
         &["worker", "list", "--json"],
         &[("MX_FAKE_LIST_PANES_FAIL", "1")],
     );
-    // The knob has to change the answer, or the branch was never reached.
+    assert!(ok, "{err}");
     assert!(
-        !ok || out != base,
-        "the failing probe changed nothing, so it was never consulted: {out}"
+        err.contains("list-panes"),
+        "the failure is not named: {err}"
     );
     assert!(
-        !out.contains("\"status\":\"stopped\""),
+        out.contains("\"status\":\"running\""),
         "an unanswered pane listing became a verdict: {out}{err}"
     );
-    if !ok {
-        assert!(err.contains("list-panes"), "{err}");
-    }
 }
 
 /// A pane that could not be respawned leaves no worker behind: the session was

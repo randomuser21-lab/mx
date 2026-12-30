@@ -414,7 +414,7 @@ pub(crate) fn boundary_at_with_width(s: &str, max_width: usize) -> (usize, usize
 /// function only *measures* clusters and cuts on a cluster boundary; it does
 /// not strip control characters, CSI/OSC/DCS escapes or tabs. A raw record
 /// field passed straight in would leak those bytes into the terminal. Callers
-/// must sanitize first (e.g. [`display_safe`] / [`sanitize_terminal_text`], or
+/// must sanitize first (e.g. `display_safe` / `sanitize_terminal_text`, or
 /// the `SanitizedChars` walk used by [`push_display`]); the current callers
 /// do, which is the only reason this is safe. A future caller with raw text
 /// must sanitize before calling, or use [`push_display`] which sanitizes and
@@ -467,7 +467,7 @@ pub(crate) fn push_display(out: &mut String, input: &str, max_width: usize) -> u
     used
 }
 
-/// Streams the [`display_safe`]-equivalent form of an input without an
+/// Streams the `display_safe`-equivalent form of an input without an
 /// intermediate allocation: escape sequences are skipped, `\t` expands to four
 /// spaces and `\n` becomes a space, with all other control characters — bidi
 /// controls included, via the shared `is_bidi_control` predicate — dropped.

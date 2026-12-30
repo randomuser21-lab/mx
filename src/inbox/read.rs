@@ -3,7 +3,7 @@
 //! Shared by the outbox and the message log (pending forms below): complete
 //! lines only, a malformed line survives as `"json":null`, an absent file is an
 //! empty read rather than an error, and a consuming read is keyed by
-//! (emitting worker, reader) -- see [`ReaderKey`](super::ReaderKey).
+//! (emitting worker, reader) -- see [`ReaderKey`].
 //!
 //! Delivery contract (IN-02, honest version -- at-least-once, never
 //! exactly-once):
