@@ -6,7 +6,7 @@
 //! of the per-worker wiring file an older mx left behind.
 use std::path::{Path, PathBuf};
 
-use crate::harness::ctx::{has_flag, HarnessCtx, HarnessDriver, Saved, SpawnPlan};
+use crate::harness::ctx::{has_flag, is_command, HarnessCtx, HarnessDriver, Saved, SpawnPlan};
 use crate::util::display_safe;
 
 use super::{Builtin, HarnessSpec};
@@ -43,7 +43,10 @@ const CONVERSATION_FLAGS: &[&str] = &["--session-id", "--resume", "-r", "--conti
 
 impl HarnessDriver for Driver {
     fn spawn_plan(&self, ctx: &HarnessCtx<'_>) -> Result<SpawnPlan, String> {
-        if ctx.conversation.is_empty() || has_flag(ctx.args, CONVERSATION_FLAGS) {
+        if ctx.conversation.is_empty()
+            || !is_command(ctx.command, SPEC.command)
+            || has_flag(ctx.args, CONVERSATION_FLAGS)
+        {
             return Ok(SpawnPlan::default());
         }
         let flag = if ctx.resume {
@@ -59,6 +62,8 @@ impl HarnessDriver for Driver {
     fn saved_conversation(&self, ctx: &HarnessCtx<'_>) -> Saved {
         if has_flag(ctx.args, CONVERSATION_FLAGS) {
             Saved::No("its configured args choose the conversation")
+        } else if !is_command(ctx.command, SPEC.command) {
+            Saved::No("its command is not `claude` itself, so mx gives it no session flags")
         } else if ctx.conversation.is_empty() {
             Saved::No("it was started by an mx that did not record its conversation")
         } else if conversation_file(ctx.dir, ctx.conversation).is_some_and(|file| file.is_file()) {

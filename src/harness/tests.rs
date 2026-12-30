@@ -99,6 +99,7 @@ fn every_builtin_declares_whether_a_restart_keeps_its_conversation() {
         // Codex's plan writes under CODEX_HOME, which is the real one here.
         let by_id = !by_args && !std::ptr::eq(builtin, &raw const codex::BUILTIN) && {
             let ctx = HarnessCtx {
+                command: builtin.spec.command,
                 conversation: "ID-SENTINEL",
                 resume: true,
                 ..test_ctx(root.path())
@@ -116,6 +117,7 @@ fn test_ctx(root: &std::path::Path) -> HarnessCtx<'_> {
         root,
         dir: root,
         session: "mx-w",
+        command: "",
         args: &[],
         conversation: "",
         resume: false,
@@ -129,6 +131,7 @@ fn claude_and_opencode_pin_the_conversation_of_their_worker() {
     let root = crate::util::TempRoot::new("hpin");
     let plan = |builtin: &Builtin, args: &[String], resume: bool| {
         let ctx = HarnessCtx {
+            command: builtin.spec.command,
             args,
             conversation: "0b9e-id",
             resume,
@@ -151,6 +154,31 @@ fn claude_and_opencode_pin_the_conversation_of_their_worker() {
     assert_eq!(first, plan(&opencode::BUILTIN, &[], true));
     let own = ["-c".to_string()];
     assert!(plan(&opencode::BUILTIN, &own, true).is_empty());
+
+    // The record of an older mx: the id that one used, on a resume only.
+    let old = |resume, command: &str| {
+        let ctx = HarnessCtx {
+            command,
+            resume,
+            ..test_ctx(root.path())
+        };
+        opencode::BUILTIN.driver.spawn_plan(&ctx).unwrap().args
+    };
+    assert_eq!(old(true, "/opt/bin/opencode"), ["--session", "ses_mx-w"]);
+    assert!(old(false, "opencode").is_empty());
+    assert!(old(true, "my-opencode").is_empty());
+    // A wrapper may refuse flags it does not know.
+    let ctx = HarnessCtx {
+        command: "claude-router",
+        conversation: "0b9e-id",
+        ..test_ctx(root.path())
+    };
+    assert!(claude::BUILTIN
+        .driver
+        .spawn_plan(&ctx)
+        .unwrap()
+        .args
+        .is_empty());
 }
 
 #[test]

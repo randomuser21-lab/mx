@@ -230,6 +230,9 @@ pub(crate) fn resolve_harness<'a>(
                 .join(", ")
         )
     })?;
+    if let Some(why) = harness.unusable() {
+        return Err(why);
+    }
     if !model.trim().is_empty() && harness.model_args.is_empty() {
         return Err(format!(
             "harness `{}` takes no model on its command line; add model_args = [\"--model\", \"{{model}}\"] to its [harnesses.{}] table, or drop --model",

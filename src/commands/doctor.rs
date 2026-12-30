@@ -160,6 +160,15 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         // are each a single name here, exactly as `build_command` quotes them.
         let bin = crate::worker::harness_binary(h, root).unwrap_or_default();
         let required = h.name == cfg.general.default_harness;
+        if let Some(why) = h.unusable() {
+            println!(
+                "harness     {:<8} broken  {why}{}",
+                util::display_safe(&h.name, false),
+                if required { ", default harness" } else { "" }
+            );
+            problems += usize::from(required);
+            continue;
+        }
         if let Some(path) = which_cached(&bin) {
             println!(
                 "harness     {:<8} ok  {}",

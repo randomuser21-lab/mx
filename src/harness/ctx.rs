@@ -16,6 +16,9 @@ pub(crate) struct HarnessCtx<'a> {
     pub dir: &'a Path,
     /// Durable tmux session name, used to isolate per-worker state.
     pub session: &'a str,
+    /// The harness's configured `command`. A wrapper with a command line of its
+    /// own may refuse flags that the built-in takes: see [`is_command`].
+    pub command: &'a str,
     /// The harness's configured `args`: a user may already choose the
     /// conversation there, and two such flags contradict each other.
     pub args: &'a [String],
@@ -45,6 +48,11 @@ pub(crate) enum Saved {
     Unknown,
     /// Why not, for the warning.
     No(&'static str),
+}
+
+/// Whether the configured `command` is the program `program`, at whatever path.
+pub(super) fn is_command(command: &str, program: &str) -> bool {
+    command.trim().rsplit('/').next() == Some(program)
 }
 
 /// Whether `args` already carry one of `flags`, as `--flag` or `--flag=value`.

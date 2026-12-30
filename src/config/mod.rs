@@ -15,6 +15,7 @@ use self::parse::parse_file;
 use self::spec::builtin_harnesses;
 use crate::util::{display_safe, global_config_path, project_config_path};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Harness {
@@ -57,6 +58,33 @@ pub(crate) struct Harness {
     /// False removes the harness from this machine: spawn, restart, `mx models`
     /// and `mx doctor` act as if it were not configured.
     pub enabled: bool,
+}
+
+impl Harness {
+    /// Why this harness cannot be started at all: a section named after a
+    /// built-in (`codex-fast`) that says no `command`.
+    pub(crate) fn unusable(&self) -> Option<String> {
+        if !self.command.trim().is_empty() {
+            return None;
+        }
+        let builtin = crate::harness::wrapped(&self.name)?.spec;
+        Some(format!(
+            "harness `{0}` has no command: it is a harness of its own and does not inherit the settings of `{1}` (add command = \"{2}\" and the args it needs to [harnesses.{0}])",
+            display_safe(&self.name, false),
+            builtin.name,
+            builtin.command
+        ))
+    }
+}
+
+/// A process loads the config several times.
+fn warn_unusable_once(name: &str, why: &str) {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if !seen.iter().any(|known| known == name) {
+        seen.push(name.to_string());
+        crate::log::warning("config", why);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -343,9 +371,10 @@ impl Config {
             } else {
                 // The name is the command by default, except for a name built
                 // on a built-in's (`codex-fast`): that one reads as "codex,
-                // plus these keys", so `normalize` asks for the command
-                // instead of launching a binary nobody has.
-                let wraps_builtin = !crate::harness::from_name(&h.name).spec.name.is_empty();
+                // plus these keys", so it stays without one and
+                // `Harness::unusable` asks for it, instead of launching a
+                // binary nobody has.
+                let wraps_builtin = crate::harness::wrapped(&h.name).is_some();
                 let command = h.command.unwrap_or_else(|| {
                     if wraps_builtin && h.enabled != Some(false) {
                         String::new()
@@ -381,16 +410,16 @@ impl Config {
             if h.name.trim().is_empty() {
                 return Err("a harness has an empty name".to_string());
             }
-            if h.command.trim().is_empty() {
-                let builtin = crate::harness::from_name(&h.name).spec;
-                if !builtin.name.is_empty() && !h.name.eq_ignore_ascii_case(builtin.name) {
-                    return Err(format!(
-                        "harness `{0}` has no command: it is a harness of its own and does not inherit the settings of `{1}` (add command = \"{2}\" and the args it needs to [harnesses.{0}])",
-                        display_safe(&h.name, false),
-                        builtin.name,
-                        builtin.command
-                    ));
+            // An older mx accepted such a section. It must not stop the commands
+            // that have nothing to do with it: a running worker reports its
+            // result through this same config.
+            if let Some(why) = h.unusable() {
+                if h.enabled {
+                    warn_unusable_once(&h.name, &why);
                 }
+                continue;
+            }
+            if h.command.trim().is_empty() {
                 return Err(format!(
                     "harness `{}` has an empty command",
                     display_safe(&h.name, false)
@@ -417,6 +446,18 @@ impl Config {
                 && h.brief_args == ["--append-system-prompt".to_string(), "{brief}".to_string()]
             {
                 h.brief_args.clear();
+            }
+            // Older mx versions wrote their OpenCode defaults into the config.
+            // This pair names one session for every start and every project; the
+            // driver chooses the session now. Any other `--session` is the
+            // user's.
+            if crate::harness::from_name(&h.name).spec.name == "opencode"
+                && crate::harness::from_name(&h.name).is_run_by(&h.command)
+            {
+                let old = ["--session", "ses_{session}"];
+                if let Some(at) = h.args.windows(2).position(|pair| pair == old) {
+                    h.args.drain(at..at + 2);
+                }
             }
         }
         // `default_harness` may name a built-in by one of its declared aliases

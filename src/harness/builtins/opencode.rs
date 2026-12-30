@@ -6,7 +6,9 @@
 //! login check, and the `mx install` hook.
 use std::path::PathBuf;
 
-use crate::harness::ctx::{has_flag, HarnessCtx, HarnessDriver, LoginCheck, Saved, SpawnPlan};
+use crate::harness::ctx::{
+    has_flag, is_command, HarnessCtx, HarnessDriver, LoginCheck, Saved, SpawnPlan,
+};
 
 use super::{Builtin, HarnessSpec};
 
@@ -61,24 +63,29 @@ const SESSION_FLAGS: &[&str] = &["--session", "-s", "--continue", "-c"];
 
 impl HarnessDriver for Driver {
     fn spawn_plan(&self, ctx: &HarnessCtx<'_>) -> Result<SpawnPlan, String> {
-        if ctx.conversation.is_empty() || has_flag(ctx.args, SESSION_FLAGS) {
+        if !is_command(ctx.command, SPEC.command) || has_flag(ctx.args, SESSION_FLAGS) {
             return Ok(SpawnPlan::default());
         }
-        // OpenCode keeps the sessions of every project in one store and wants
-        // an id that starts with `ses`. The conversation id is what a fresh
-        // start or a successor of the same name does not share.
-        let key = crate::util::slugify(&crate::util::session_key(ctx.worker, ctx.root));
+        let id = if !ctx.conversation.is_empty() {
+            // OpenCode keeps the sessions of every project in one store and
+            // wants an id that starts with `ses`. The conversation id is what
+            // a fresh start or a successor of the same name does not share.
+            let key = crate::util::slugify(&crate::util::session_key(ctx.worker, ctx.root));
+            format!("ses_{key}-{}", ctx.conversation)
+        } else if ctx.resume {
+            // The id an older mx gave to every worker.
+            format!("ses_{}", ctx.session)
+        } else {
+            return Ok(SpawnPlan::default());
+        };
         Ok(SpawnPlan {
-            args: vec![
-                "--session".to_string(),
-                format!("ses_{key}-{}", ctx.conversation),
-            ],
+            args: vec!["--session".to_string(), id],
         })
     }
 
     fn saved_conversation(&self, ctx: &HarnessCtx<'_>) -> Saved {
-        if ctx.conversation.is_empty() && !has_flag(ctx.args, SESSION_FLAGS) {
-            Saved::No("it was started by an mx that did not record its conversation")
+        if !is_command(ctx.command, SPEC.command) && !has_flag(ctx.args, SESSION_FLAGS) {
+            Saved::No("its command is not `opencode` itself, so mx gives it no session flags")
         } else {
             Saved::Unknown
         }

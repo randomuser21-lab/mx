@@ -112,18 +112,32 @@ pub(crate) fn builtin_names() -> String {
 
 /// The built-in a configured name wraps, or [`CUSTOM`].
 ///
-/// Exact names first. Configured aliases such as `omp-local` or `codex_agent`
-/// are named after the built-in they wrap, so they resolve to it; matching
-/// happens only at a word boundary, because a substring match turned a custom
-/// harness such as `company` into `omp` and gave it OMP flags. Nothing declares
-/// such a name an alias, so it warns once: a custom harness that happens to be
-/// called `omp-local` would otherwise inherit OMP's flags in silence.
+/// A name that is only like a built-in's warns once, see [`wrapped`].
 pub(crate) fn from_name(name: &str) -> &'static Builtin {
     // Hot path: an exact built-in name. `eq_ignore_ascii_case` matches without
     // the `to_ascii_lowercase` allocation this used to do for every worker on
     // every dashboard tick, and it returns before the alias scan below.
     if let Some(builtin) = exact(name) {
         return builtin;
+    }
+    let Some(builtin) = wrapped(name) else {
+        return &CUSTOM;
+    };
+    warn_undeclared_alias(name, builtin);
+    builtin
+}
+
+/// The built-in that `name` is built on without being one of its names.
+///
+/// Configured aliases such as `omp-local` or `codex_agent`
+/// are named after the built-in they wrap, so they resolve to it; matching
+/// happens only at a word boundary, because a substring match turned a custom
+/// harness such as `company` into `omp` and gave it OMP flags. Nothing declares
+/// such a name an alias, so [`from_name`] warns: a custom harness that happens
+/// to be called `omp-local` would otherwise inherit OMP's flags in silence.
+pub(crate) fn wrapped(name: &str) -> Option<&'static Builtin> {
+    if exact(name).is_some() {
+        return None;
     }
     // Alias by naming convention (`omp_local`, `codex-fast`): rare, and it needs
     // case-folding for the boundary scan, so the allocation lives here off the
@@ -138,12 +152,11 @@ pub(crate) fn from_name(name: &str) -> &'static Builtin {
                 .strip_suffix(known)
                 .is_some_and(|rest| rest.ends_with('-') || rest.ends_with('_'));
             if prefixed || suffixed {
-                warn_undeclared_alias(name, builtin);
-                return builtin;
+                return Some(builtin);
             }
         }
     }
-    &CUSTOM
+    None
 }
 
 /// Allocation-free, case-insensitive exact match against the built-in table and
@@ -173,6 +186,12 @@ impl Builtin {
         worker: &str,
     ) -> Result<(), String> {
         self.driver.purge_per_worker(root, worker)
+    }
+
+    /// Whether the configured `command` is this built-in's own program, and not
+    /// a wrapper that may refuse its flags.
+    pub(crate) fn is_run_by(self, command: &str) -> bool {
+        super::ctx::is_command(command, self.spec.command)
     }
 
     /// True for Codex only, alias included. Used where the Codex UI itself is

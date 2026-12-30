@@ -106,6 +106,7 @@ pub(crate) fn opening(
         root,
         dir,
         session,
+        command: &harness.command,
         args: &harness.args,
         conversation: &previous.launch.conversation,
         resume: true,

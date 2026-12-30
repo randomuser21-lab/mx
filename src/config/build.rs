@@ -115,12 +115,11 @@ pub(super) fn validate_template_placeholders(
 impl Harness {
     /// Whether `--` before the prompt keeps a task such as `- fix A` from being
     /// read as an option. Only the harnesses whose command line is known to
-    /// honour it: elsewhere `--` could itself become the prompt.
+    /// honour it: elsewhere, a wrapper included, `--` could itself become the
+    /// prompt.
     fn takes_end_of_options(&self) -> bool {
-        matches!(
-            crate::harness::from_name(&self.name).spec.name,
-            "claude" | "codex" | "pi"
-        )
+        let builtin = crate::harness::from_name(&self.name);
+        matches!(builtin.spec.name, "claude" | "codex" | "pi") && builtin.is_run_by(&self.command)
     }
 
     /// The executable prefix plus arguments, ready for a POSIX shell.

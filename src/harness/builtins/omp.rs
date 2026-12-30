@@ -91,6 +91,7 @@ mod tests {
             root: root.path(),
             dir: root.path(),
             session: "mx-w",
+            command: "omp",
             args: &[],
             conversation: "",
             resume: false,

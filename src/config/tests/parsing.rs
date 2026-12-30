@@ -392,12 +392,35 @@ fn a_section_named_after_a_builtin_never_changes_the_builtin() {
     // Choosing it as the default chooses it, not the built-in.
     assert_eq!(cfg.general.default_harness, "claude-yolo");
 
-    // It inherits nothing, so a section without a command says so.
+    // It inherits nothing, so a section without a command cannot start. That
+    // is no reason to refuse the config, even when it is the default.
     let mut cfg = Config::default();
-    cfg.apply(parse("[harnesses.codex-fast]\nargs = [\"-x\"]\n").unwrap());
-    let err = cfg.normalize().unwrap_err();
+    let text =
+        "[general]\ndefault_harness = \"codex-fast\"\n\n[harnesses.codex-fast]\nargs = [\"-x\"]\n";
+    cfg.apply(parse(text).unwrap());
+    cfg.normalize().unwrap();
+    assert!(cfg.harness("codex").unwrap().unusable().is_none());
+    let root = std::path::Path::new("/tmp");
+    let err = crate::worker::resolve_harness(&cfg, "codex-fast", "", root).unwrap_err();
     assert!(err.contains("`codex-fast` has no command"), "{err}");
     assert!(err.contains("command = \"codex\""), "{err}");
+}
+
+/// The pair an old `mx init` wrote is not the user's choice of a session.
+#[test]
+fn the_old_opencode_session_default_is_dropped() {
+    let args = |args: &str| {
+        let mut cfg = Config::default();
+        cfg.apply(parse(&format!("[harnesses.opencode]\nargs = {args}\n")).unwrap());
+        cfg.normalize().unwrap();
+        cfg.harness("opencode").unwrap().args.clone()
+    };
+    assert_eq!(
+        args(r#"["--prompt", "{task}", "--session", "ses_{session}"]"#),
+        ["--prompt", "{task}"]
+    );
+    let own = ["--session", "ses_mine"];
+    assert_eq!(args(r#"["--session", "ses_mine"]"#), own);
 }
 
 #[test]

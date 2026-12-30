@@ -231,6 +231,8 @@ pub(crate) fn cmd_config(root: &Path, cfg: &Config) -> i32 {
     for h in &cfg.harnesses {
         let mark = if !h.enabled {
             "disabled"
+        } else if h.unusable().is_some() {
+            "broken"
         // Same resolution as `doctor`: the whole command, expanded with the
         // spawn's machine Vars, as one executable.
         } else if crate::worker::harness_binary(h, root).is_some_and(|bin| which(&bin).is_some()) {

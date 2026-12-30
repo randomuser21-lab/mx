@@ -246,9 +246,10 @@ pub(crate) fn launch(
         root,
         dir: &dir,
         session: &session,
+        command: &harness.command,
         args: &harness.args,
         conversation: opening.driver_id(),
-        resume: opening.resume,
+        resume: opening.resume && !opening.by_resume_args,
     })?;
     // Nothing is prepended any more: the command line is exactly the plan.
     let command_args = plan.args;
