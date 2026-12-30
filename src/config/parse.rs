@@ -218,6 +218,37 @@ const HARNESS_KEYS: &[&str] = &[
     "enabled",
 ];
 
+/// Reject a repeated key in the same section instead of letting the
+/// second assignment silently overwrite the first (TOML forbids it).
+/// Comparing the unquoted key makes `"command"` and `command` collide,
+/// as they should. Root keys are exempt: `apply_value` rejects every
+/// one of them with its own message, duplicate or not.
+fn refuse_repeated_key(
+    section: &Section,
+    seen_keys: &mut HashMap<String, usize>,
+    key: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let (section_id, where_in) = match section {
+        Section::General => ("general".to_string(), "[general]".to_string()),
+        Section::Notifications => ("notifications".to_string(), "[notifications]".to_string()),
+        Section::Harness(name) => (
+            format!("harnesses.{name}"),
+            format!("harness `{}`", display_safe(name, false)),
+        ),
+        Section::Root => return Ok(()),
+    };
+    let seen_key = format!("{section_id}\0{key}");
+    if let Some(first) = seen_keys.get(&seen_key) {
+        return Err(format!(
+            "line {line_no}: duplicate key `{}` in {where_in} (first defined at line {first})",
+            display_safe(key, false)
+        ));
+    }
+    seen_keys.insert(seen_key, line_no);
+    Ok(())
+}
+
 fn apply_value(
     layer: &mut Layer,
     section: &Section,
@@ -227,30 +258,7 @@ fn apply_value(
     line_no: usize,
 ) -> Result<(), String> {
     let key = unquote(raw_key.trim()).map_err(|e| format!("line {line_no}: {e}"))?;
-    // Reject a repeated key in the same section instead of letting the
-    // second assignment silently overwrite the first (TOML forbids it).
-    // Comparing the unquoted key makes `"command"` and `command` collide,
-    // as they should. Root keys are exempt: the match below rejects every
-    // one of them with its own message, duplicate or not.
-    if !matches!(section, Section::Root) {
-        let (section_id, where_in) = match section {
-            Section::General => ("general".to_string(), "[general]".to_string()),
-            Section::Notifications => ("notifications".to_string(), "[notifications]".to_string()),
-            Section::Harness(name) => (
-                format!("harnesses.{name}"),
-                format!("harness `{}`", display_safe(name, false)),
-            ),
-            Section::Root => unreachable!("root keys are handled by the match below"),
-        };
-        let seen_key = format!("{section_id}\0{key}");
-        if let Some(first) = seen_keys.get(&seen_key) {
-            return Err(format!(
-                "line {line_no}: duplicate key `{}` in {where_in} (first defined at line {first})",
-                display_safe(&key, false)
-            ));
-        }
-        seen_keys.insert(seen_key, line_no);
-    }
+    refuse_repeated_key(section, seen_keys, &key, line_no)?;
     // Each helper parses `value` and tags any error with its line, so the match
     // arms below read as `field = Some(kind(value)?)` without repeating the
     // `map_err` boilerplate.

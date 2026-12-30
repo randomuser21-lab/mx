@@ -318,20 +318,28 @@ fn scan(root: &Path, previous: Option<Listing>, keep_copies: bool) -> Result<Lis
         .enumerate()
         .filter_map(|(i, slot)| slot.as_ref().map(|w| (&*w.name, i)))
         .collect();
-    let mut parsed_new: Vec<Option<Worker>> = Vec::new();
     let root_id = root_id(root);
     let pass = PASS_GEN.with(|p| {
         let next = p.get().wrapping_add(1);
         p.set(next);
         next
     });
-    let mut recent = RECORD_STAMPS.with(|memo| std::mem::take(&mut memo.borrow_mut().recent));
+    let mut finder = SlotFinder {
+        root: root_id,
+        pass,
+        previous_pass,
+        keep_copies,
+        reuse,
+        frozen,
+        parsed_new: Vec::new(),
+        recent: RECORD_STAMPS.with(|memo| std::mem::take(&mut memo.borrow_mut().recent)),
+    };
     let dirs = [workers_dir(root)];
     // Deterministic precedence: the canonical filename wins, then the most
     // recently updated copy. Ranked records are deduplicated by name below,
     // which keeps the previous copy of a name only when the copy just ranked
     // higher.
-    let mut ranked: Vec<((u8, u8, u64), usize)> = Vec::new();
+    let mut ranked: Vec<(Rank, usize)> = Vec::new();
     let mut ranked_slots: HashSet<usize> = HashSet::new();
     let mut duplicate_slot = false;
     for (index, dir) in dirs.iter().enumerate() {
@@ -350,111 +358,9 @@ fn scan(root: &Path, previous: Option<Listing>, keep_copies: bool) -> Result<Lis
         };
         let dir_rank = u8::from(index == 0);
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|x| x.to_str()) != Some("json") {
-                continue;
-            }
-            let (Some(file), Some(file_stem_text)) = (
-                path.file_name().and_then(|n| n.to_str()),
-                path.file_stem().and_then(|n| n.to_str()),
-            ) else {
+            let Some((at, canonical)) = finder.slot_of(&entry.path(), index as u8) else {
                 continue;
             };
-            let disk = index as u8;
-            // A symlink (or any other non-regular file) is not a record:
-            // `read_worker` refuses one, so skip it here rather than warn once
-            // per pass forever. The stamp comes from `symlink_metadata` for the
-            // same reason: a stamp taken through the link would be memoised for
-            // a file that never parses, and the entry would be dropped again on
-            // the next pass.
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            let stamp = record_stamp(&meta);
-            // A record whose stamp is unchanged still parses to what the last
-            // pass got, so move that record across instead of reading and
-            // decoding it again. Only a changed file costs a parse.
-            let mut found: Option<usize> = None;
-            let mut canonical = false;
-            // The pass that first saw this content, when an earlier one did.
-            let mut known_since: Option<u32> = None;
-            RECORD_STAMPS.with(|memo| {
-                let mut memo = memo.borrow_mut();
-                let Some(at) = memo.find(root_id, disk, file) else {
-                    return;
-                };
-                let entry = &mut memo.entries[at];
-                // Still here this pass: it must not be dropped as stale.
-                entry.seen = pass;
-                canonical = entry.canonical;
-                if entry.stamp == stamp && stamp.modified != 0 {
-                    known_since = Some(entry.parsed);
-                    if previous_pass >= entry.parsed {
-                        found = reuse.get(&*entry.name).copied();
-                    }
-                }
-            });
-            // The record is unchanged and the caller still holds it: its slot
-            // is taken after the scan, not here, so the reuse key above keeps
-            // pointing at a filled slot.
-            let mut chosen = found;
-            if chosen.is_none() && known_since.is_some() && !recent.is_empty() {
-                if let Some(copy) = recent.remove(&(root_id, file.into())) {
-                    chosen = Some(frozen + parsed_new.len());
-                    parsed_new.push(Some(copy));
-                }
-            }
-            if chosen.is_none() {
-                #[cfg(test)]
-                PARSES.with(|count| count.set(count.get() + 1));
-                let Ok(parsed) = read_worker(&path) else {
-                    // A file that will not parse has nothing worth memoising,
-                    // and a changed file has already had its entry overwritten
-                    // in place below. Skip it, but say so: a corrupt, oversized
-                    // or non-regular record silently vanishing from the
-                    // registry is otherwise impossible to diagnose.
-                    // RG-05: once per (path, stamp) — the same corrupt
-                    // file must not warn on every 2 s pass.
-                    warn_corrupt_once(&path, stamp);
-                    RECORD_STAMPS.with(|memo| {
-                        let mut memo = memo.borrow_mut();
-                        if let Some(at) = memo.find(root_id, disk, file) {
-                            memo.entries.remove(at);
-                        }
-                    });
-                    continue;
-                };
-                canonical = file_stem_text == file_stem(&parsed.name);
-                let fresh = Remembered {
-                    root: root_id,
-                    dir: disk,
-                    file: file.into(),
-                    stamp,
-                    name: parsed.name.clone(),
-                    canonical,
-                    parsed: known_since.unwrap_or(pass),
-                    seen: pass,
-                };
-                RECORD_STAMPS.with(|memo| {
-                    let mut memo = memo.borrow_mut();
-                    if keep_copies && known_since.is_none() {
-                        memo.recent.insert((root_id, file.into()), parsed.clone());
-                    }
-                    match memo.find(root_id, disk, file) {
-                        // The key did not move, so overwriting in place keeps
-                        // the table sorted.
-                        Some(at) => memo.entries[at] = fresh,
-                        None => memo.fresh.push(fresh),
-                    }
-                });
-                // Past the frozen prefix: the scan never searches it.
-                chosen = Some(frozen + parsed_new.len());
-                parsed_new.push(Some(parsed));
-            }
-            let at = chosen.expect("a record is either reused or just parsed");
             // Two files for one name (a renamed copy, or the fork RG-04
             // prevents) both rank onto the *same* slot through the reuse
             // key, so `ranked.len() == total` no longer proves every slot's file
@@ -468,10 +374,7 @@ fn scan(root: &Path, previous: Option<Listing>, keep_copies: bool) -> Result<Lis
             let updated = if at < frozen {
                 slots[at].as_ref().expect("a filled slot").updated
             } else {
-                parsed_new[at - frozen]
-                    .as_ref()
-                    .expect("a filled slot")
-                    .updated
+                finder.parsed_new[at - frozen].updated
             };
             ranked.push(((dir_rank, u8::from(canonical), updated), at));
         }
@@ -484,7 +387,8 @@ fn scan(root: &Path, previous: Option<Listing>, keep_copies: bool) -> Result<Lis
     // index space is the previous order followed by the new records, so the
     // output order below is the previous order with new records appended and
     // no ordering of the records at all.
-    slots.extend(parsed_new);
+    let parsed_new = finder.parsed_new;
+    slots.extend(parsed_new.into_iter().map(Some));
     let total = slots.len();
     // Steady state: every slot is still on disk (`ranked.len() == total`) and
     // nothing was parsed this pass (`total == frozen`, since `parsed_new` was
@@ -501,83 +405,227 @@ fn scan(root: &Path, previous: Option<Listing>, keep_copies: bool) -> Result<Lis
             .map(|slot| slot.expect("a filled slot"))
             .collect()
     } else {
-        // Rank of each slot in that index space, or `None` for a previous slot
-        // whose file is gone this pass (it must not be emitted). Every file the
-        // scan saw was pushed to `ranked` exactly once, so this is a fill.
-        let mut rank_of: Vec<Option<(u8, u8, u64)>> = vec![None; total];
-        for (rank, at) in &ranked {
-            rank_of[*at] = Some(*rank);
-        }
-        // One record per name, kept at its best-ranked slot. The previous order
-        // is the output order, so the first slot of a name that carries the best
-        // rank is the one emitted; names are compared through a map, never
-        // sorted. The block ends the shared borrows of `slots` before the
-        // records move out.
-        let name_of: Vec<&str> = slots
-            .iter()
-            .map(|s| &*s.as_ref().expect("a filled slot").name)
-            .collect();
-        let mut best: HashMap<&str, (u8, u8, u64)> = HashMap::with_capacity(name_of.len());
-        for at in 0..total {
-            if let Some(rank) = rank_of[at] {
-                best.entry(name_of[at])
-                    .and_modify(|b| {
-                        if rank > *b {
-                            *b = rank;
-                        }
-                    })
-                    .or_insert(rank);
-            }
-        }
-        let mut emitted: HashSet<&str> = HashSet::with_capacity(best.len());
-        let mut order: Vec<usize> = Vec::with_capacity(best.len());
-        for at in 0..total {
-            if let Some(rank) = rank_of[at] {
-                let name = name_of[at];
-                if rank == best[name] && emitted.insert(name) {
-                    order.push(at);
-                }
-            }
-        }
-        order
-            .into_iter()
-            .map(|at| slots[at].take().expect("a filled slot"))
-            .collect()
+        best_of_each_name(slots, &ranked)
     };
-    // `list` consumes this order; tree order keeps children
-    // next to their parent in the dashboard.
-    //
     // A steady pass cannot have changed a name, a parent or a record's
     // presence, and the list it moved across was already tree-ordered, so the
-    // walk below would return the identity permutation. Skipping it saves six
+    // walk would return the identity permutation. Skipping it saves six
     // O(n) allocations per pass on a registry that is not moving, which on a
     // 2000-record project is the difference between a pass that allocates and
     // one that does not.
     if !steady {
-        let order = tree_order(&workers);
-        if order.len() == workers.len() {
-            // Reorder in place by following cycles. Collecting into
-            // `Vec<Option<Worker>>` first was a second copy of the registry alive
-            // at the peak of a pass, next to the caller's own list: 2000 records
-            // of 360 bytes is 703 kB of struct bytes that only existed to be
-            // permuted. A permutation table of one `u32` per record does the same
-            // reorder for 8 kB.
-            let mut position: Vec<u32> = vec![0; workers.len()];
-            for (destination, (source, _)) in order.iter().enumerate() {
-                position[*source] = destination as u32;
-            }
-            for i in 0..workers.len() {
-                while position[i] as usize != i {
-                    let j = position[i] as usize;
-                    workers.swap(i, j);
-                    position.swap(i, j);
-                }
-            }
-        }
+        sort_as_tree(&mut workers);
     }
     Ok(Listing {
         pass,
         steady,
         workers,
     })
+}
+
+/// Which copy of a record wins: directory, canonical file name, `updated`.
+type Rank = (u8, u8, u64);
+
+/// Finds the slot of each record file: the previous list's slots, then
+/// `parsed_new` past them.
+struct SlotFinder<'a> {
+    root: u32,
+    pass: u32,
+    /// The pass that made the previous list.
+    previous_pass: u32,
+    keep_copies: bool,
+    /// Record name -> its slot in the previous list.
+    reuse: HashMap<&'a str, usize>,
+    /// How many slots the previous list has.
+    frozen: usize,
+    parsed_new: Vec<Worker>,
+    /// Taken out of the memo: see [`Memo::recent`].
+    recent: HashMap<(u32, Box<str>), Worker>,
+}
+
+impl SlotFinder<'_> {
+    /// The slot of the record in `path`, and whether the file has the record's
+    /// canonical name; `None` when the file is not a readable record.
+    fn slot_of(&mut self, path: &Path, disk: u8) -> Option<(usize, bool)> {
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
+            return None;
+        }
+        let file = path.file_name().and_then(|n| n.to_str())?;
+        // A symlink (or any other non-regular file) is not a record:
+        // `read_worker` refuses one, so skip it here rather than warn once
+        // per pass forever. The stamp comes from `symlink_metadata` for the
+        // same reason: a stamp taken through the link would be memoised for
+        // a file that never parses, and the entry would be dropped again on
+        // the next pass.
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let stamp = record_stamp(&meta);
+        // A record whose stamp is unchanged still parses to what the last
+        // pass got, so move that record across instead of reading and
+        // decoding it again. Only a changed file costs a parse.
+        let mut found: Option<usize> = None;
+        let mut canonical = false;
+        // The pass that first saw this content, when an earlier one did.
+        let mut known_since: Option<u32> = None;
+        RECORD_STAMPS.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            let Some(at) = memo.find(self.root, disk, file) else {
+                return;
+            };
+            let entry = &mut memo.entries[at];
+            // Still here this pass: it must not be dropped as stale.
+            entry.seen = self.pass;
+            canonical = entry.canonical;
+            if entry.stamp == stamp && stamp.modified != 0 {
+                known_since = Some(entry.parsed);
+                if self.previous_pass >= entry.parsed {
+                    found = self.reuse.get(&*entry.name).copied();
+                }
+            }
+        });
+        // The record is unchanged and the caller still holds it: its slot
+        // is taken after the scan, not here, so the reuse key keeps
+        // pointing at a filled slot.
+        if let Some(at) = found {
+            return Some((at, canonical));
+        }
+        if known_since.is_some() && !self.recent.is_empty() {
+            if let Some(copy) = self.recent.remove(&(self.root, file.into())) {
+                return Some((self.push(copy), canonical));
+            }
+        }
+        self.parse(path, file, disk, stamp, known_since)
+    }
+
+    /// Read the record in `path` and memoise what it said.
+    fn parse(
+        &mut self,
+        path: &Path,
+        file: &str,
+        disk: u8,
+        stamp: RecordStamp,
+        known_since: Option<u32>,
+    ) -> Option<(usize, bool)> {
+        #[cfg(test)]
+        PARSES.with(|count| count.set(count.get() + 1));
+        let Ok(parsed) = read_worker(path) else {
+            // A file that will not parse has nothing worth memoising,
+            // and a changed file has already had its entry overwritten
+            // in place below. Skip it, but say so: a corrupt, oversized
+            // or non-regular record silently vanishing from the
+            // registry is otherwise impossible to diagnose.
+            // RG-05: once per (path, stamp) — the same corrupt
+            // file must not warn on every 2 s pass.
+            warn_corrupt_once(path, stamp);
+            RECORD_STAMPS.with(|memo| {
+                let mut memo = memo.borrow_mut();
+                if let Some(at) = memo.find(self.root, disk, file) {
+                    memo.entries.remove(at);
+                }
+            });
+            return None;
+        };
+        let canonical = file.strip_suffix(".json") == Some(&*file_stem(&parsed.name));
+        let fresh = Remembered {
+            root: self.root,
+            dir: disk,
+            file: file.into(),
+            stamp,
+            name: parsed.name.clone(),
+            canonical,
+            parsed: known_since.unwrap_or(self.pass),
+            seen: self.pass,
+        };
+        RECORD_STAMPS.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if self.keep_copies && known_since.is_none() {
+                memo.recent.insert((self.root, file.into()), parsed.clone());
+            }
+            match memo.find(self.root, disk, file) {
+                // The key did not move, so overwriting in place keeps
+                // the table sorted.
+                Some(at) => memo.entries[at] = fresh,
+                None => memo.fresh.push(fresh),
+            }
+        });
+        Some((self.push(parsed), canonical))
+    }
+
+    /// Past the frozen prefix: the scan never searches it.
+    fn push(&mut self, worker: Worker) -> usize {
+        self.parsed_new.push(worker);
+        self.frozen + self.parsed_new.len() - 1
+    }
+}
+
+/// One record per name, kept at its best-ranked slot. The order of `slots`
+/// is the output order, so the first slot of a name that carries the best
+/// rank is the one emitted; names are compared through a map, never
+/// sorted.
+fn best_of_each_name(mut slots: Vec<Option<Worker>>, ranked: &[(Rank, usize)]) -> Vec<Worker> {
+    // Rank of each slot, or `None` for a previous slot
+    // whose file is gone this pass (it must not be emitted). Every file the
+    // scan saw was pushed to `ranked` exactly once, so this is a fill.
+    let mut rank_of: Vec<Option<Rank>> = vec![None; slots.len()];
+    for (rank, at) in ranked {
+        rank_of[*at] = Some(*rank);
+    }
+    let name_of: Vec<&str> = slots
+        .iter()
+        .map(|s| &*s.as_ref().expect("a filled slot").name)
+        .collect();
+    let mut best: HashMap<&str, Rank> = HashMap::with_capacity(name_of.len());
+    for at in 0..slots.len() {
+        if let Some(rank) = rank_of[at] {
+            best.entry(name_of[at])
+                .and_modify(|b| {
+                    if rank > *b {
+                        *b = rank;
+                    }
+                })
+                .or_insert(rank);
+        }
+    }
+    let mut emitted: HashSet<&str> = HashSet::with_capacity(best.len());
+    let mut order: Vec<usize> = Vec::with_capacity(best.len());
+    for at in 0..slots.len() {
+        if let Some(rank) = rank_of[at] {
+            let name = name_of[at];
+            if rank == best[name] && emitted.insert(name) {
+                order.push(at);
+            }
+        }
+    }
+    order
+        .into_iter()
+        .map(|at| slots[at].take().expect("a filled slot"))
+        .collect()
+}
+
+/// `list` consumes this order; tree order keeps children
+/// next to their parent in the dashboard.
+fn sort_as_tree(workers: &mut [Worker]) {
+    let order = tree_order(workers);
+    if order.len() != workers.len() {
+        return;
+    }
+    // Reorder in place by following cycles. Collecting into
+    // `Vec<Option<Worker>>` first was a second copy of the registry alive
+    // at the peak of a pass, next to the caller's own list: 2000 records
+    // of 360 bytes is 703 kB of struct bytes that only existed to be
+    // permuted. A permutation table of one `u32` per record does the same
+    // reorder for 8 kB.
+    let mut position: Vec<u32> = vec![0; workers.len()];
+    for (destination, (source, _)) in order.iter().enumerate() {
+        position[*source] = destination as u32;
+    }
+    for i in 0..workers.len() {
+        while position[i] as usize != i {
+            let j = position[i] as usize;
+            workers.swap(i, j);
+            position.swap(i, j);
+        }
+    }
 }

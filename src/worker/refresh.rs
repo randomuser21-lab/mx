@@ -6,11 +6,11 @@ use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::{Tmux, PLACEHOLDER};
 use crate::util::display_safe;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Per-socket pane liveness snapshot: socket -> (session, pane id) -> pane.
-type PaneSnapshot =
-    std::collections::HashMap<String, std::collections::HashMap<(String, String), Pane>>;
+pub(super) type PaneSnapshot = HashMap<String, HashMap<(String, String), Pane>>;
 /// Full refresh result: warning and the pane snapshot.
 type RefreshFull = (Option<String>, PaneSnapshot);
 
@@ -164,7 +164,6 @@ pub(crate) fn refresh_statuses_checking(
     complete: bool,
     check: &dyn Fn(&Worker) -> PaneCheck,
 ) -> RefreshFull {
-    use std::collections::{HashMap, HashSet};
     // A worker may report through a writable status channel when its record
     // is read-only to it. Merge those reports before computing anything.
     // The caller already holds the records, so merging in place avoids a
@@ -179,77 +178,8 @@ pub(crate) fn refresh_statuses_checking(
         absorb_clock_jump(root, cfg, workers);
         sweep_approvals(root, cfg, workers);
     }
-    // Query each recorded server once. A record with an empty socket is the
-    // pre-migration shared server, not whatever socket this process resolved.
-    let mut sockets: Vec<&str> = workers.iter().map(socket_ref).collect();
-    sockets.sort_unstable();
-    sockets.dedup();
-    let mut panes_by_socket: HashMap<String, Vec<(String, crate::tmux::PaneInfo)>> = HashMap::new();
-    let mut unavailable: HashSet<String> = HashSet::new();
-    let mut tmux_warning = None;
-    for socket in sockets {
-        match Tmux::new(socket).panes_state() {
-            Ok(panes) => {
-                panes_by_socket.insert(socket.to_string(), panes);
-            }
-            Err(e) => {
-                unavailable.insert(socket.to_string());
-                if tmux_warning.is_none() {
-                    tmux_warning = Some(format!(
-                        "tmux sessions on `{}` unavailable: {}",
-                        display_safe(socket, false),
-                        display_safe(&e, false)
-                    ));
-                }
-            }
-        }
-    }
-    // Session + pane id -> pane, per server. The key carries the pane's
-    // stable tmux id (`%N`) so two rows sharing a session name — a
-    // respawn that landed inside this snapshot, which a session-only key
-    // would let silently overwrite — are distinct entries, and an
-    // id-less listing (an older tmux, an omitted column) still keys, by
-    // its empty id, exactly as the session-only map did before.
-    let mut panes: HashMap<String, HashMap<(String, String), Pane>> = HashMap::new();
-    for (socket, listed) in panes_by_socket {
-        let mut by_session = HashMap::with_capacity(listed.len());
-        for (session, pane) in listed {
-            by_session.insert(
-                (session, pane.pane_id.clone()),
-                Pane {
-                    alive: !pane.dead,
-                    activity: pane.activity,
-                    command: pane.command.into(),
-                },
-            );
-        }
-        panes.insert(socket, by_session);
-    }
-    // Session-name index over the pane snapshot: workers do not carry a
-    // pane id, and scanning every pane of the socket per worker was
-    // O(workers * panes) on each refresh tick. Keep the freshest pane when
-    // two rows share a session name (defensive, as before), and whether it is
-    // the only one.
-    let pane_index: HashMap<String, HashMap<&str, (&str, &Pane, bool)>> = panes
-        .iter()
-        .map(|(socket, by)| {
-            let mut by_session: HashMap<&str, (&str, &Pane, bool)> =
-                HashMap::with_capacity(by.len());
-            for ((session, id), pane) in by {
-                by_session
-                    .entry(session.as_str())
-                    .and_modify(|(shown, freshest, alone)| {
-                        *alone = false;
-                        if pane.activity > freshest.activity {
-                            (*shown, *freshest) = (id, pane);
-                        }
-                    })
-                    .or_insert((id, pane, true));
-            }
-            (socket.clone(), by_session)
-        })
-        .collect();
-    let warning = tmux_warning;
+    let (warning, panes) = list_panes(workers);
+    let pane_index = index_by_session(&panes);
     let now = crate::util::now_secs();
     // The workers whose state this pass could judge, with the status it found
     // them in, for the event log.
@@ -269,21 +199,12 @@ pub(crate) fn refresh_statuses_checking(
             .map_or(("", None, false), |(id, pane, alone)| {
                 (*id, Some(*pane), *alone)
             });
-        if unavailable.contains(socket) {
+        if !panes.contains_key(socket) {
             // An unreachable tmux server is unknown, not exited.
             worker.health = Health::Unknown;
             worker.last_output_secs = None;
             continue;
         }
-        let pane_live = pane.is_some_and(|pane| pane.alive);
-        let session_present = pane.is_some();
-        // SPEC-01 §4 (Refresh): `can_transition` judges before any status
-        // write. Only `running|waiting` may synthesize `exited` (and
-        // `exited -> waiting` on a live pane); `pending` leaves only via
-        // approve/deny/sweep, terminal statuses keep their own, and an
-        // unknown status is left intact instead of silently becoming
-        // `exited`. Health below - and the turn-failure retry on a present
-        // pane - still run: a refused status write refuses only that write.
         // A launch writes its record before its session exists: until then a
         // missing pane is not an exit, and must not reach the event log or the
         // finish hook.
@@ -298,44 +219,13 @@ pub(crate) fn refresh_statuses_checking(
         let key = worker.incarnation_key();
         let mut observed = before.remove(&key).unwrap_or_default();
         observed.begin(pane_id, pane, alone);
-        if !session_present {
-            if can_transition(&worker.status, "exited", TransitionVia::Refresh) {
-                worker.status = "exited".into();
-            }
-            set_health(worker, &mut observed, pane, check, now);
-            seen.push((at, previous_status));
-            continue;
-        }
-        if !pane_live {
-            if can_transition(&worker.status, "exited", TransitionVia::Refresh) {
-                worker.status = "exited".into();
-            }
-        } else if &*worker.status == "exited"
-            && can_transition(&worker.status, "waiting", TransitionVia::Refresh)
-        {
-            // An earlier pass wrote `exited` on this list only; the record
-            // still has the status the worker left off with.
-            worker.status = match crate::registry::find(root, &worker.name) {
-                Ok(Some(live)) if live.same_incarnation(worker) && &*live.status != "exited" => {
-                    live.status
-                }
-                _ => "waiting".into(),
-            };
-        }
-        // The launcher died, or could not write, once the harness was up.
-        if worker.launch.starting.is_some()
-            && pane.is_some_and(|pane| pane.alive && &*pane.command != PLACEHOLDER)
-        {
-            let cleared =
-                crate::registry::update(root, worker, |live| live.clear_launch_marks(false));
-            if let Ok(Some(live)) = cleared {
-                worker.launch = live.launch;
-            }
-        }
+        let pane_live = pane.is_some_and(|pane| pane.alive);
+        infer_status(root, worker, pane_live);
+        clear_stale_launch_marks(root, worker, pane);
         set_health(worker, &mut observed, pane, check, now);
         // After the health pass (so a terminal verdict is not overwritten),
         // give a wedged turn a bounded retry before declaring it failed.
-        if check == PaneCheck::Turns {
+        if pane.is_some() && check == PaneCheck::Turns {
             maybe_retry_turn_failure(root, worker, &mut observed, pane, now, cfg);
         }
         if pane_live {
@@ -353,6 +243,123 @@ pub(crate) fn refresh_statuses_checking(
         worker.idle = is_idle(worker, idle_timeout_secs, now);
     }
     (warning, panes)
+}
+
+/// Query each recorded server once: the panes of each one that answered, and a
+/// warning about the first that did not. A record with an empty socket is the
+/// pre-migration shared server, not whatever socket this process resolved.
+///
+/// The key carries the pane's
+/// stable tmux id (`%N`) so two rows sharing a session name — a
+/// respawn that landed inside this snapshot, which a session-only key
+/// would let silently overwrite — are distinct entries, and an
+/// id-less listing (an older tmux, an omitted column) still keys, by
+/// its empty id, exactly as the session-only map did before.
+fn list_panes(workers: &[Worker]) -> RefreshFull {
+    let mut sockets: Vec<&str> = workers.iter().map(socket_ref).collect();
+    sockets.sort_unstable();
+    sockets.dedup();
+    let mut panes = PaneSnapshot::new();
+    let mut warning = None;
+    for socket in sockets {
+        match Tmux::new(socket).panes_state() {
+            Ok(listed) => {
+                let by_session = listed
+                    .into_iter()
+                    .map(|(session, pane)| {
+                        (
+                            (session, pane.pane_id.clone()),
+                            Pane {
+                                alive: !pane.dead,
+                                activity: pane.activity,
+                                command: pane.command.into(),
+                            },
+                        )
+                    })
+                    .collect();
+                panes.insert(socket.to_string(), by_session);
+            }
+            Err(e) => {
+                if warning.is_none() {
+                    warning = Some(format!(
+                        "tmux sessions on `{}` unavailable: {}",
+                        display_safe(socket, false),
+                        display_safe(&e, false)
+                    ));
+                }
+            }
+        }
+    }
+    (warning, panes)
+}
+
+/// Socket -> session name -> pane id, pane, and whether it is the only one.
+type SessionIndex<'a> = HashMap<&'a str, HashMap<&'a str, (&'a str, &'a Pane, bool)>>;
+
+/// Session-name index over the pane snapshot: workers do not carry a
+/// pane id, and scanning every pane of the socket per worker was
+/// O(workers * panes) on each refresh tick. Keep the freshest pane when
+/// two rows share a session name (defensive, as before).
+fn index_by_session(panes: &PaneSnapshot) -> SessionIndex<'_> {
+    panes
+        .iter()
+        .map(|(socket, by)| {
+            let mut by_session: HashMap<&str, (&str, &Pane, bool)> =
+                HashMap::with_capacity(by.len());
+            for ((session, id), pane) in by {
+                by_session
+                    .entry(session.as_str())
+                    .and_modify(|(shown, freshest, alone)| {
+                        *alone = false;
+                        if pane.activity > freshest.activity {
+                            (*shown, *freshest) = (id, pane);
+                        }
+                    })
+                    .or_insert((id, pane, true));
+            }
+            (socket.as_str(), by_session)
+        })
+        .collect()
+}
+
+/// Bring the status in line with whether the worker has a live pane.
+///
+/// SPEC-01 §4 (Refresh): `can_transition` judges before any status
+/// write. Only `running|waiting` may synthesize `exited` (and
+/// `exited -> waiting` on a live pane); `pending` leaves only via
+/// approve/deny/sweep, terminal statuses keep their own, and an
+/// unknown status is left intact instead of silently becoming
+/// `exited`. The health pass - and the turn-failure retry on a present
+/// pane - still run after this: a refused status write refuses only that write.
+fn infer_status(root: &Path, worker: &mut Worker, pane_live: bool) {
+    if !pane_live {
+        if can_transition(&worker.status, "exited", TransitionVia::Refresh) {
+            worker.status = "exited".into();
+        }
+    } else if &*worker.status == "exited"
+        && can_transition(&worker.status, "waiting", TransitionVia::Refresh)
+    {
+        // An earlier pass wrote `exited` on this list only; the record
+        // still has the status the worker left off with.
+        worker.status = match crate::registry::find(root, &worker.name) {
+            Ok(Some(live)) if live.same_incarnation(worker) && &*live.status != "exited" => {
+                live.status
+            }
+            _ => "waiting".into(),
+        };
+    }
+}
+
+/// The launcher died, or could not write, once the harness was up.
+fn clear_stale_launch_marks(root: &Path, worker: &mut Worker, pane: Option<&Pane>) {
+    if worker.launch.starting.is_some()
+        && pane.is_some_and(|pane| pane.alive && &*pane.command != PLACEHOLDER)
+    {
+        let cleared = crate::registry::update(root, worker, |live| live.clear_launch_marks(false));
+        if let Ok(Some(live)) = cleared {
+            worker.launch = live.launch;
+        }
+    }
 }
 
 #[cfg(test)]

@@ -242,36 +242,9 @@ pub(crate) fn merge_status_channels_into(
     // not by a second copy of it: two copies of "old enough" drift apart and
     // one of them stops removing anything.
     super::lock::sweep_temp_files(&dir);
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return 0;
-    };
     // Collect the channel paths first: a refresh with no pending report (the
-    // common case) must not pay for the name index at all. A claim staging
-    // file is collected only when it is too old for a live merge to own:
-    // a concurrent merger may still be mid-pass on a fresh one, and
-    // stealing it would make that pass read a vanished path. Crashed
-    // writers' `atomic_write` temps (`<file>.tmp.<pid>.<rand>`) are swept
-    // past the same one-hour bar the record temps use.
-    let mut sources: Vec<PathBuf> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if path.extension().and_then(|x| x.to_str()) == Some("status") {
-            sources.push(path);
-        } else if is_claim_staging(file_name) {
-            // `ctime`, not `mtime`: the claiming rename sets it, while the
-            // mtime is when the report was written, which can be long before a
-            // live merge claimed it.
-            let stale = fs::symlink_metadata(&path)
-                .is_ok_and(|m| claim_is_abandoned(m.ctime(), now_secs()));
-            if stale {
-                sources.push(path);
-            }
-        }
-        // `.tmp.` files were swept above, before this listing.
-    }
+    // common case) must not pay for the name index at all.
+    let sources = pending_reports(&dir);
     if sources.is_empty() {
         return 0;
     }
@@ -312,57 +285,7 @@ pub(crate) fn merge_status_channels_into(
         let Some(claimed) = claim_channel(&source, &channel, stem, reclaimed) else {
             continue;
         };
-        // The claimed staging file is worker-writable territory: refuse a
-        // symlink and cap the read on the opened descriptor, exactly as
-        // the channel path itself was treated before the claim rename.
-        let file = match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-            .open(&claimed.staging)
-        {
-            Ok(file) => file,
-            Err(e) => {
-                if claimed.reclaimed {
-                    // A claim we just adopted cannot be opened: its owner
-                    // may still be finishing the pass that left it, or it
-                    // was replaced under us. Put it back untouched rather
-                    // than judging a file we never read invalid.
-                    put_back(&claimed);
-                } else {
-                    warn_invalid_report(&claimed, &format!("not a readable regular file ({e})"));
-                    let _ = fs::remove_file(&claimed.staging);
-                }
-                continue;
-            }
-        };
-        let Ok(meta) = file.metadata() else {
-            if claimed.reclaimed {
-                put_back(&claimed);
-            } else {
-                warn_invalid_report(&claimed, "cannot stat the claimed report");
-                let _ = fs::remove_file(&claimed.staging);
-            }
-            continue;
-        };
-        let stamp = channel_stamp(&meta);
-        if !meta.file_type().is_file() || meta.len() > 4096 {
-            warn_invalid_report(&claimed, "not a regular file or past the 4096 byte cap");
-            remove_claimed(&claimed, stamp);
-            continue;
-        }
-        // `.take(4096 + 1)` on this very descriptor bounds the read even if
-        // the file grows after the fstat; one byte past the cap proves the
-        // report is oversized without ever holding more than the cap.
-        let mut bytes = Vec::new();
-        let read_ok = file.take(4097).read_to_end(&mut bytes).is_ok() && bytes.len() <= 4096;
-        let text = if read_ok {
-            String::from_utf8(bytes).ok()
-        } else {
-            None
-        };
-        let Some(text) = text else {
-            warn_invalid_report(&claimed, "unreadable or past the 4096 byte cap");
-            remove_claimed(&claimed, stamp);
+        let Some((text, stamp)) = read_claimed(&claimed) else {
             continue;
         };
         let mut lines = text.lines();
@@ -411,133 +334,252 @@ pub(crate) fn merge_status_channels_into(
             remove_claimed(&claimed, stamp);
             continue;
         }
-        if status != &*w.status || updated > w.updated {
-            // Locate the live record without scanning the whole registry under
-            // the lock. The worker's own file name is the common case; a
-            // renamed or legacy record falls back to a listing built outside
-            // the lock and reused across the pass. The record itself is always
-            // re-read fresh under the lock before it is written, so a
-            // concurrent save/spawn/kill is never clobbered.
-            let direct = workers_dir(root).join(format!("{}.json", file_stem(&w.name)));
-            let record_path = match read_worker(&direct) {
-                Ok(live) if *live.name == *w.name => direct,
-                _ => {
-                    // Renamed or legacy record: its file name is not the
-                    // canonical `file_stem(name)`, so the direct path above does
-                    // not exist. Resolve the real path by content, the same way
-                    // `remove` does, instead of rebuilding another canonical
-                    // path that would miss it and drop the report.
-                    if scan.is_none() {
-                        scan = super::store::record_paths(root).ok();
-                    }
-                    if let Some(record_path) = scan.as_ref().and_then(|paths| {
-                        paths
-                            .iter()
-                            .find(|(n, _)| n == &*w.name)
-                            .map(|(_, p)| p.clone())
-                    }) {
-                        record_path
-                    } else {
-                        // A missing listing is a read error, and an unreadable
-                        // record file is still a record: keep the channel for
-                        // the next pass. Otherwise the record is gone (a concurrent
-                        // forget removed it) — drop the channel and never
-                        // recreate it from this stale snapshot.
-                        if scan.is_none()
-                            || super::may_have_record(&workers_dir(root), &claimed.stem)
-                        {
-                            put_back(&claimed);
-                            continue;
-                        }
-                        remove_claimed(&claimed, stamp);
-                        continue;
-                    }
-                }
-            };
-            let Ok(_lock) = lock(root) else {
-                put_back(&claimed);
-                continue;
-            };
-            // Re-read the live record under the lock: the location above ran
-            // before the lock was held, so a concurrent write may have changed
-            // or removed it. Match identity (session + incarnation token,
-            // via `same_incarnation`) against the snapshot, as
-            // `restart_with` does.
-            let live = match read_worker(&record_path) {
-                Ok(live) if *live.name == *w.name => live,
-                // Gone or replaced since location: keep the channel for the
-                // pass that holds the fresh record rather than risk a wrong
-                // write.
-                _ => {
-                    put_back(&claimed);
-                    continue;
-                }
-            };
-            if !live.same_incarnation(w) {
-                // A different worker now holds this name (killed and respawned).
-                // Its status is not ours to write; leave the channel for the
-                // pass that holds the fresh record.
-                put_back(&claimed);
-                continue;
-            }
-            // The snapshot was read before the lock, so the live record may
-            // already be newer than this report: writing it would be the same
-            // regression the snapshot check above just ruled out.
-            if updated < live.updated {
-                warn_stale_report(&live, status, updated);
-                remove_claimed(&claimed, stamp);
-                continue;
-            }
-            // Judge the transition on the FRESH record (SPEC-01 §3.5/§6):
-            // a report that would revive a terminal or move a `pending`
-            // worker is refused - consumed and logged once (D5), the
-            // record is left untouched. Judging the snapshot instead
-            // would let a concurrent settle slip a revival through.
-            if !can_transition(live.reported_status(), status, TransitionVia::Channel) {
-                crate::log::warning(
-                    "status channel",
-                    &format!(
-                        "status transition `{}` -> `{}` refused via Channel for worker `{}`: report consumed, record unchanged",
-                        display_safe(&live.status, false),
-                        display_safe(status, false),
-                        display_safe(&live.name, false)
-                    ),
-                );
-                remove_claimed(&claimed, stamp);
-                continue;
-            }
-            // Apply the report onto the FRESH record so unrelated fields a
-            // concurrent writer just changed survive, then persist that.
-            let prev_status = live.status.clone();
-            let mut fresh = live;
-            fresh.status = super::record::intern(status);
-            fresh.turn_failures = 0;
-            fresh.clear_launch_marks(status == "done");
-            fresh.updated = updated.max(fresh.updated);
-            // The report is unlinked right after, so a new status must be on
-            // disk by then. Losing a mere timestamp in a crash is harmless.
-            let status_changed = prev_status != fresh.status;
-            let text = to_json(&fresh);
-            if atomic_write_durable(&record_path, &text, status_changed).is_ok() {
-                // Keep the caller's snapshot truthful about what was persisted.
-                w.status = fresh.status.clone();
-                w.turn_failures = 0;
-                w.launch = fresh.launch.clone();
-                w.updated = fresh.updated;
-                if status_changed {
-                    super::events::record_transition(root, &fresh, &prev_status, None);
-                }
-                remove_claimed(&claimed, stamp);
-                persisted += 1;
-            } else {
-                // On failure the in-memory record is left as it was (the snapshot
-                // stays truthful) and the claimed report goes back for the
-                // next pass.
-                put_back(&claimed);
-            }
-        } else {
+        if status == &*w.status && updated == w.updated {
             remove_claimed(&claimed, stamp);
+            continue;
+        }
+        let Some(record_path) = locate_record(root, w, &mut scan) else {
+            // A missing listing is a read error, and an unreadable
+            // record file is still a record: keep the channel for
+            // the next pass. Otherwise the record is gone (a concurrent
+            // forget removed it) — drop the channel and never
+            // recreate it from this stale snapshot.
+            if scan.is_none() || super::may_have_record(&workers_dir(root), &claimed.stem) {
+                put_back(&claimed);
+            } else {
+                remove_claimed(&claimed, stamp);
+            }
+            continue;
+        };
+        let report = Report {
+            claimed: &claimed,
+            stamp,
+            status,
+            updated,
+        };
+        if persist_report(root, w, &record_path, &report) {
+            persisted += 1;
         }
     }
     persisted
+}
+
+/// The files in `dir` that hold a report to merge. A claim staging
+/// file is collected only when it is too old for a live merge to own:
+/// a concurrent merger may still be mid-pass on a fresh one, and
+/// stealing it would make that pass read a vanished path.
+fn pending_reports(dir: &Path) -> Vec<PathBuf> {
+    let mut sources = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return sources;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.extension().and_then(|x| x.to_str()) == Some("status") {
+            sources.push(path);
+        } else if is_claim_staging(file_name) {
+            // `ctime`, not `mtime`: the claiming rename sets it, while the
+            // mtime is when the report was written, which can be long before a
+            // live merge claimed it.
+            let stale = fs::symlink_metadata(&path)
+                .is_ok_and(|m| claim_is_abandoned(m.ctime(), now_secs()));
+            if stale {
+                sources.push(path);
+            }
+        }
+    }
+    sources
+}
+
+/// Read a claimed report, with the stamp of the file that was read. `None`
+/// when it is not a readable one: it is then consumed or put back here.
+///
+/// The claimed staging file is worker-writable territory: refuse a
+/// symlink and cap the read on the opened descriptor, exactly as
+/// the channel path itself was treated before the claim rename.
+fn read_claimed(claimed: &ClaimedChannel) -> Option<(String, ChannelStamp)> {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(&claimed.staging)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            if claimed.reclaimed {
+                // A claim we just adopted cannot be opened: its owner
+                // may still be finishing the pass that left it, or it
+                // was replaced under us. Put it back untouched rather
+                // than judging a file we never read invalid.
+                put_back(claimed);
+            } else {
+                warn_invalid_report(claimed, &format!("not a readable regular file ({e})"));
+                let _ = fs::remove_file(&claimed.staging);
+            }
+            return None;
+        }
+    };
+    let Ok(meta) = file.metadata() else {
+        if claimed.reclaimed {
+            put_back(claimed);
+        } else {
+            warn_invalid_report(claimed, "cannot stat the claimed report");
+            let _ = fs::remove_file(&claimed.staging);
+        }
+        return None;
+    };
+    let stamp = channel_stamp(&meta);
+    if !meta.file_type().is_file() || meta.len() > 4096 {
+        warn_invalid_report(claimed, "not a regular file or past the 4096 byte cap");
+        remove_claimed(claimed, stamp);
+        return None;
+    }
+    // `.take(4096 + 1)` on this very descriptor bounds the read even if
+    // the file grows after the fstat; one byte past the cap proves the
+    // report is oversized without ever holding more than the cap.
+    let mut bytes = Vec::new();
+    let read_ok = file.take(4097).read_to_end(&mut bytes).is_ok() && bytes.len() <= 4096;
+    let text = if read_ok {
+        String::from_utf8(bytes).ok()
+    } else {
+        None
+    };
+    let Some(text) = text else {
+        warn_invalid_report(claimed, "unreadable or past the 4096 byte cap");
+        remove_claimed(claimed, stamp);
+        return None;
+    };
+    Some((text, stamp))
+}
+
+/// Locate the live record of `w` without scanning the whole registry under
+/// the lock. The worker's own file name is the common case; a
+/// renamed or legacy record falls back to a listing built outside
+/// the lock and reused across the pass. The record itself is always
+/// re-read fresh under the lock before it is written, so a
+/// concurrent save/spawn/kill is never clobbered.
+fn locate_record(
+    root: &Path,
+    w: &Worker,
+    scan: &mut Option<Vec<(String, PathBuf)>>,
+) -> Option<PathBuf> {
+    let direct = workers_dir(root).join(format!("{}.json", file_stem(&w.name)));
+    if read_worker(&direct).is_ok_and(|live| *live.name == *w.name) {
+        return Some(direct);
+    }
+    // Renamed or legacy record: its file name is not the
+    // canonical `file_stem(name)`, so the direct path above does
+    // not exist. Resolve the real path by content, the same way
+    // `remove` does, instead of rebuilding another canonical
+    // path that would miss it and drop the report.
+    if scan.is_none() {
+        *scan = super::store::record_paths(root).ok();
+    }
+    scan.as_ref()?
+        .iter()
+        .find(|(n, _)| n == &*w.name)
+        .map(|(_, p)| p.clone())
+}
+
+/// A claimed report that names a status its worker may set.
+struct Report<'a> {
+    claimed: &'a ClaimedChannel,
+    stamp: ChannelStamp,
+    status: &'a str,
+    updated: u64,
+}
+
+/// Write a report into the live record at `record_path`, and into the caller's
+/// snapshot `w`. The claimed file is consumed or put back here, before the
+/// registry lock is released. `true` when the record was written.
+fn persist_report(root: &Path, w: &mut Worker, record_path: &Path, report: &Report<'_>) -> bool {
+    let &Report {
+        claimed,
+        stamp,
+        status,
+        updated,
+    } = report;
+    let Ok(_lock) = lock(root) else {
+        put_back(claimed);
+        return false;
+    };
+    // Re-read the live record under the lock: `locate_record` ran
+    // before the lock was held, so a concurrent write may have changed
+    // or removed it. Match identity (session + incarnation token,
+    // via `same_incarnation`) against the snapshot, as
+    // `restart_with` does.
+    let live = match read_worker(record_path) {
+        Ok(live) if *live.name == *w.name => live,
+        // Gone or replaced since location: keep the channel for the
+        // pass that holds the fresh record rather than risk a wrong
+        // write.
+        _ => {
+            put_back(claimed);
+            return false;
+        }
+    };
+    if !live.same_incarnation(w) {
+        // A different worker now holds this name (killed and respawned).
+        // Its status is not ours to write; leave the channel for the
+        // pass that holds the fresh record.
+        put_back(claimed);
+        return false;
+    }
+    // The snapshot was read before the lock, so the live record may
+    // already be newer than this report: writing it would be the same
+    // regression the caller's snapshot check just ruled out.
+    if updated < live.updated {
+        warn_stale_report(&live, status, updated);
+        remove_claimed(claimed, stamp);
+        return false;
+    }
+    // Judge the transition on the FRESH record (SPEC-01 §3.5/§6):
+    // a report that would revive a terminal or move a `pending`
+    // worker is refused - consumed and logged once (D5), the
+    // record is left untouched. Judging the snapshot instead
+    // would let a concurrent settle slip a revival through.
+    if !can_transition(live.reported_status(), status, TransitionVia::Channel) {
+        crate::log::warning(
+            "status channel",
+            &format!(
+                "status transition `{}` -> `{}` refused via Channel for worker `{}`: report consumed, record unchanged",
+                display_safe(&live.status, false),
+                display_safe(status, false),
+                display_safe(&live.name, false)
+            ),
+        );
+        remove_claimed(claimed, stamp);
+        return false;
+    }
+    // Apply the report onto the FRESH record so unrelated fields a
+    // concurrent writer just changed survive, then persist that.
+    let prev_status = live.status.clone();
+    let mut fresh = live;
+    fresh.status = super::record::intern(status);
+    fresh.turn_failures = 0;
+    fresh.clear_launch_marks(status == "done");
+    fresh.updated = updated.max(fresh.updated);
+    // The report is unlinked right after, so a new status must be on
+    // disk by then. Losing a mere timestamp in a crash is harmless.
+    let status_changed = prev_status != fresh.status;
+    let text = to_json(&fresh);
+    if atomic_write_durable(record_path, &text, status_changed).is_err() {
+        // On failure the in-memory record is left as it was (the snapshot
+        // stays truthful) and the claimed report goes back for the
+        // next pass.
+        put_back(claimed);
+        return false;
+    }
+    // Keep the caller's snapshot truthful about what was persisted.
+    w.status = fresh.status.clone();
+    w.turn_failures = 0;
+    w.launch = fresh.launch.clone();
+    w.updated = fresh.updated;
+    if status_changed {
+        super::events::record_transition(root, &fresh, &prev_status, None);
+    }
+    remove_claimed(claimed, stamp);
+    true
 }

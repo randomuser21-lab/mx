@@ -197,67 +197,15 @@ fn kill_impl(
     let all = crate::registry::list(root)?;
     let target = match all.iter().find(|w| &*w.name == name).cloned() {
         Some(worker) => worker,
-        // A crash can leave a tmux session without a record. `--forget`
-        // closes the session name spawn would have derived on this server,
-        // but only when there is genuinely no record file: a corrupt one is
-        // an error propagated *before* any removal (LC-08), so the session
-        // is never orphaned behind a lying `Ok` the operator cannot retry.
         None if forget => {
+            // A corrupt record file is an error propagated *before* any
+            // removal (LC-08), so the session is never orphaned behind a
+            // lying `Ok` the operator cannot retry.
             if let Some(err) = corrupt_record_error(root, name) {
                 return Err(err);
             }
             check_kill_rights(caller.as_deref(), &all, name, force)?;
-            let session = {
-                let cfg = Config::load(root).map_err(|e| {
-                    format!(
-                        "cannot derive the session for `{}` without a readable config: {}",
-                        display_safe(name, false),
-                        display_safe(&e, false)
-                    )
-                })?;
-                session_name(&cfg, &session_slug(name.trim(), 36))
-            };
-            match tmux.session_state(&session) {
-                Ok(true) => tmux.kill_session(&session).map_err(|e| {
-                    format!(
-                        "cannot close derived tmux session `{}`: {}",
-                        display_safe(&session, false),
-                        display_safe(&e, false)
-                    )
-                })?,
-                Ok(false) => {}
-                Err(e) => {
-                    return Err(format!(
-                        "cannot check derived tmux session `{}`: {}",
-                        display_safe(&session, false),
-                        display_safe(&e, false)
-                    ))
-                }
-            }
-            remove_status_channel(root, name, true)?;
-            // No record means no recorded worker directory: the project root
-            // is the one directory mx can still assume (a worker spawned
-            // without `--dir`). The outbox there is kept by policy, so the
-            // cursor is moved to its EOF rather than dropped -- removing it let
-            // a same-name successor replay the predecessor's result lines. With
-            // no outbox at that path, or one mx cannot vouch for, the cursors
-            // are dropped exactly as before (best effort: a forget with no
-            // record must still complete).
-            Cursor::seed_or_drop_cursors(root, name, root);
-            // The name-keyed channel state and the per-worker files an older mx
-            // wrote (the Codex trust profile, the Claude MCP json) are still
-            // purged by their derived names -- each is a no-op when absent and
-            // none touches the user's shared config (LC-07/LC-10 limits).
-            crate::messages::forget(root, name)?;
-            crate::harness::builtins::codex::purge_codex_profile(root, name)?;
-            crate::harness::builtins::claude::purge_claude_mcp_config(root, name)?;
-            set_approval_deadline(root, name, None)?;
-            // Nothing says which harness it ran, so ask each of them.
-            for harness in crate::harness::builtins::BUILTINS {
-                remove_transcript(harness, root, &session)?;
-            }
-            crate::registry::remove(root, name)?;
-            return Ok(());
+            return forget_without_record(root, tmux, name);
         }
         None => return Err(unknown_worker_error(name)),
     };
@@ -279,40 +227,7 @@ fn kill_impl(
     // Closing a session forks `tmux kill-session`; under the lock that would
     // queue every other registry writer behind the slowest one.
     drop(lock);
-    // Deepest first, so that a failure leaves the records above it to retry from.
-    let mut closed: Vec<Worker> = Vec::new();
-    let mut left: Vec<String> = Vec::new();
-    for round in 1.. {
-        for worker in &closing {
-            close_worker_session(worker)?;
-        }
-        closed.retain(|old| closing.iter().all(|new| new.name != old.name));
-        closing.append(&mut closed);
-        closed = closing;
-        // A worker of the subtree may have spawned or restarted another one
-        // before its own session was closed. Once the target's record is gone
-        // or belongs to a successor, what hangs below that name is not ours.
-        let all = crate::registry::list(root)?;
-        if !all
-            .iter()
-            .any(|w| w.name == target.name && w.same_incarnation(&target))
-        {
-            break;
-        }
-        let (late, refused): (Vec<Worker>, Vec<Worker>) = descendants_from(&all, name)
-            .into_iter()
-            .filter(|w| {
-                !closed
-                    .iter()
-                    .any(|c| c.name == w.name && c.same_incarnation(w))
-            })
-            .partition(|w| forget || may_mark_killed(w));
-        if late.is_empty() || round == MAX_CLOSE_ROUNDS {
-            left.extend(late.iter().chain(&refused).map(|w| w.name.to_string()));
-            break;
-        }
-        closing = late;
-    }
+    let (closed, mut left) = close_sessions(root, &target, closing, forget)?;
     for worker in &closed {
         if !settle_closed(root, worker, forget)? {
             left.push(worker.name.to_string());
@@ -330,6 +245,112 @@ fn kill_impl(
             .collect::<Vec<_>>()
             .join(", ")
     ))
+}
+
+/// Forget a worker that has no record file, under the caller's registry lock.
+///
+/// A crash can leave a tmux session without a record. `--forget`
+/// closes the session name spawn would have derived on this server,
+/// but only when there is genuinely no record file: the caller has checked.
+fn forget_without_record(root: &Path, tmux: &Tmux, name: &str) -> Result<(), String> {
+    let session = {
+        let cfg = Config::load(root).map_err(|e| {
+            format!(
+                "cannot derive the session for `{}` without a readable config: {}",
+                display_safe(name, false),
+                display_safe(&e, false)
+            )
+        })?;
+        session_name(&cfg, &session_slug(name.trim(), 36))
+    };
+    match tmux.session_state(&session) {
+        Ok(true) => tmux.kill_session(&session).map_err(|e| {
+            format!(
+                "cannot close derived tmux session `{}`: {}",
+                display_safe(&session, false),
+                display_safe(&e, false)
+            )
+        })?,
+        Ok(false) => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot check derived tmux session `{}`: {}",
+                display_safe(&session, false),
+                display_safe(&e, false)
+            ))
+        }
+    }
+    remove_status_channel(root, name, true)?;
+    // No record means no recorded worker directory: the project root
+    // is the one directory mx can still assume (a worker spawned
+    // without `--dir`). The outbox there is kept by policy, so the
+    // cursor is moved to its EOF rather than dropped -- removing it let
+    // a same-name successor replay the predecessor's result lines. With
+    // no outbox at that path, or one mx cannot vouch for, the cursors
+    // are dropped exactly as before (best effort: a forget with no
+    // record must still complete).
+    Cursor::seed_or_drop_cursors(root, name, root);
+    // The name-keyed channel state and the per-worker files an older mx
+    // wrote (the Codex trust profile, the Claude MCP json) are still
+    // purged by their derived names -- each is a no-op when absent and
+    // none touches the user's shared config (LC-07/LC-10 limits).
+    crate::messages::forget(root, name)?;
+    crate::harness::builtins::codex::purge_codex_profile(root, name)?;
+    crate::harness::builtins::claude::purge_claude_mcp_config(root, name)?;
+    set_approval_deadline(root, name, None)?;
+    // Nothing says which harness it ran, so ask each of them.
+    for harness in crate::harness::builtins::BUILTINS {
+        remove_transcript(harness, root, &session)?;
+    }
+    crate::registry::remove(root, name)
+}
+
+/// Close the sessions of `closing`, the subtree of `target`, then those of the
+/// workers that joined it meanwhile. Called without the registry lock.
+///
+/// Returns the workers whose session was closed, deepest first, so that a
+/// failure to settle one leaves the records above it to retry from, and the
+/// names of the late ones that were left alone.
+fn close_sessions(
+    root: &Path,
+    target: &Worker,
+    mut closing: Vec<Worker>,
+    forget: bool,
+) -> Result<(Vec<Worker>, Vec<String>), String> {
+    let mut closed: Vec<Worker> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+    for round in 1.. {
+        for worker in &closing {
+            close_worker_session(worker)?;
+        }
+        closed.retain(|old| closing.iter().all(|new| new.name != old.name));
+        closing.append(&mut closed);
+        closed = closing;
+        // A worker of the subtree may have spawned or restarted another one
+        // before its own session was closed. Once the target's record is gone
+        // or belongs to a successor, what hangs below that name is not ours.
+        let all = crate::registry::list(root)?;
+        if !all
+            .iter()
+            .any(|w| w.name == target.name && w.same_incarnation(target))
+        {
+            break;
+        }
+        let (late, refused): (Vec<Worker>, Vec<Worker>) = descendants_from(&all, &target.name)
+            .into_iter()
+            .filter(|w| {
+                !closed
+                    .iter()
+                    .any(|c| c.name == w.name && c.same_incarnation(w))
+            })
+            .partition(|w| forget || may_mark_killed(w));
+        if late.is_empty() || round == MAX_CLOSE_ROUNDS {
+            left.extend(late.iter().chain(&refused).map(|w| w.name.to_string()));
+            break;
+        }
+        closing = late;
+    }
+    Ok((closed, left))
 }
 
 /// Whether a plain kill may write `killed` on this record. One that already

@@ -1,13 +1,14 @@
+use super::refresh::PaneSnapshot;
 use super::{
     health_note, is_finished_status, is_wedged, refresh_statuses_checking, refresh_statuses_once,
     scope_label, tmux_for, unknown_wait_error, Health, PaneCheck, IDLE_SAMPLE, IDLE_SETTLE_SECS,
     UNKNOWN_NAME_GRACE,
 };
 use crate::registry::Worker;
-use crate::tmux::Tmux;
 use crate::util::display_safe;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Who `wait` is watching, and how it decides a watcher is done.
 ///
@@ -92,21 +93,7 @@ pub(crate) struct WaitOutcome {
 /// (idle-settled, errored or finished), or at the deadline. The report still
 /// lists the finished workers and the ones that are pending.
 pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, String> {
-    use std::collections::{HashMap, HashSet};
     let timeout = request.timeout_secs.clamp(1, 120);
-    // An empty list means "all workers".
-    let names = request.names.clone().filter(|n| !n.is_empty());
-    // A scoped wait: the selector resolves on every iteration, so a member
-    // spawned while we wait is picked up rather than silently ignored.
-    let objective = crate::objective::slug(&request.objective);
-    let objective = if request.objective.trim().is_empty() {
-        None
-    } else {
-        Some(objective)
-    };
-    let parent = request.parent.clone();
-    let scoped = objective.is_some() || parent.is_some();
-    let idle_settle = request.idle_settle;
     // LC-05: load the config once so each refresh tick can sweep expired
     // approvals (a pending worker whose deadline passes is denied during
     // the wait instead of waiting forever) - `cfg = None` skipped the
@@ -114,62 +101,14 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
     // no-sweep pass; the pending-aware accounting below still reports
     // approval-pending workers truthfully in that case.
     let cfg = crate::config::Config::load(root).ok();
-    // Borrowed, not moved: the same fields are read again in the final
-    // report and in the no-match error, and cloning them per iteration to
-    // satisfy the closure would be waste.
-    let in_scope = |w: &Worker| {
-        if let Some(slug) = objective.as_ref() {
-            if &*w.objective != slug.as_str() {
-                return false;
-            }
-        }
-        if let Some(parent) = parent.as_ref() {
-            if &*w.parent != parent.as_str() {
-                return false;
-            }
-        }
-        names
-            .as_ref()
-            .is_none_or(|n| n.iter().any(|name| name.as_str() == &*w.name))
-    };
-    // `--pending`: finished before the wait began, by incarnation, so a
-    // respawn under the same name is watched again.
-    let mut already_finished: Vec<Worker> = Vec::new();
+    let mut selection = Selection::new(request);
     if request.pending_only {
-        let mut workers = crate::registry::list(root)?;
-        refresh_statuses_once(root, cfg.as_ref(), &mut workers, true);
-        let all_known = names
-            .iter()
-            .flatten()
-            .all(|name| workers.iter().any(|w| &*w.name == name));
-        workers.retain(|w| in_scope(w));
-        let watched = workers.len();
-        workers.retain(|w| is_finished_status(&w.status));
-        if all_known && watched > 0 && workers.len() == watched {
-            return Ok(WaitOutcome {
-                report: format!(
-                    "nothing left to wait for: every selected worker is already finished: {}",
-                    status_list(&workers)
-                ),
-                timed_out: false,
-                disappeared: Vec::new(),
-            });
+        if let Some(outcome) = selection.leave_out_finished(root, cfg.as_ref())? {
+            return Ok(outcome);
         }
-        already_finished = workers;
     }
-    let selected = |w: &Worker| {
-        in_scope(w)
-            && !already_finished
-                .iter()
-                .any(|done| done.name == w.name && done.same_incarnation(w))
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
-    let mut last_hash: HashMap<String, (u64, std::time::Instant)> = HashMap::new();
-    // Most ticks find nothing new, and each one is a full registry pass plus a
-    // `tmux list-panes` fork. The delay grows while the answer stands still and
-    // snaps back to the fast figure the moment it moves.
-    let mut last_digest = 0u64;
-    let mut idle_ticks: u32 = 0;
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let mut backoff = Backoff::default();
     // Waiting on a name that does not exist is a caller mistake, not a
     // reason to report a quiet success after the whole timeout.
     let known = crate::registry::list_snapshot(root, None)?;
@@ -178,29 +117,13 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
     // else while we wait is legitimate, and only a typo should fail. The
     // grace period keeps a real typo from burning the whole timeout, and an
     // unknown name still fails at the deadline if it never appears.
-    let mut unknown: Vec<String> = Vec::new();
-    if let Some(requested) = &names {
-        for name in requested {
-            if !known.workers.iter().any(|w| &*w.name == name) {
-                unknown.push(name.clone());
-            }
-        }
-    }
-    // The first incarnation seen per selected name, name ->
-    // `incarnation_key()` (session + created + token), seeded from the same
-    // pre-loop listing.
-    // Compared against the incarnation present when the wait ends,
-    // a different tuple is a same-name respawn. `missing_since`
-    // clocks how long a seen name has been absent (see the per-tick
-    // fold below).
-    let mut first_seen: HashMap<String, (Box<str>, u64, Box<str>)> = known
-        .workers
-        .iter()
-        .filter(|w| selected(w))
-        .map(|w| (w.name.to_string(), w.incarnation_key()))
-        .collect();
-    let mut missing_since: HashMap<String, std::time::Instant> = HashMap::new();
-    let started = std::time::Instant::now();
+    let mut unknown: Vec<String> = selection.names_missing_from(&known.workers);
+    let mut presence = Presence::new(&selection.watched(&known.workers));
+    let started = Instant::now();
+    let mut idle_rule = IdleRule {
+        started,
+        last_hash: HashMap::new(),
+    };
     // The listing the previous pass produced. Handing it back lets the next
     // pass move unchanged records across instead of re-reading and re-parsing
     // every file; a record touched since is read again.
@@ -215,250 +138,60 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         // fork a second `list-panes -a` per socket.
         // Only the selected workers' panes are read.
         let check = |w: &Worker| {
-            if selected(w) {
+            if selection.contains(w) {
                 PaneCheck::Turns
             } else {
                 PaneCheck::Skip
             }
         };
         let (_, panes) = refresh_statuses_checking(root, cfg.as_ref(), &mut workers, true, &check);
-        // Fold this tick into the disappearance tracking. Present
-        // names record their first incarnation (a respawned
-        // replacement keeps the original in `first_seen`, so it
-        // still reads as disappeared at the end even if the new
-        // incarnation finishes). Absent names start a grace clock:
-        // approve/restore rewrite a record under the same
-        // incarnation (token preserved), so a name that reappears
-        // inside the grace clears its clock and is not a
-        // disappearance -- a restart mints a new token, so its name
-        // reappears but the first incarnation still reads as gone at
-        // the end -- while one still absent when its grace runs
-        // out (or at the deadline) is reported as disappeared in
-        // the final branch below.
-        {
-            let current: HashMap<String, (Box<str>, u64, Box<str>)> = workers
-                .iter()
-                .filter(|w| selected(w))
-                .map(|w| (w.name.to_string(), w.incarnation_key()))
-                .collect();
-            for (name, incarnation) in &current {
-                first_seen
-                    .entry(name.clone())
-                    .or_insert_with(|| incarnation.clone());
-            }
-            missing_since.retain(|name, _| !current.contains_key(name));
-            for name in first_seen.keys() {
-                if !current.contains_key(name) {
-                    missing_since
-                        .entry(name.clone())
-                        .or_insert_with(std::time::Instant::now);
-                }
-            }
-        }
-        // Everything this loop's next decision depends on, fingerprinted: two
-        // ticks with the same digest cannot change the answer, so the sleep
-        // between them may grow. Taken here, before any of the early returns,
-        // so a tick that ends the wait never pays for it.
-        let digest = wait_digest(&workers, &selected);
-        if digest == last_digest {
-            idle_ticks = idle_ticks.saturating_add(1);
-        } else {
-            last_digest = digest;
-            idle_ticks = 0;
-        }
+        let watched = selection.watched(&workers);
+        presence.observe(&watched);
+        // Taken here, before any of the early returns, so a tick that ends the
+        // wait never pays for it.
+        backoff.observe(wait_digest(&watched));
         if !unknown.is_empty() {
             unknown.retain(|name| !workers.iter().any(|w| &*w.name == name));
             if !unknown.is_empty() && started.elapsed() >= UNKNOWN_NAME_GRACE {
                 return Err(unknown_wait_error(&unknown));
             }
         }
-        // One pane snapshot per recorded socket. A transport failure is an
-        // error, not an empty world that finishes every worker.
-        let mut handles: HashMap<String, Tmux> = HashMap::new();
-        for w in workers.iter().filter(|w| selected(w)) {
-            let socket = tmux_for(w).socket;
-            handles
-                .entry(socket.clone())
-                .or_insert_with(|| Tmux::new(&socket));
-        }
-        let mut alive: HashSet<(String, String)> = HashSet::new();
-        for (socket, by_session) in &panes {
-            for ((session, _pane_id), pane) in by_session {
-                if pane.alive {
-                    alive.insert((socket.clone(), session.clone()));
-                }
-            }
-        }
-        // The set above is keyed by session, not by pane id: a worker's
-        // record does not carry a pane id, so "some live pane on this
-        // session" is the liveness the wait rules judge — the id keying
-        // inside the snapshot only stops two incarnations of one session
-        // from aliasing into a single stale entry.
-        // A socket the status pass could not reach is a transport failure, not
-        // an empty world: `refresh_statuses_checking` leaves an unreachable socket
-        // out of `panes`, so a selected worker on it must fail the wait rather
-        // than read as finished. Workers whose classification needs no pane
-        // are exempt (LC-05): a `pending` worker has no session yet - its
-        // socket may have no tmux server at all - and a finished
-        // (record-terminal) worker is finished by its record, not by a
-        // pane snapshot. A still-running worker on a dead socket keeps
-        // failing the wait exactly as before.
-        for w in workers.iter().filter(|w| selected(w)) {
-            if &*w.status == "pending" || is_finished_status(&w.status) {
-                continue;
-            }
-            let socket = tmux_for(w).socket;
-            if !panes.contains_key(&socket) {
-                return Err(format!(
-                    "cannot list tmux panes on socket `{}`: tmux unavailable",
-                    display_safe(&socket, false)
-                ));
-            }
-        }
-        let pending: Vec<String> = workers
-            .iter()
-            .filter(|w| selected(w))
-            .filter(|w| {
-                if is_finished_status(&w.status) {
-                    return false;
-                }
-                // LC-05: a pending worker has no session yet, so the
-                // pane-alive test below excluded it - `wait` then reported
-                // "finished: none. pending: none" for a worker still
-                // awaiting approval. It is pending work until
-                // approve/deny/sweep moves it, never finished.
-                if &*w.status == "pending" || w.is_starting() {
-                    return true;
-                }
-                // A pane whose tail names a cause will not recover on its own.
-                // Counting it as pending is what made `wait` block for the
-                // whole timeout on a wedged harness.
-                if is_wedged(w) {
-                    return false;
-                }
-                let key = (tmux_for(w).socket, w.session.to_string());
-                alive.contains(&key)
-            })
-            .map(|w| w.name.to_string())
-            .collect();
+        ensure_sockets_listed(&watched, &panes)?;
+        let pending = still_pending(&watched, &panes);
         // A finished worker ends the wait on its own: the caller reads its
         // result and plans the next step while the rest of the scope keeps
         // running. An unresolved name, a missing-worker grace or the deadline
         // still decides first (below).
-        let any_finished = workers
-            .iter()
-            .filter(|w| selected(w))
-            .any(|w| is_finished_status(&w.status));
-        let mut settled: Vec<Box<str>> = Vec::new();
-        let now = std::time::Instant::now();
-        // One membership set per tick: the filter used to rescan `pending` for
-        // every worker, which is O(N^2) string compares on a wide wait.
-        let pending_set: HashSet<&str> = pending.iter().map(std::string::String::as_str).collect();
-        for w in workers.iter().filter(|w| pending_set.contains(&*w.name)) {
-            // A pending worker has no pane to settle: it awaits a human
-            // decision, not a quiet period. Skipping it here keeps the
-            // idle rule from ending the wait over an undecided request.
-            if &*w.status == "pending" {
-                continue;
-            }
-            let key = (tmux_for(w).socket, w.session.to_string());
-            let handle = handles.get(&key.0).cloned().unwrap_or_else(|| tmux_for(w));
-            // A scoped wait (`idle_settle` false) never settles on a quiet
-            // pane, so the idle rule is pure cost there: skip it.
-            if idle_settle {
-                // The idle rule is a quiet period that begins when `wait`
-                // begins, so a pane already quiet before the call is held for
-                // the whole window instead of settling on the first tick. The
-                // free activity stamp (`set_health` derives it from the
-                // `#{window_activity}` column the status pass already reads,
-                // so a quiet pane costs no fork) answers "how long has this
-                // pane been quiet?" in whole seconds. Compare that age with
-                // how long the wait has been running: an age at least as old
-                // as the wait is quiet that began before the call, which only
-                // the wait's own clock can end; a younger age is quiet that
-                // began inside the window and settles on its own age.
-                let watched = now.saturating_duration_since(started).as_secs();
-                if stamp_settles(w.last_output_secs, watched) {
-                    settled.push(w.name.clone());
-                    continue;
-                }
-                // Fallback for a pane whose stamp is unusable - a backend that
-                // reports no activity, or a TUI that keeps repainting, which
-                // bumps the stamp without the answer changing: the text hash,
-                // sampled every `IDLE_SAMPLE` instead of every tick. A failed
-                // capture is unknown output, not a stable empty pane. The
-                // first sample only starts the quiet window here.
-                let due = match last_hash.get(&*w.name) {
-                    Some((_, at)) => now.duration_since(*at) >= IDLE_SAMPLE,
-                    None => true,
-                };
-                if !due {
-                    continue;
-                }
-                let Some(hash) = handle
-                    .capture(&w.session, 40)
-                    .ok()
-                    .map(|t| crate::util::fnv1a(&crate::util::sanitize_terminal_text(&t)))
-                else {
-                    continue;
-                };
-                // A sample that changes the text is output, so the quiet
-                // window restarts from it, whichever rule is watching.
-                match last_hash.get(&*w.name) {
-                    Some((h, since)) if *h == hash => {
-                        if now.duration_since(*since) >= Duration::from_secs(IDLE_SETTLE_SECS) {
-                            settled.push(w.name.clone());
-                        }
-                        last_hash.insert(w.name.to_string(), (hash, *since));
-                    }
-                    _ => {
-                        last_hash.insert(w.name.to_string(), (hash, now));
-                    }
-                }
-            }
-        }
-
-        // One set per tick for the membership tests below, instead of a
-        // rescan of `settled` per pending name.
-        let settled_set: HashSet<&str> = settled.iter().map(|s| &**s).collect();
-        let still_working = !pending.iter().all(|n| settled_set.contains(n.as_str()));
+        let any_finished = watched.iter().any(|w| is_finished_status(&w.status));
+        let now = Instant::now();
+        // A scoped wait (`idle_settle` false) never settles on a quiet
+        // pane, so the idle rule is pure cost there: skip it.
+        let settled = if request.idle_settle {
+            idle_rule.settled(&pending, now)
+        } else {
+            HashSet::new()
+        };
+        let still_working = !pending.iter().all(|w| settled.contains(&*w.name));
         // An unresolved name outranks an empty pending set: reporting
         // success while the requested worker still does not exist would
         // hide exactly the typo this check is for.
         let waiting_on_unknown = !unknown.is_empty() && now < deadline;
-        // An absence still inside its grace cannot end the wait on
-        // its own: the worker may be mid-relaunch (approve and
-        // restore rewrite the record under the same incarnation).
-        // The deadline still ends it, grace or not.
-        let missing_in_grace = missing_since
-            .values()
-            .any(|since| since.elapsed() < UNKNOWN_NAME_GRACE);
-        if ((any_finished || !still_working) && !waiting_on_unknown && !missing_in_grace)
+        let unconfirmed = presence.in_grace() || presence.new_exit;
+        if ((any_finished || !still_working) && !waiting_on_unknown && !unconfirmed)
             || now >= deadline
         {
             if !unknown.is_empty() {
                 return Err(unknown_wait_error(&unknown));
             }
-            // Who disappeared, judged at the end: a seen name that
-            // is absent now, or present under a different
-            // incarnation than the one first seen. Sorted so the
-            // report does not depend on map iteration order.
-            let disappeared: Vec<String> = {
-                let current: HashMap<String, (Box<str>, u64, Box<str>)> = workers
-                    .iter()
-                    .filter(|w| selected(w))
-                    .map(|w| (w.name.to_string(), w.incarnation_key()))
-                    .collect();
-                let mut gone: Vec<String> = first_seen
-                    .iter()
-                    .filter(|(name, first)| {
-                        current.get(name.as_str()).is_none_or(|now| now != *first)
-                    })
-                    .map(|(name, _)| name.clone())
-                    .collect();
-                gone.sort();
-                gone
-            };
+            let disappeared = presence.disappeared(&watched);
+            // A scope that matches nothing and will never match reads
+            // like a clean join; say so instead. A scope whose worker
+            // matched and then disappeared is not that scope: it
+            // produced a report (below, returned as a non-success
+            // outcome) rather than this error.
+            if selection.is_scoped() && disappeared.is_empty() && watched.is_empty() {
+                return Err(format!("no worker matches {}", selection.label()));
+            }
             // A timeout is the deadline reached with unsettled work
             // still pending. `still_working` already excludes the
             // two early-success shapes — idle-settled workers are
@@ -467,104 +200,16 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
             // tick, while `pending_approval` workers (never settled)
             // and plain running workers time out here.
             let timed_out = now >= deadline && still_working && !any_finished;
-            // The idle rule only ends the wait early; it is not a completion
-            // report. Never put a worker whose status is still running in
-            // `finished`: a false join invites the caller to launch the next
-            // wave over live workers. Idle workers stay in `pending`, with the
-            // "(idle)" note in `statuses` explaining the early return.
-            let finished: Vec<String> = workers
-                .iter()
-                .filter(|w| selected(w))
-                .filter(|w| is_finished_status(&w.status))
-                .map(|w| w.name.to_string())
-                .collect();
-            let finished_set: HashSet<&str> =
-                finished.iter().map(std::string::String::as_str).collect();
-            let reported_pending: Vec<String> = pending
-                .iter()
-                .filter(|name| !finished_set.contains(name.as_str()))
-                .cloned()
-                .collect();
-            // LC-05 dedicated section: workers still awaiting an approval
-            // decision (or its deadline). They appear in `pending` above
-            // too - they are unfinished work - but this section says *why*.
-            let pending_approval: Vec<String> = workers
-                .iter()
-                .filter(|w| selected(w))
-                .filter(|w| &*w.status == "pending")
-                .map(|w| w.name.to_string())
-                .collect();
-            // An errored pane is reported with its reason and never as
-            // finished: the harness is still running, and a false join is what
-            // this clause exists to prevent.
-            let mut error_entries: Vec<String> = Vec::new();
-            for w in workers.iter().filter(|w| selected(w)) {
-                if let Health::Error(reason) = &w.health {
-                    error_entries.push(format!("{} ({})", w.name, reason));
-                }
-            }
-            let summary: Vec<String> = workers
-                .iter()
-                .filter(|w| selected(w))
-                .map(|w| {
-                    let note = if settled_set.contains(&*w.name) {
-                        " (idle)".to_string()
-                    } else {
-                        health_note(w)
-                    };
-                    format!("{}{}={}", w.name, note, w.status_label())
-                })
-                .collect();
-            // A scope that matches nothing and will never match reads
-            // like a clean join; say so instead. A scope whose worker
-            // matched and then disappeared is not that scope: it
-            // produced a report (below, returned as a non-success
-            // outcome) rather than this error.
-            if scoped && disappeared.is_empty() && workers.iter().all(|w| !selected(w)) {
-                return Err(format!(
-                    "no worker matches {}",
-                    scope_label(objective.as_deref(), parent.as_deref())
-                ));
-            }
-            // `pending_approval` sits after `errors` so the long-standing
-            // "finished: ... pending: ... errors: ..." prefix stays intact.
+            let mut report = status_report(&watched, &pending, &settled);
             // `disappeared` is appended only when non-empty, so a
             // successful report keeps its exact previous shape.
-            let mut report = format!(
-                "finished: {}. pending: {}. errors: {}. pending_approval: {}. statuses: {}",
-                if finished.is_empty() {
-                    "none".to_string()
-                } else {
-                    finished.join(", ")
-                },
-                if reported_pending.is_empty() {
-                    "none".to_string()
-                } else {
-                    reported_pending.join(", ")
-                },
-                if error_entries.is_empty() {
-                    "none".to_string()
-                } else {
-                    error_entries.join(", ")
-                },
-                if pending_approval.is_empty() {
-                    "none".to_string()
-                } else {
-                    pending_approval.join(", ")
-                },
-                if summary.is_empty() {
-                    "none".to_string()
-                } else {
-                    summary.join(", ")
-                }
-            );
             if !disappeared.is_empty() {
                 report.push_str(". disappeared: ");
                 report.push_str(&disappeared.join(", "));
             }
-            if !already_finished.is_empty() {
+            if !selection.already_finished.is_empty() {
                 report.push_str(". already finished: ");
-                report.push_str(&status_list(&already_finished));
+                report.push_str(&status_list(&selection.already_finished));
             }
             return Ok(WaitOutcome {
                 report,
@@ -578,15 +223,413 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
             steady: false,
             workers,
         });
-        // 400 ms while the answer is moving, then 1 s and 2 s once it stands
-        // still: a tick that changes nothing costs a registry pass and a tmux
-        // fork, and a settled wait is exactly when that buys nothing.
-        std::thread::sleep(std::time::Duration::from_millis(match idle_ticks {
+        std::thread::sleep(backoff.delay());
+    }
+}
+
+/// The workers a wait watches. The selector resolves on every iteration, so a
+/// member spawned while we wait is picked up rather than silently ignored.
+struct Selection<'a> {
+    /// `None` means "all workers".
+    names: Option<&'a [String]>,
+    objective: Option<String>,
+    parent: Option<&'a str>,
+    /// `--pending`: finished before the wait began, by incarnation, so a
+    /// respawn under the same name is watched again.
+    already_finished: Vec<Worker>,
+}
+
+impl<'a> Selection<'a> {
+    fn new(request: &'a WaitRequest) -> Selection<'a> {
+        Selection {
+            // An empty list means "all workers".
+            names: request.names.as_deref().filter(|n| !n.is_empty()),
+            objective: (!request.objective.trim().is_empty())
+                .then(|| crate::objective::slug(&request.objective)),
+            parent: request.parent.as_deref(),
+            already_finished: Vec::new(),
+        }
+    }
+
+    fn is_scoped(&self) -> bool {
+        self.objective.is_some() || self.parent.is_some()
+    }
+
+    fn label(&self) -> String {
+        scope_label(self.objective.as_deref(), self.parent)
+    }
+
+    fn in_scope(&self, w: &Worker) -> bool {
+        self.objective
+            .as_ref()
+            .is_none_or(|slug| *w.objective == **slug)
+            && self.parent.is_none_or(|parent| &*w.parent == parent)
+            && self
+                .names
+                .is_none_or(|n| n.iter().any(|name| name.as_str() == &*w.name))
+    }
+
+    fn contains(&self, w: &Worker) -> bool {
+        self.in_scope(w)
+            && !self
+                .already_finished
+                .iter()
+                .any(|done| done.name == w.name && done.same_incarnation(w))
+    }
+
+    fn watched<'w>(&self, workers: &'w [Worker]) -> Vec<&'w Worker> {
+        workers.iter().filter(|w| self.contains(w)).collect()
+    }
+
+    fn names_missing_from(&self, workers: &[Worker]) -> Vec<String> {
+        self.names
+            .into_iter()
+            .flatten()
+            .filter(|name| !workers.iter().any(|w| &*w.name == name.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Stop watching the workers that are finished already. The outcome is for
+    /// a scope in which nothing else is left.
+    fn leave_out_finished(
+        &mut self,
+        root: &Path,
+        cfg: Option<&crate::config::Config>,
+    ) -> Result<Option<WaitOutcome>, String> {
+        let mut workers = crate::registry::list(root)?;
+        refresh_statuses_once(root, cfg, &mut workers, true);
+        let all_known = self.names_missing_from(&workers).is_empty();
+        workers.retain(|w| self.in_scope(w));
+        let watched = workers.len();
+        workers.retain(|w| is_finished_status(&w.status));
+        if all_known && watched > 0 && workers.len() == watched {
+            return Ok(Some(WaitOutcome {
+                report: format!(
+                    "nothing left to wait for: every selected worker is already finished: {}",
+                    status_list(&workers)
+                ),
+                timed_out: false,
+                disappeared: Vec::new(),
+            }));
+        }
+        self.already_finished = workers;
+        Ok(None)
+    }
+}
+
+/// Which selected workers were seen, and since when one is absent.
+///
+/// Present names record their first incarnation (a respawned
+/// replacement keeps the original in `first_seen`, so it
+/// still reads as disappeared at the end even if the new
+/// incarnation finishes). Absent names start a grace clock:
+/// approve/restore rewrite a record under the same
+/// incarnation (token preserved), so a name that reappears
+/// inside the grace clears its clock and is not a
+/// disappearance -- a restart mints a new token, so its name
+/// reappears but the first incarnation still reads as gone at
+/// the end -- while one still absent when its grace runs
+/// out (or at the deadline) is reported as disappeared.
+struct Presence {
+    /// Name -> `incarnation_key()` (session + created + token).
+    first_seen: HashMap<String, Incarnation>,
+    missing_since: HashMap<String, Instant>,
+    /// Names whose session was gone on the last tick.
+    exited: HashSet<String>,
+    /// Whether that tick was the first to see one of them gone. `kill --forget`
+    /// closes a session before it removes the record, so a tick in between
+    /// reads `exited`: only a second one tells it from a harness that died.
+    new_exit: bool,
+}
+
+type Incarnation = (Box<str>, u64, Box<str>);
+
+fn incarnations(watched: &[&Worker]) -> HashMap<String, Incarnation> {
+    watched
+        .iter()
+        .map(|w| (w.name.to_string(), w.incarnation_key()))
+        .collect()
+}
+
+impl Presence {
+    fn new(watched: &[&Worker]) -> Presence {
+        Presence {
+            first_seen: incarnations(watched),
+            missing_since: HashMap::new(),
+            exited: HashSet::new(),
+            new_exit: false,
+        }
+    }
+
+    fn observe(&mut self, watched: &[&Worker]) {
+        let current = incarnations(watched);
+        for (name, incarnation) in &current {
+            self.first_seen
+                .entry(name.clone())
+                .or_insert_with(|| incarnation.clone());
+        }
+        self.missing_since
+            .retain(|name, _| !current.contains_key(name));
+        for name in self.first_seen.keys() {
+            if !current.contains_key(name) {
+                self.missing_since
+                    .entry(name.clone())
+                    .or_insert_with(Instant::now);
+            }
+        }
+        let exited: HashSet<String> = watched
+            .iter()
+            .filter(|w| &*w.status == "exited")
+            .map(|w| w.name.to_string())
+            .collect();
+        self.new_exit = !exited.is_subset(&self.exited);
+        self.exited = exited;
+    }
+
+    /// An absence still inside its grace cannot end the wait on
+    /// its own: the worker may be mid-relaunch (approve and
+    /// restore rewrite the record under the same incarnation).
+    /// The deadline still ends it, grace or not.
+    fn in_grace(&self) -> bool {
+        self.missing_since
+            .values()
+            .any(|since| since.elapsed() < UNKNOWN_NAME_GRACE)
+    }
+
+    /// Who disappeared, judged at the end: a seen name that
+    /// is absent now, or present under a different
+    /// incarnation than the one first seen. Sorted so the
+    /// report does not depend on map iteration order.
+    fn disappeared(&self, watched: &[&Worker]) -> Vec<String> {
+        let current = incarnations(watched);
+        let mut gone: Vec<String> = self
+            .first_seen
+            .iter()
+            .filter(|(name, first)| current.get(name.as_str()).is_none_or(|now| now != *first))
+            .map(|(name, _)| name.clone())
+            .collect();
+        gone.sort();
+        gone
+    }
+}
+
+/// A socket the status pass could not reach is a transport failure, not
+/// an empty world: `refresh_statuses_checking` leaves an unreachable socket
+/// out of `panes`, so a selected worker on it must fail the wait rather
+/// than read as finished. Workers whose classification needs no pane
+/// are exempt (LC-05): a `pending` worker has no session yet - its
+/// socket may have no tmux server at all - and a finished
+/// (record-terminal) worker is finished by its record, not by a
+/// pane snapshot.
+fn ensure_sockets_listed(watched: &[&Worker], panes: &PaneSnapshot) -> Result<(), String> {
+    for w in watched {
+        if &*w.status == "pending" || is_finished_status(&w.status) {
+            continue;
+        }
+        let socket = tmux_for(w).socket;
+        if !panes.contains_key(&socket) {
+            return Err(format!(
+                "cannot list tmux panes on socket `{}`: tmux unavailable",
+                display_safe(&socket, false)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The watched workers that still have work to do.
+fn still_pending<'w>(watched: &[&'w Worker], panes: &PaneSnapshot) -> Vec<&'w Worker> {
+    // This set is keyed by session, not by pane id: a worker's
+    // record does not carry a pane id, so "some live pane on this
+    // session" is the liveness the wait rules judge — the id keying
+    // inside the snapshot only stops two incarnations of one session
+    // from aliasing into a single stale entry.
+    let mut alive: HashSet<(String, String)> = HashSet::new();
+    for (socket, by_session) in panes {
+        for ((session, _pane_id), pane) in by_session {
+            if pane.alive {
+                alive.insert((socket.clone(), session.clone()));
+            }
+        }
+    }
+    watched
+        .iter()
+        .copied()
+        .filter(|w| {
+            if is_finished_status(&w.status) {
+                return false;
+            }
+            // LC-05: a pending worker has no session yet, so the
+            // pane-alive test below excluded it - `wait` then reported
+            // "finished: none. pending: none" for a worker still
+            // awaiting approval. It is pending work until
+            // approve/deny/sweep moves it, never finished.
+            if &*w.status == "pending" || w.is_starting() {
+                return true;
+            }
+            // A pane whose tail names a cause will not recover on its own.
+            // Counting it as pending is what made `wait` block for the
+            // whole timeout on a wedged harness.
+            if is_wedged(w) {
+                return false;
+            }
+            alive.contains(&(tmux_for(w).socket, w.session.to_string()))
+        })
+        .collect()
+}
+
+/// The idle rule: a quiet period that begins when `wait` begins, so a pane
+/// already quiet before the call is held for the whole window instead of
+/// settling on the first tick.
+struct IdleRule {
+    started: Instant,
+    /// Worker name -> hash of its last sampled text, and since when it stands.
+    last_hash: HashMap<String, (u64, Instant)>,
+}
+
+impl IdleRule {
+    /// The names among `pending` whose pane has been quiet long enough.
+    fn settled<'w>(&mut self, pending: &[&'w Worker], now: Instant) -> HashSet<&'w str> {
+        // The free activity stamp (`set_health` derives it from the
+        // `#{window_activity}` column the status pass already reads,
+        // so a quiet pane costs no fork) answers "how long has this
+        // pane been quiet?" in whole seconds. Compare that age with
+        // how long the wait has been running: an age at least as old
+        // as the wait is quiet that began before the call, which only
+        // the wait's own clock can end; a younger age is quiet that
+        // began inside the window and settles on its own age.
+        let waited = now.saturating_duration_since(self.started).as_secs();
+        pending
+            .iter()
+            // A pending worker has no pane to settle: it awaits a human
+            // decision, not a quiet period. Skipping it here keeps the
+            // idle rule from ending the wait over an undecided request.
+            .filter(|w| &*w.status != "pending")
+            .filter(|w| stamp_settles(w.last_output_secs, waited) || self.text_settles(w, now))
+            .map(|w| &*w.name)
+            .collect()
+    }
+
+    /// Fallback for a pane whose stamp is unusable - a backend that
+    /// reports no activity, or a TUI that keeps repainting, which
+    /// bumps the stamp without the answer changing: the text hash,
+    /// sampled every `IDLE_SAMPLE` instead of every tick. A failed
+    /// capture is unknown output, not a stable empty pane. The
+    /// first sample only starts the quiet window here.
+    fn text_settles(&mut self, w: &Worker, now: Instant) -> bool {
+        let last = self.last_hash.get(&*w.name).copied();
+        if last.is_some_and(|(_, at)| now.duration_since(at) < IDLE_SAMPLE) {
+            return false;
+        }
+        let Ok(text) = tmux_for(w).capture(&w.session, 40) else {
+            return false;
+        };
+        let hash = crate::util::fnv1a(&crate::util::sanitize_terminal_text(&text));
+        match last {
+            Some((h, since)) if h == hash => {
+                now.duration_since(since) >= Duration::from_secs(IDLE_SETTLE_SECS)
+            }
+            // A sample that changes the text is output, so the quiet
+            // window restarts from it, whichever rule is watching.
+            _ => {
+                self.last_hash.insert(w.name.to_string(), (hash, now));
+                false
+            }
+        }
+    }
+}
+
+/// How long to sleep between two ticks. Most ticks find nothing new, and each
+/// one is a full registry pass plus a `tmux list-panes` fork. The delay grows
+/// while the answer stands still and snaps back to the fast figure the moment
+/// it moves.
+#[derive(Default)]
+struct Backoff {
+    last_digest: u64,
+    idle_ticks: u32,
+}
+
+impl Backoff {
+    fn observe(&mut self, digest: u64) {
+        if digest == self.last_digest {
+            self.idle_ticks = self.idle_ticks.saturating_add(1);
+        } else {
+            self.last_digest = digest;
+            self.idle_ticks = 0;
+        }
+    }
+
+    /// 400 ms while the answer is moving, then 1 s and 2 s once it stands
+    /// still: a tick that changes nothing costs a registry pass and a tmux
+    /// fork, and a settled wait is exactly when that buys nothing.
+    fn delay(&self) -> Duration {
+        Duration::from_millis(match self.idle_ticks {
             0..=1 => 400,
             2..=4 => 1000,
             _ => 2000,
-        }));
+        })
     }
+}
+
+/// The report's fixed clauses. `pending_approval` sits after `errors` so the
+/// long-standing "finished: ... pending: ... errors: ..." prefix stays intact.
+fn status_report(watched: &[&Worker], pending: &[&Worker], settled: &HashSet<&str>) -> String {
+    let clause = |entries: Vec<String>| {
+        if entries.is_empty() {
+            "none".to_string()
+        } else {
+            entries.join(", ")
+        }
+    };
+    // The idle rule only ends the wait early; it is not a completion
+    // report. Never put a worker whose status is still running in
+    // `finished`: a false join invites the caller to launch the next
+    // wave over live workers. Idle workers stay in `pending`, with the
+    // "(idle)" note in `statuses` explaining the early return.
+    let finished = watched
+        .iter()
+        .filter(|w| is_finished_status(&w.status))
+        .map(|w| w.name.to_string())
+        .collect();
+    let still_pending = pending.iter().map(|w| w.name.to_string()).collect();
+    // An errored pane is reported with its reason and never as
+    // finished: the harness is still running, and a false join is what
+    // this clause exists to prevent.
+    let errors = watched
+        .iter()
+        .filter_map(|w| match &w.health {
+            Health::Error(reason) => Some(format!("{} ({})", w.name, reason)),
+            _ => None,
+        })
+        .collect();
+    // LC-05 dedicated section: workers still awaiting an approval
+    // decision (or its deadline). They appear in `pending` above
+    // too - they are unfinished work - but this section says *why*.
+    let pending_approval = watched
+        .iter()
+        .filter(|w| &*w.status == "pending")
+        .map(|w| w.name.to_string())
+        .collect();
+    let statuses = watched
+        .iter()
+        .map(|w| {
+            let note = if settled.contains(&*w.name) {
+                " (idle)".to_string()
+            } else {
+                health_note(w)
+            };
+            format!("{}{}={}", w.name, note, w.status_label())
+        })
+        .collect();
+    format!(
+        "finished: {}. pending: {}. errors: {}. pending_approval: {}. statuses: {}",
+        clause(finished),
+        clause(still_pending),
+        clause(errors),
+        clause(pending_approval),
+        clause(statuses)
+    )
 }
 
 /// `name=status` for each worker, as in the report's `statuses:` clause.
@@ -603,10 +646,7 @@ fn status_list(workers: &[Worker]) -> String {
 /// update. Identical digests mean the loop would do the same thing again, which
 /// is what lets the delay between ticks grow. Nothing is allocated: the fields
 /// are the `&str`/`u64` the refresh pass just produced.
-fn wait_digest(
-    workers: &[crate::registry::Worker],
-    selected: &dyn Fn(&crate::registry::Worker) -> bool,
-) -> u64 {
+fn wait_digest(watched: &[&Worker]) -> u64 {
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mix = |hash: &mut u64, bytes: &[u8]| {
@@ -614,7 +654,7 @@ fn wait_digest(
             *hash = (*hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
         }
     };
-    for worker in workers.iter().filter(|w| selected(w)) {
+    for worker in watched {
         mix(&mut hash, worker.name.as_bytes());
         mix(&mut hash, worker.status_label().as_bytes());
         mix(&mut hash, worker.health.as_str().as_bytes());
