@@ -225,148 +225,167 @@ impl KeyParser {
         }
         let b = self.buf[0];
         if b == 0x1b {
-            if self.buf.len() == 1 {
-                // A lone ESC at the end of a read (TUI-03): hold it
-                // rather than emitting `Esc` at once. The next read
-                // either completes a split sequence (`ESC` then `[A`
-                // is `Up`), proves the ESC was the key (any other byte
-                // degrades to `Esc` + that byte below), or the loop's
-                // timeout flush resolves it. Emitting at once made a
-                // split arrow read as `Esc`, `[`, `A` — in master that
-                // lone ESC was even documented as a quit.
-                if !self.held_esc {
-                    self.held_esc = true;
-                    self.esc_since = self.last_read;
-                }
-                return None;
+            return self.next_escape();
+        }
+        self.next_plain(b)
+    }
+
+    /// The buffer starts with `ESC`: the key itself, a sequence or Alt.
+    fn next_escape(&mut self) -> Option<Result<Key, ()>> {
+        if self.buf.len() == 1 {
+            // A lone ESC at the end of a read (TUI-03): hold it
+            // rather than emitting `Esc` at once. The next read
+            // either completes a split sequence (`ESC` then `[A`
+            // is `Up`), proves the ESC was the key (any other byte
+            // degrades to `Esc` + that byte below), or the loop's
+            // timeout flush resolves it. Emitting at once made a
+            // split arrow read as `Esc`, `[`, `A` — in master that
+            // lone ESC was even documented as a quit.
+            if !self.held_esc {
+                self.held_esc = true;
+                self.esc_since = self.last_read;
             }
-            // A second byte arrived: the held ESC resolves by shape.
-            // `[`/`O` continue into their branches below. Anything else is
-            // an Alt-modified key when it came with the ESC, or right behind
-            // it: a slow link splits the pair, and reading it as `Esc` then a
-            // command key would run that command. Later than that, it was a
-            // bare Esc and then a key: no hand is that fast on two keys.
-            let was_held = self.held_esc
-                && self
-                    .esc_since
-                    .zip(self.last_read)
-                    .is_none_or(|(esc, now)| now.duration_since(esc) >= ESC_TIMEOUT);
-            self.held_esc = false;
-            self.esc_since = None;
-            if is_reply_start(&self.buf) {
-                self.dropping = Some(Dropping::Reply);
-                return self.drop_sequence(Dropping::Reply);
+            return None;
+        }
+        // A second byte arrived: the held ESC resolves by shape.
+        // `[`/`O` start a CSI or SS3 sequence. Anything else is
+        // an Alt-modified key when it came with the ESC, or right behind
+        // it: a slow link splits the pair, and reading it as `Esc` then a
+        // command key would run that command. Later than that, it was a
+        // bare Esc and then a key: no hand is that fast on two keys.
+        let was_held = self.held_esc
+            && self
+                .esc_since
+                .zip(self.last_read)
+                .is_none_or(|(esc, now)| now.duration_since(esc) >= ESC_TIMEOUT);
+        self.held_esc = false;
+        self.esc_since = None;
+        if is_reply_start(&self.buf) {
+            self.dropping = Some(Dropping::Reply);
+            return self.drop_sequence(Dropping::Reply);
+        }
+        if was_held && self.buf[1] != b'[' && self.buf[1] != b'O' {
+            self.buf.remove(0);
+            return Some(Ok(Key::Esc));
+        }
+        if self.buf[1] == b'[' {
+            return self.next_csi();
+        }
+        if self.buf[1] == b'O' {
+            return self.next_ss3();
+        }
+        self.held_ss3 = false;
+        if self.buf[1] == 0x1b {
+            self.buf.remove(0);
+            // Some terminals send Alt+arrow as `ESC ESC [ A`.
+            if matches!(self.buf.get(1), Some(b'[' | b'O')) {
+                return self.next_key();
             }
-            if was_held && self.buf[1] != b'[' && self.buf[1] != b'O' {
-                self.buf.remove(0);
-                return Some(Ok(Key::Esc));
-            }
-            if self.buf[1] == b'[' {
-                // A sequence held over from the previous read: keep the guard
-                // until it completes or is abandoned. Clearing it on a
-                // parameter byte let a later user key become the "final byte"
-                // and be silently eaten.
-                let held = self.held_csi;
-                if held && self.buf.len() == 2 {
-                    // No new byte yet: keep holding for one more read.
-                    return None;
-                }
-                // Parameter and intermediate bytes (0x20..=0x3f) may repeat;
-                // the first byte in 0x40..=0x7e is the final byte.
-                let mut i = 2;
-                while i < self.buf.len() {
-                    let b = self.buf[i];
-                    if (0x40..=0x7e).contains(&b) {
-                        let key = map_csi(&self.buf[2..=i]);
-                        // A held sequence that completes to an unmapped key
-                        // was a stray introducer, not a key: drop the ESC so
-                        // the bytes — including a user's `q` — reach the
-                        // dashboard instead of being consumed as Unknown.
-                        // Nobody types `ESC[?`: a private marker makes it a
-                        // terminal's reply, split between two reads.
-                        let private = matches!(self.buf[2], b'<'..=b'?');
-                        if held && !private && matches!(key, Key::Unknown) {
-                            self.buf.remove(0);
-                            self.held_csi = false;
-                            return self.next_key();
-                        }
-                        self.buf.drain(..=i);
-                        self.held_csi = false;
-                        return Some(Ok(key));
-                    }
-                    // A byte that cannot continue a CSI sequence means the
-                    // introducer was stray (a mouse report's tail, an escape
-                    // the terminal sent while we were away). Drop what came
-                    // before that byte and re-parse from it, so a following
-                    // key still reaches the dashboard. It is not an `Esc`:
-                    // that would leave typing mode behind the user's back.
-                    if !matches!(b, b' '..=b'?') {
-                        self.buf.drain(..i);
-                        self.held_csi = false;
-                        return Some(Ok(Key::Unknown));
-                    }
-                    i += 1;
-                }
-                // No final byte yet: hold for one read so a sequence split
-                // across reads reassembles. Any later byte that completes it
-                // to something unmapped is re-parsed above, so a stray
-                // introducer can never swallow the next keystroke.
-                self.held_csi = true;
-                // A CSI with no final byte is capped at 32 bytes: a malformed
-                // stream cannot grow the buffer without bound.
-                if self.buf.len() > 32 {
-                    self.buf.clear();
-                    self.held_csi = false;
-                }
-                return None;
-            }
-            if self.buf[1] == b'O' {
-                if self.buf.len() < 3 {
-                    // Hold for one read, like the CSI guard below: a
-                    // split `ESC O` + `A` reassembles into `Up`.
-                    self.held_ss3 = true;
-                    return None;
-                }
-                let held = self.held_ss3;
-                let key = match self.buf[2] {
-                    b'A' => Key::Up,
-                    b'B' => Key::Down,
-                    b'C' => Key::Right,
-                    b'D' => Key::Left,
-                    b'H' => Key::Home,
-                    b'F' => Key::End,
-                    _ => Key::Unknown,
-                };
-                self.held_ss3 = false;
-                // A held sequence completing to nothing was a stray
-                // introducer, not a key: drop the ESC and re-parse the
-                // rest as literal bytes, so the byte that arrived in
-                // the next read (`q`) reaches the dashboard instead of
-                // being eaten as the sequence's terminator (TUI-03).
-                if held && matches!(key, Key::Unknown) {
+            return Some(Ok(Key::Esc));
+        }
+        if self.buf.len() <= utf8_len(self.buf[1]) {
+            return None;
+        }
+        self.buf.remove(0);
+        self.next_key()
+            .map(|key| key.map(|key| Key::Alt(Box::new(key))))
+    }
+
+    /// The buffer starts with `ESC[`.
+    fn next_csi(&mut self) -> Option<Result<Key, ()>> {
+        // A sequence held over from the previous read: keep the guard
+        // until it completes or is abandoned. Clearing it on a
+        // parameter byte let a later user key become the "final byte"
+        // and be silently eaten.
+        let held = self.held_csi;
+        if held && self.buf.len() == 2 {
+            // No new byte yet: keep holding for one more read.
+            return None;
+        }
+        // Parameter and intermediate bytes (0x20..=0x3f) may repeat;
+        // the first byte in 0x40..=0x7e is the final byte.
+        let mut i = 2;
+        while i < self.buf.len() {
+            let b = self.buf[i];
+            if (0x40..=0x7e).contains(&b) {
+                let key = map_csi(&self.buf[2..=i]);
+                // A held sequence that completes to an unmapped key
+                // was a stray introducer, not a key: drop the ESC so
+                // the bytes — including a user's `q` — reach the
+                // dashboard instead of being consumed as Unknown.
+                // Nobody types `ESC[?`: a private marker makes it a
+                // terminal's reply, split between two reads.
+                let private = matches!(self.buf[2], b'<'..=b'?');
+                if held && !private && matches!(key, Key::Unknown) {
                     self.buf.remove(0);
+                    self.held_csi = false;
                     return self.next_key();
                 }
-                self.buf.drain(..3);
+                self.buf.drain(..=i);
+                self.held_csi = false;
                 return Some(Ok(key));
             }
-            self.held_ss3 = false;
-            if self.buf[1] == 0x1b {
-                self.buf.remove(0);
-                // Some terminals send Alt+arrow as `ESC ESC [ A`.
-                if matches!(self.buf.get(1), Some(b'[' | b'O')) {
-                    return self.next_key();
-                }
-                return Some(Ok(Key::Esc));
+            // A byte that cannot continue a CSI sequence means the
+            // introducer was stray (a mouse report's tail, an escape
+            // the terminal sent while we were away). Drop what came
+            // before that byte and re-parse from it, so a following
+            // key still reaches the dashboard. It is not an `Esc`:
+            // that would leave typing mode behind the user's back.
+            if !matches!(b, b' '..=b'?') {
+                self.buf.drain(..i);
+                self.held_csi = false;
+                return Some(Ok(Key::Unknown));
             }
-            if self.buf.len() <= utf8_len(self.buf[1]) {
-                return None;
-            }
-            self.buf.remove(0);
-            return self
-                .next_key()
-                .map(|key| key.map(|key| Key::Alt(Box::new(key))));
+            i += 1;
         }
+        // No final byte yet: hold for one read so a sequence split
+        // across reads reassembles. Any later byte that completes it
+        // to something unmapped is re-parsed above, so a stray
+        // introducer can never swallow the next keystroke.
+        self.held_csi = true;
+        // A CSI with no final byte is capped at 32 bytes: a malformed
+        // stream cannot grow the buffer without bound.
+        if self.buf.len() > 32 {
+            self.buf.clear();
+            self.held_csi = false;
+        }
+        None
+    }
+
+    /// The buffer starts with `ESC O`.
+    fn next_ss3(&mut self) -> Option<Result<Key, ()>> {
+        if self.buf.len() < 3 {
+            // Hold for one read, like the CSI guard: a split
+            // `ESC O` + `A` reassembles into `Up`.
+            self.held_ss3 = true;
+            return None;
+        }
+        let held = self.held_ss3;
+        let key = match self.buf[2] {
+            b'A' => Key::Up,
+            b'B' => Key::Down,
+            b'C' => Key::Right,
+            b'D' => Key::Left,
+            b'H' => Key::Home,
+            b'F' => Key::End,
+            _ => Key::Unknown,
+        };
+        self.held_ss3 = false;
+        // A held sequence completing to nothing was a stray
+        // introducer, not a key: drop the ESC and re-parse the
+        // rest as literal bytes, so the byte that arrived in
+        // the next read (`q`) reaches the dashboard instead of
+        // being eaten as the sequence's terminator (TUI-03).
+        if held && matches!(key, Key::Unknown) {
+            self.buf.remove(0);
+            return self.next_key();
+        }
+        self.buf.drain(..3);
+        Some(Ok(key))
+    }
+
+    /// The buffer starts with `b`, a control byte or a character.
+    fn next_plain(&mut self, b: u8) -> Option<Result<Key, ()>> {
         if b == b'\r' || b == b'\n' {
             self.buf.remove(0);
             return Some(Ok(Key::Enter));
