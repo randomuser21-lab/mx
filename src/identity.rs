@@ -390,17 +390,20 @@ fn warn_enumeration_failed_once(reason: &str) {
 /// Whether a pane no record of this project carries is a worker's: it sits on
 /// a server mx created, its session has the project's worker prefix, or
 /// `MX_WORKER` is set in its session or in this process. Without such
-/// evidence it is the user's own tmux, which is where an orchestrator runs.
+/// evidence it is the user's own tmux, which is where an orchestrator runs. The
+/// configured `orchestrator_session` is theirs wherever it is and whatever its
+/// name, as long as no `MX_WORKER` says otherwise.
 fn is_worker_pane(root: &Path, server: &Tmux, session: &str) -> bool {
-    if crate::config::is_project_socket(&server.socket) || env_nonempty("MX_WORKER").is_some() {
+    if env_nonempty("MX_WORKER").is_some() || server.session_env_has(session, "MX_WORKER") {
         return true;
     }
-    let prefix = Config::load(root)
-        .unwrap_or_default()
-        .general
-        .session_prefix;
-    (!prefix.is_empty() && session.starts_with(&prefix))
-        || server.session_env_has(session, "MX_WORKER")
+    let general = Config::load(root).unwrap_or_default().general;
+    if general.orchestrator_session.trim() == session {
+        return false;
+    }
+    let prefix = general.session_prefix;
+    crate::config::is_project_socket(&server.socket)
+        || (!prefix.is_empty() && session.starts_with(&prefix))
 }
 
 fn caller_from_pane_ttys(root: &Path, ttys: &[String]) -> PaneLookup {
@@ -943,6 +946,14 @@ mod tests {
         };
         servers.serve("default", &format!("{TTY} mx-gone\n"));
         orphan(&servers, TTY, "the worker prefix");
+        let config = crate::util::project_config_path(servers.dir());
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "[general]\norchestrator_session = \"mx-gone\"\n").unwrap();
+        assert_eq!(servers.caller(TTY), Caller::Orchestrator);
+        std::fs::write(servers.dir().join("env-default"), "MX_WORKER=gone\n").unwrap();
+        orphan(&servers, TTY, "MX_WORKER in the configured session");
+        std::fs::remove_file(servers.dir().join("env-default")).unwrap();
+        std::fs::remove_file(&config).unwrap();
         servers.serve("default", &format!("{TTY} main\n"));
         std::fs::write(servers.dir().join("env-default"), "MX_WORKER=gone\n").unwrap();
         orphan(&servers, TTY, "MX_WORKER in the session");
