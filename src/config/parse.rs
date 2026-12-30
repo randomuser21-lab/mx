@@ -1,5 +1,5 @@
 use super::value::{parse_array, parse_bool, parse_string, unquote};
-use super::{HarnessLayer, Layer};
+use super::{HarnessLayer, Layer, Theme};
 use crate::util::display_safe;
 use std::collections::HashMap;
 use std::fs;
@@ -197,6 +197,7 @@ const GENERAL_KEYS: &[&str] = &[
     "idle_timeout_secs",
     "default_approve",
     "approve_timeout_secs",
+    "theme",
 ];
 
 const NOTIFICATIONS_KEYS: &[&str] = &["on_worker_finish"];
@@ -312,6 +313,18 @@ fn apply_value(
                         line_no,
                         "approve_timeout_secs must be a number",
                     )?);
+                }
+                "theme" => {
+                    g.theme = Some(match string(value)?.as_str() {
+                        "auto" => Theme::Auto,
+                        "dark" => Theme::Dark,
+                        "light" => Theme::Light,
+                        _ => {
+                            return Err(format!(
+                                "line {line_no}: theme must be \"auto\", \"dark\" or \"light\""
+                            ))
+                        }
+                    });
                 }
                 other => {
                     return Err(format!(

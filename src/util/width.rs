@@ -145,7 +145,9 @@ pub(crate) fn char_width(ch: char) -> usize {
     // East Asian wide/fullwidth ranges, enough for terminal layout. From
     // U+1F000 up they follow the East_Asian_Width property: the pictograph
     // blocks hold narrow symbols too (U+1F5A5, U+1F6E0), which only a VS16
-    // makes two columns wide.
+    // makes two columns wide. The symbols Unicode 16 widened (U+2630, U+268A,
+    // U+1D300, U+1D360 and their neighbours) stay narrow: tmux takes the width
+    // from libc, and glibc has the new one only since 2.41.
     if cp == 0x2b50
         || (0x2b1b..=0x2b1c).contains(&cp)
         || (0x2329..=0x232a).contains(&cp)
@@ -182,7 +184,8 @@ pub(crate) fn char_width(ch: char) -> usize {
         || cp == 0x27b0
         || cp == 0x27bf
         || (0x1100..=0x115f).contains(&cp)
-        || (0x2e80..=0xa4cf).contains(&cp)
+        || (0x2e80..=0x303e).contains(&cp)
+        || (0x3040..=0xa4cf).contains(&cp)
         || (0xa960..=0xa97c).contains(&cp)
         || (0xac00..=0xd7a3).contains(&cp)
         || (0xf900..=0xfaff).contains(&cp)
@@ -526,6 +529,7 @@ mod tests {
     fn symbols_measure_their_east_asian_width() {
         for (text, width) in [
             ("\u{2b1b}", 2),
+            ("\u{303f}", 1),
             ("\u{1f004}", 2),
             ("\u{1f19a}", 2),
             ("\u{1f7e2}", 2),

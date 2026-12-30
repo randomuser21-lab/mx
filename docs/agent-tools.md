@@ -579,12 +579,17 @@ before mx had typed it, unless a message was sent to it since.
 | Harness | On a restart |
 |---|---|
 | `claude` | resumes its own conversation (`--resume ID`); starts over when mx does not find the conversation file, when the worker was spawned by an mx that recorded no id, when your `args` already choose a conversation, or when `command` is a wrapper that is not called `claude` |
+| `pi` | resumes its own conversation, in a session folder mx gives to each one (`--session-dir`, Pi 0.30.0 or later); starts over when nothing was saved there, and in the same other cases as `claude` |
 | `omp`, `unharnessed` | resume: mx gives each worker its own session folder |
 | `freepi` | resumes the latest conversation of the folder; starts over when another free-pi worker uses the same folder |
 | `freebuff` | same, but it files conversations by folder *name*: starts over when another freebuff worker has a folder of that name |
 | `opencode` | opens the session it was given; mx cannot see whether it still exists, so the prompt also repeats the task and says that this is a restart; starts over when `command` is a wrapper that is not called `opencode` |
-| `codex`, `pi` | cannot resume: the task again |
+| `codex` | cannot resume: the task again |
 | a custom harness | resumes with its `resume_args`; without them, the task again |
+
+mx cannot name the conversation of a `freepi` or `freebuff` worker: both accept
+the id of an existing one, but choose it themselves and mx has no safe way to
+learn it.
 
 No row was tried with the real tool yet. They follow each tool's documented
 options and are tested with a fake harness.

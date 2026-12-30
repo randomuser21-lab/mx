@@ -23,11 +23,11 @@ fail-fast = false
 filter = """
 binary(commfix-w3-wait)
 | binary(dashboard-repaint)
-| test(=wait_idle_waits_a_full_quiet_period_after_it_starts)
-| test(=wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn)
-| test(=wait_unblocks_when_a_pending_worker_is_denied)
-| test(=wait_unblocks_when_a_pending_worker_is_approved_and_finishes)
-| test(=tst02_wait_on_pending_blocks_until_mid_wait_approval)
+| test(=wait::wait_idle_waits_a_full_quiet_period_after_it_starts)
+| test(=wait::wait_rejects_a_typo_quickly_and_tolerates_a_late_spawn)
+| test(=wait::wait_unblocks_when_a_pending_worker_is_denied)
+| test(=wait::wait_unblocks_when_a_pending_worker_is_approved_and_finishes)
+| test(=wait::tst02_wait_on_pending_blocks_until_mid_wait_approval)
 """
 retries = 2
 

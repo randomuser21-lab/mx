@@ -87,7 +87,7 @@ the directory; read `mod.rs` first, then the submodule the task names.
 | `src/vocabulary/help.rs` | 2200 | the static help pages and the one `page_for` resolver; they answer before config loads, alongside the table in `vocabulary::surface` — the two form one level that `config`, `harness` and `commands` all read | adding a command's `--help`, or fixing what an option list promises |
 | `src/skill.rs` | 52 | the orchestrator playbook and checklist baked in with `include_str!` | changing `mx orchestrator-skill` |
 | `src/dashboard/` | 3400 | the dashboard loop (`mod.rs`), refresh thread (`refresh`), key/action bridge (`actions`), draw | changing what a tick does or how the list is refreshed |
-| `src/tui/` | 5700 | dashboard `App` state, `handle_key` (`keys`), filter/tree/state, and `tui/paint/` (compose/paint, rows, overlays) | changing keys, state, screen flow, layout or styling |
+| `src/tui/` | 5700 | dashboard `App` state, `handle_key` (`keys`), filter/tree/state, and `tui/paint/` (compose/paint, rows, overlays, palette) | changing keys, state, screen flow, layout or styling |
 | `src/term/` | 2100 | raw `/dev/tty`: ioctl size, `poll` wait, key parser, ANSI/width handling | changing terminal input and output |
 | `src/worker/` | 6800 | spawn, spawn_team, restart, restore, kill, wait, refresh, broadcast; per-pane serialised send (lock failure is an error, no lock-free fallback); **all** status transitions; launch env | changing how a worker starts, stops, resumes, reports status, or who mx thinks is calling |
 | `src/registry/` | 6900 | `Worker` record, JSON store, flock, tree order, status channels, snapshot memo | changing the record shape, listing, ordering, persistence, or self-reports |
@@ -184,6 +184,9 @@ repaint what did not change.
   and truncate on the way in. `tui::paint(&frame, prev, &mut out)` then emits
   only the rows whose text differs from the previous frame, as `\x1b[row;1H…`
   absolute moves. An idle dashboard writes zero bytes.
+- **Painters write the dark palette only.** `Palette::apply` rewrites the painted
+  bytes for a light background, or drops the colours for `NO_COLOR`. A new colour
+  needs its light counterpart in `LIGHT` (`tui/paint/palette.rs`).
 - **Every row is exactly `width`.** A row shorter than the frame leaves the
   previous frame's tail visible, and a row wider than it wraps, so the next
   row's cursor move lands on the wrapped remnant and the screen fills with
@@ -391,9 +394,9 @@ unread counter is the other part of a refresh that grows with the registry: two
   in sync, so adding/removing a harness is one file plus one `BUILTINS` line.
   The argv order is fixed: harness command, its `args`, the `model_args` (only
   when `--model` is given), the driver's spawn-plan args (`--profile` and
-  `--add-dir` for Codex, `--session-dir` for OMP and Unharnessed, the
-  conversation id for Claude Code and OpenCode when `command` is that program and
-  not a wrapper), the `brief_args`, then the
+  `--add-dir` for Codex, `--session-dir` for OMP, Unharnessed and Pi, the
+  conversation id for Claude Code and OpenCode; for these two and Pi only when
+  `command` is that program and not a wrapper), the `brief_args`, then the
   prompt — or, on a resume, `resume_args` in the prompt's place (a harness
   without them resumes through its driver's `saved_conversation`).
   `kill --forget` removes the conversation directory a driver reports through
@@ -496,7 +499,8 @@ is the serial fallback). It needs `sh` on PATH, but no tmux and no
 real harness.
 
 - Unit tests live beside the code (`#[cfg(test)]` in the module).
-- `tests/` (one crate per file, shared `tests/common/mod.rs`) prepends a fake
+- `tests/` (one crate per file, `tests/lifecycle/` being one crate with a module
+  per subject, shared `tests/common/mod.rs`) prepends a fake
   `tmux` script to PATH and asserts on the argv it logged. That log is the
   contract for spawn/restart/kill/send, installs and JSON output. The fake's state is per tmux socket, not one shared file:
   each `-L` socket gets its own session state file (seeded from the fixture on

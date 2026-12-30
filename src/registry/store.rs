@@ -164,6 +164,28 @@ pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
     Ok(())
 }
 
+/// Record new workers together: all of them or none, with one append to the
+/// event log. The caller holds [`lock`] since it checked their names.
+pub(crate) fn save_new(root: &Path, workers: &[&Worker]) -> Result<(), String> {
+    let _lock = lock(root)?;
+    for (written, worker) in workers.iter().enumerate() {
+        let Err(mut error) = write_record(root, worker) else {
+            continue;
+        };
+        for undo in &workers[..written] {
+            if let Err(e) = remove_if_identity(root, undo) {
+                error = format!(
+                    "{error}; the record of `{}` was left behind: {e}",
+                    display_safe(&undo.name, false)
+                );
+            }
+        }
+        return Err(error);
+    }
+    super::events::record_spawned(root, workers);
+    Ok(())
+}
+
 /// Write the record and nothing else. Returns the one it replaced.
 fn write_record(root: &Path, worker: &Worker) -> Result<Option<Worker>, String> {
     // This lock covers the write only, not the read-modify-write around it:
@@ -408,7 +430,23 @@ pub(crate) fn remove(root: &Path, name: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_stem, is_derived_stem};
+    use super::{file_stem, is_derived_stem, list, save_new, workers_dir};
+
+    #[test]
+    fn a_group_that_cannot_be_recorded_leaves_no_record() {
+        let root = crate::util::TempRoot::new("save-new");
+        let [a, b, c] = ["a", "b", "c"].map(|name| super::super::sample(name, 1));
+        // A record cannot replace a directory.
+        let blocked = workers_dir(&root).join(format!("{}.json", file_stem("c")));
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(save_new(&root, &[&a, &b, &c]).is_err());
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(list(&root).unwrap().is_empty());
+        let seq = || super::super::events::end_of_log(&root).seq;
+        assert_eq!(seq(), 0);
+        save_new(&root, &[&a, &b, &c]).unwrap();
+        assert_eq!((list(&root).unwrap().len(), seq()), (3, 3));
+    }
 
     #[test]
     fn only_a_derived_file_name_vouches_for_its_record() {

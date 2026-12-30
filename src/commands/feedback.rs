@@ -42,160 +42,9 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
         );
     }
     match sub {
-        "report" | "submit" => {
-            let mut feedback: Option<String> = None;
-            let mut context = String::new();
-            let mut from_stdin = false;
-            let mut cursor = ArgCursor::new(tail);
-            while let Some(arg) = cursor.next() {
-                match arg {
-                    "--feedback" | "--message" => {
-                        feedback = Some(
-                            cursor
-                                .flag_value("mx feedback report --feedback needs text")?
-                                .clone(),
-                        );
-                    }
-                    "--context" => {
-                        context.clone_from(
-                            cursor.flag_value("mx feedback report --context needs text")?,
-                        );
-                    }
-                    "--stdin" => {
-                        from_stdin = true;
-                    }
-                    other => {
-                        return Err(unknown_option(
-                            "feedback report",
-                            other,
-                            "mx feedback report --feedback TEXT [--context TEXT] [--stdin]",
-                        ));
-                    }
-                }
-            }
-            // CLI-05: --stdin used to overwrite --feedback in silence.
-            // Two answers to "where is the text" is an explicit error,
-            // raised before stdin is consumed.
-            if from_stdin && feedback.is_some() {
-                return Err(
-                    "mx feedback report --stdin and --feedback are exclusive: pass the text with only one of them"
-                        .to_string(),
-                );
-            }
-            if from_stdin {
-                let mut text = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-                    .map_err(|e| format!("cannot read feedback from stdin: {e}"))?;
-                feedback = Some(text);
-            }
-            let feedback = feedback.ok_or(
-                "mx feedback report needs --feedback TEXT (or --stdin); see `mx feedback --help`",
-            )?;
-            if feedback.trim().is_empty() {
-                return Err("feedback must not be empty".to_string());
-            }
-            let file = crate::feedback::path();
-            let entry = crate::feedback::new(root, &feedback, &context);
-            crate::feedback::append(&file, &entry)?;
-            println!(
-                "Feedback saved to {}. Thanks — it is kept on this machine, not in the project.",
-                util::display_safe(&file.display().to_string(), false)
-            );
-            Ok(0)
-        }
-        "list" | "ls" => {
-            let mut json = false;
-            let mut limit: Option<usize> = None;
-            // The box is machine-wide and every entry records the project it
-            // was filed from, but nothing could select on it: cleaning up the
-            // reports of one project meant reading the JSON by hand.
-            let mut project: Option<String> = None;
-            let mut cursor = ArgCursor::new(tail);
-            while let Some(arg) = cursor.next() {
-                match arg {
-                    "--json" => {
-                        json = true;
-                    }
-                    "--limit" => {
-                        let value = cursor.flag_value("mx feedback list --limit needs a number")?;
-                        let parsed: usize = value.parse().map_err(|_| {
-                            format!(
-                                "invalid --limit `{}`; expected a positive integer",
-                                util::display_safe(value, false)
-                            )
-                        })?;
-                        // CLI-05: 0 parses fine but is not positive.
-                        if parsed == 0 {
-                            return Err(format!(
-                                "invalid --limit `{}`; expected a positive integer",
-                                util::display_safe(value, false)
-                            ));
-                        }
-                        limit = Some(parsed);
-                    }
-                    // Not `--root`: that is a global option (the project root), stripped
-                    // before dispatch, so a filter with that name never ran.
-                    "--project" => {
-                        let value =
-                            cursor.flag_value("mx feedback list --project needs a directory")?;
-                        project = Some(value.clone());
-                    }
-                    other => {
-                        return Err(unknown_option(
-                            "feedback list",
-                            other,
-                            "mx feedback list [--json] [--limit N] [--project DIR]",
-                        ));
-                    }
-                }
-            }
-            let mut entries = crate::feedback::read(&crate::feedback::path());
-            if let Some(root) = project.as_deref() {
-                entries.retain(|entry| entry_root_matches(&entry.root, root));
-            }
-            if let Some(limit) = limit {
-                if entries.len() > limit {
-                    let from = entries.len() - limit;
-                    entries.drain(..from);
-                }
-            }
-            if json {
-                let stdout = std::io::stdout();
-                let mut out = std::io::BufWriter::new(stdout.lock());
-                write_json_array(&mut out, &entries, |w, entry| {
-                    write!(w, "{}", entry.to_json_line())
-                })
-                .map_err(|e| e.to_string())?;
-                writeln!(out).map_err(|e| e.to_string())?;
-                out.flush().map_err(|e| e.to_string())?;
-            } else if entries.is_empty() {
-                println!(
-                    "No feedback yet. Agents can report with\n`mx feedback report --feedback TEXT --context TEXT`."
-                );
-            } else {
-                for entry in &entries {
-                    print!("{}", entry.display());
-                    println!();
-                }
-            }
-            Ok(0)
-        }
-        "path" => {
-            // Strict tail: `path` takes no argument, so an extra token is a
-            // typo to name rather than something to swallow while the command
-            // prints the path as if the invocation had been clean.
-            if let Some(extra) = tail.first() {
-                return Err(format!(
-                    "unexpected argument `{}`\n\n  usage: mx feedback path",
-                    util::display_safe(extra, false)
-                ));
-            }
-            println!(
-                "{}",
-                util::display_safe(&crate::feedback::path().display().to_string(), false)
-            );
-            Ok(0)
-        }
+        "report" | "submit" => report(root, tail),
+        "list" | "ls" => list(tail),
+        "path" => path(tail),
         "prune" => cmd_feedback_prune(tail),
         other => Err(format!(
             "unknown feedback subcommand `{}`{}\n\n  mx feedback report|list|prune|path",
@@ -203,6 +52,159 @@ pub(crate) fn cmd_feedback(root: &Path, args: &[String]) -> Result<i32, String> 
             crate::commands::subcommand_suggestion("feedback", other)
         )),
     }
+}
+
+fn report(root: &Path, args: &[String]) -> Result<i32, String> {
+    let mut feedback: Option<String> = None;
+    let mut context = String::new();
+    let mut from_stdin = false;
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
+            "--feedback" | "--message" => {
+                feedback = Some(
+                    cursor
+                        .flag_value("mx feedback report --feedback needs text")?
+                        .clone(),
+                );
+            }
+            "--context" => {
+                context.clone_from(cursor.flag_value("mx feedback report --context needs text")?);
+            }
+            "--stdin" => {
+                from_stdin = true;
+            }
+            other => {
+                return Err(unknown_option(
+                    "feedback report",
+                    other,
+                    "mx feedback report --feedback TEXT [--context TEXT] [--stdin]",
+                ));
+            }
+        }
+    }
+    // CLI-05: --stdin used to overwrite --feedback in silence.
+    // Two answers to "where is the text" is an explicit error,
+    // raised before stdin is consumed.
+    if from_stdin && feedback.is_some() {
+        return Err(
+            "mx feedback report --stdin and --feedback are exclusive: pass the text with only one of them"
+                .to_string(),
+        );
+    }
+    if from_stdin {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .map_err(|e| format!("cannot read feedback from stdin: {e}"))?;
+        feedback = Some(text);
+    }
+    let feedback = feedback
+        .ok_or("mx feedback report needs --feedback TEXT (or --stdin); see `mx feedback --help`")?;
+    if feedback.trim().is_empty() {
+        return Err("feedback must not be empty".to_string());
+    }
+    let file = crate::feedback::path();
+    let entry = crate::feedback::new(root, &feedback, &context);
+    crate::feedback::append(&file, &entry)?;
+    println!(
+        "Feedback saved to {}. Thanks — it is kept on this machine, not in the project.",
+        util::display_safe(&file.display().to_string(), false)
+    );
+    Ok(0)
+}
+
+fn list(args: &[String]) -> Result<i32, String> {
+    let mut json = false;
+    let mut limit: Option<usize> = None;
+    // The box is machine-wide and every entry records the project it
+    // was filed from, but nothing could select on it: cleaning up the
+    // reports of one project meant reading the JSON by hand.
+    let mut project: Option<String> = None;
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next() {
+        match arg {
+            "--json" => {
+                json = true;
+            }
+            "--limit" => {
+                let value = cursor.flag_value("mx feedback list --limit needs a number")?;
+                let parsed: usize = value.parse().map_err(|_| {
+                    format!(
+                        "invalid --limit `{}`; expected a positive integer",
+                        util::display_safe(value, false)
+                    )
+                })?;
+                // CLI-05: 0 parses fine but is not positive.
+                if parsed == 0 {
+                    return Err(format!(
+                        "invalid --limit `{}`; expected a positive integer",
+                        util::display_safe(value, false)
+                    ));
+                }
+                limit = Some(parsed);
+            }
+            // Not `--root`: that is a global option (the project root), stripped
+            // before dispatch, so a filter with that name never ran.
+            "--project" => {
+                let value = cursor.flag_value("mx feedback list --project needs a directory")?;
+                project = Some(value.clone());
+            }
+            other => {
+                return Err(unknown_option(
+                    "feedback list",
+                    other,
+                    "mx feedback list [--json] [--limit N] [--project DIR]",
+                ));
+            }
+        }
+    }
+    let mut entries = crate::feedback::read(&crate::feedback::path());
+    if let Some(root) = project.as_deref() {
+        entries.retain(|entry| entry_root_matches(&entry.root, root));
+    }
+    if let Some(limit) = limit {
+        if entries.len() > limit {
+            let from = entries.len() - limit;
+            entries.drain(..from);
+        }
+    }
+    if json {
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        write_json_array(&mut out, &entries, |w, entry| {
+            write!(w, "{}", entry.to_json_line())
+        })
+        .map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+    } else if entries.is_empty() {
+        println!(
+            "No feedback yet. Agents can report with\n`mx feedback report --feedback TEXT --context TEXT`."
+        );
+    } else {
+        for entry in &entries {
+            print!("{}", entry.display());
+            println!();
+        }
+    }
+    Ok(0)
+}
+
+fn path(args: &[String]) -> Result<i32, String> {
+    // Strict tail: `path` takes no argument, so an extra token is a
+    // typo to name rather than something to swallow while the command
+    // prints the path as if the invocation had been clean.
+    if let Some(extra) = args.first() {
+        return Err(format!(
+            "unexpected argument `{}`\n\n  usage: mx feedback path",
+            util::display_safe(extra, false)
+        ));
+    }
+    println!(
+        "{}",
+        util::display_safe(&crate::feedback::path().display().to_string(), false)
+    );
+    Ok(0)
 }
 
 /// Two project roots name the same project when they resolve to the same

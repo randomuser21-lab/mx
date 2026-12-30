@@ -47,6 +47,7 @@ pub(crate) fn run_tui(root: &Path, cfg: &Config, tmux: &Tmux) -> Result<i32, Str
     // launch never parks key handling or drawing.
     let mut jobs = ActionJobs::new();
     let mut tick = LoopState::new(now_secs());
+    tick.palette = tui::Palette::from_env(app.cfg.general.theme);
     // The body is a closure only so `?` still returns the loop's error to the
     // teardown below instead of skipping it.
     let root = root.to_path_buf();
@@ -186,8 +187,7 @@ struct LoopState {
     /// Compose buffer reused across frames so the paint path does not
     /// reallocate every tick. Cleared before each paint.
     out: String,
-    /// `NO_COLOR` is set to something: draw without the palette.
-    no_color: bool,
+    palette: tui::Palette,
 }
 
 impl LoopState {
@@ -209,7 +209,7 @@ impl LoopState {
             idle_passes: 0,
             held_pass: 0,
             out: String::with_capacity(256),
-            no_color: std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
+            palette: tui::Palette::Dark,
         }
     }
 

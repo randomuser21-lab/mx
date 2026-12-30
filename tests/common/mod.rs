@@ -4,8 +4,8 @@
 #![expect(dead_code)]
 
 // Shared harness for the mx integration tests, moved verbatim out of the old
-// tests/integration.rs. Each tests/*.rs is its own crate, so every helper is
-// `pub` and imported per file with `use common::*;`.
+// tests/integration.rs. Each tests/*.rs, and tests/lifecycle/, is its own
+// crate, so every helper is `pub` and imported per file with `use common::*;`.
 use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

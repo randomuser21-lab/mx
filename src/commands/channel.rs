@@ -122,18 +122,15 @@ impl Channel {
     }
 }
 
-/// Shared body of `mx worker inbox` and `mx worker messages`: read a JSONL
-/// channel a worker writes, advancing the reading caller's own persisted
-/// cursor. Delivery is at-least-once, never exactly-once: the reader key is
-/// `ReaderKey::resolved` over the already-resolved `inbox_caller`, so two
-/// parents reading the same worker advance independently, and a pending
-/// read is committed only after its lines have been printed and flushed --
-/// a crash between delivery and commit replays those lines on the next
-/// read by the same reader. Pull-only and read-only: the channel itself
-/// is never modified. `channel` selects the outbox or the message log;
-/// every label in the output derives from it.
-fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, String> {
-    let label = channel.label();
+struct ChannelArgs {
+    name: Option<String>,
+    all: bool,
+    json: bool,
+    since: Option<inbox::Cursor>,
+    reset: bool,
+}
+
+fn parse_channel_args(label: &str, args: &[String]) -> Result<ChannelArgs, String> {
     let mut name: Option<String> = None;
     let mut all = false;
     let mut json = false;
@@ -174,6 +171,34 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
             }
         }
     }
+    Ok(ChannelArgs {
+        name,
+        all,
+        json,
+        since,
+        reset,
+    })
+}
+
+/// Shared body of `mx worker inbox` and `mx worker messages`: read a JSONL
+/// channel a worker writes, advancing the reading caller's own persisted
+/// cursor. Delivery is at-least-once, never exactly-once: the reader key is
+/// `ReaderKey::resolved` over the already-resolved `inbox_caller`, so two
+/// parents reading the same worker advance independently, and a pending
+/// read is committed only after its lines have been printed and flushed --
+/// a crash between delivery and commit replays those lines on the next
+/// read by the same reader. Pull-only and read-only: the channel itself
+/// is never modified. `channel` selects the outbox or the message log;
+/// every label in the output derives from it.
+fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, String> {
+    let label = channel.label();
+    let ChannelArgs {
+        name,
+        all,
+        json,
+        since,
+        reset,
+    } = parse_channel_args(label, args)?;
     let caller = inbox_caller(root);
     // A worker's pane without a record here has no name, so it has no cursor of
     // its own: moving the default one would hide the lines from the
@@ -218,96 +243,15 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
     let reader = inbox::ReaderKey::resolved(caller.as_deref());
     let scope = readable_workers_from(&workers, caller.as_deref().unwrap_or_default());
     if all {
-        // Drain and print one worker at a time: the whole `--all` report used
-        // to be accumulated in memory before a single byte was written, so a
-        // project with many workers held every channel at once.
-        let stdout = std::io::stdout();
-        let mut out = std::io::BufWriter::new(stdout.lock());
-        if json {
-            write!(out, "{{\"workers\":{{").map_err(|e| e.to_string())?;
-        }
-        let mut first = true;
-        let mut unread = 0;
-        for worker in &workers {
-            // Out of scope first: a worker whose channel this caller may not
-            // read is not even stat'ed, let alone drained.
-            if scope
-                .as_ref()
-                .is_some_and(|allowed| !allowed.contains(&*worker.name))
-            {
-                continue;
-            }
-            // Only workers that actually have a channel appear in the dict.
-            if !channel.has(root, worker) {
-                continue;
-            }
-            let read = channel.read_pending(root, worker, &options, &reader);
-            if json {
-                if !first {
-                    write!(out, ",").map_err(|e| e.to_string())?;
-                }
-                first = false;
-            }
-            // The cursors of the workers before this one are saved already, so
-            // stopping here would lose their lines in a report cut short.
-            let mut pending = match read {
-                Ok(pending) => pending,
-                Err(e) => {
-                    unread += 1;
-                    let e = util::display_safe(&e, false);
-                    let name = util::display_safe(&worker.name, false);
-                    log::error(label, &format!("cannot read `{name}`: {e}"));
-                    if json {
-                        write!(
-                            out,
-                            "{}:{{\"cursor\":null,\"lines\":[],\"skipped\":0,\"error\":{}}}",
-                            registry::json_string(&worker.name),
-                            registry::json_string(&e)
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                    continue;
-                }
-            };
-            for warning in &pending.outcome.warnings {
-                log::warning(label, warning);
-            }
-            if json {
-                write!(
-                    out,
-                    "{}:{{\"cursor\":{},\"lines\":{},\"skipped\":{}}}",
-                    registry::json_string(&worker.name),
-                    pending
-                        .outcome
-                        .cursor
-                        .as_ref()
-                        .map_or_else(|| "null".to_string(), |c| registry::json_string(c)),
-                    pending.outcome.lines_json(),
-                    pending.outcome.skipped
-                )
-                .map_err(|e| e.to_string())?;
-            } else {
-                print_inbox_lines(&worker.name, &pending.outcome, &mut out)?;
-            }
-            // Delivery before acknowledgement, streaming or not: this
-            // worker's bytes are flushed out of the buffered writer
-            // before its cursor is committed. A failed write or flush
-            // propagates above and leaves the pending read uncommitted,
-            // so the lines replay for this reader on the next read
-            // (at-least-once, never exactly-once).
-            out.flush().map_err(|e| e.to_string())?;
-            commit_after_delivery(&mut pending, label);
-        }
-        if json {
-            writeln!(out, "}}}}").map_err(|e| e.to_string())?;
-        }
-        out.flush().map_err(|e| e.to_string())?;
-        if unread > 0 {
-            return Err(format!(
-                "the {label} of {unread} worker(s) could not be read"
-            ));
-        }
-        return Ok(0);
+        return read_all(
+            channel,
+            root,
+            &workers,
+            scope.as_ref(),
+            &options,
+            &reader,
+            json,
+        );
     }
     let name = match name {
         Some(name) => name,
@@ -330,7 +274,119 @@ fn cmd_channel(channel: Channel, root: &Path, args: &[String]) -> Result<i32, St
             return Err(outside_channel_scope(&worker.name, allowed));
         }
     }
-    let mut pending = channel.read_pending(root, worker, &options, &reader)?;
+    read_one(channel, root, worker, &options, &reader, json)
+}
+
+/// `--all`: every channel the caller may read, one report.
+fn read_all(
+    channel: Channel,
+    root: &Path,
+    workers: &[Worker],
+    scope: Option<&HashSet<String>>,
+    options: &inbox::Options,
+    reader: &inbox::ReaderKey,
+    json: bool,
+) -> Result<i32, String> {
+    let label = channel.label();
+    // Drain and print one worker at a time: the whole `--all` report used
+    // to be accumulated in memory before a single byte was written, so a
+    // project with many workers held every channel at once.
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    if json {
+        write!(out, "{{\"workers\":{{").map_err(|e| e.to_string())?;
+    }
+    let mut first = true;
+    let mut unread = 0;
+    for worker in workers {
+        // Out of scope first: a worker whose channel this caller may not
+        // read is not even stat'ed, let alone drained.
+        if scope.is_some_and(|allowed| !allowed.contains(&*worker.name)) {
+            continue;
+        }
+        // Only workers that actually have a channel appear in the dict.
+        if !channel.has(root, worker) {
+            continue;
+        }
+        let read = channel.read_pending(root, worker, options, reader);
+        if json {
+            if !first {
+                write!(out, ",").map_err(|e| e.to_string())?;
+            }
+            first = false;
+        }
+        // The cursors of the workers before this one are saved already, so
+        // stopping here would lose their lines in a report cut short.
+        let mut pending = match read {
+            Ok(pending) => pending,
+            Err(e) => {
+                unread += 1;
+                let e = util::display_safe(&e, false);
+                let name = util::display_safe(&worker.name, false);
+                log::error(label, &format!("cannot read `{name}`: {e}"));
+                if json {
+                    write!(
+                        out,
+                        "{}:{{\"cursor\":null,\"lines\":[],\"skipped\":0,\"error\":{}}}",
+                        registry::json_string(&worker.name),
+                        registry::json_string(&e)
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                continue;
+            }
+        };
+        for warning in &pending.outcome.warnings {
+            log::warning(label, warning);
+        }
+        if json {
+            write!(
+                out,
+                "{}:{{\"cursor\":{},\"lines\":{},\"skipped\":{}}}",
+                registry::json_string(&worker.name),
+                pending
+                    .outcome
+                    .cursor
+                    .as_ref()
+                    .map_or_else(|| "null".to_string(), |c| registry::json_string(c)),
+                pending.outcome.lines_json(),
+                pending.outcome.skipped
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            print_inbox_lines(&worker.name, &pending.outcome, &mut out)?;
+        }
+        // Delivery before acknowledgement, streaming or not: this
+        // worker's bytes are flushed out of the buffered writer
+        // before its cursor is committed. A failed write or flush
+        // propagates above and leaves the pending read uncommitted,
+        // so the lines replay for this reader on the next read
+        // (at-least-once, never exactly-once).
+        out.flush().map_err(|e| e.to_string())?;
+        commit_after_delivery(&mut pending, label);
+    }
+    if json {
+        writeln!(out, "}}}}").map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    if unread > 0 {
+        return Err(format!(
+            "the {label} of {unread} worker(s) could not be read"
+        ));
+    }
+    Ok(0)
+}
+
+fn read_one(
+    channel: Channel,
+    root: &Path,
+    worker: &Worker,
+    options: &inbox::Options,
+    reader: &inbox::ReaderKey,
+    json: bool,
+) -> Result<i32, String> {
+    let label = channel.label();
+    let mut pending = channel.read_pending(root, worker, options, reader)?;
     for warning in &pending.outcome.warnings {
         log::warning(label, warning);
     }

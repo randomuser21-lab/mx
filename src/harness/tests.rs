@@ -89,7 +89,7 @@ fn every_builtin_declares_whether_a_restart_keeps_its_conversation() {
         (&codex::BUILTIN, false),
         (&freebuff::BUILTIN, true),
         (&omp::BUILTIN, true),
-        (&pi::BUILTIN, false),
+        (&pi::BUILTIN, true),
         (&freepi::BUILTIN, true),
         (&opencode::BUILTIN, true),
         (&unharnessed::BUILTIN, true),
@@ -444,6 +444,7 @@ fn every_builtin_is_fully_wired() {
         // forget path can remove, and says so through the driver.
         if std::ptr::eq(kind, &raw const omp::BUILTIN)
             || std::ptr::eq(kind, &raw const unharnessed::BUILTIN)
+            || std::ptr::eq(kind, &raw const pi::BUILTIN)
         {
             assert!(
                 kind.session_state_dir(root.path(), "mx-w").is_some(),
