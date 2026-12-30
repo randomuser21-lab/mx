@@ -242,26 +242,7 @@ pub(crate) fn read_channel_pending(
     };
     warnings.extend(load_warning);
     let stored = start;
-    // A worker writes its own channel, so a symlink there could point the
-    // report reader at any host file it can read and surface it to the parent.
-    // Only the regular file mx appends to is read.
-    if let Ok(meta) = fs::symlink_metadata(read_path) {
-        if !meta.file_type().is_file() {
-            return Err(format!(
-                "refusing to read {}: not a regular file",
-                display_safe(&read_path.display().to_string(), false)
-            ));
-        }
-    }
-    // That check names the refusal; this open is what closes the window for a
-    // swap after it.
-    let (mut file, meta) = open_regular(read_path).map_err(|e| {
-        format!(
-            "cannot open {}: {}",
-            display_safe(&read_path.display().to_string(), false),
-            display_safe(&e.to_string(), false)
-        )
-    })?;
+    let (mut file, meta) = open_channel(read_path)?;
     let size = meta.len();
     let fresh_generation = Generation::of(&meta);
     let generation_mismatch =
@@ -357,6 +338,30 @@ pub(crate) fn read_channel_pending(
         None
     };
     Ok(PendingRead { outcome, commit })
+}
+
+/// Open a channel file for reading.
+fn open_channel(read_path: &Path) -> Result<(fs::File, fs::Metadata), String> {
+    // A worker writes its own channel, so a symlink there could point the
+    // report reader at any host file it can read and surface it to the parent.
+    // Only the regular file mx appends to is read.
+    if let Ok(meta) = fs::symlink_metadata(read_path) {
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to read {}: not a regular file",
+                display_safe(&read_path.display().to_string(), false)
+            ));
+        }
+    }
+    // That check names the refusal; this open is what closes the window for a
+    // swap after it.
+    open_regular(read_path).map_err(|e| {
+        format!(
+            "cannot open {}: {}",
+            display_safe(&read_path.display().to_string(), false),
+            display_safe(&e.to_string(), false)
+        )
+    })
 }
 
 /// Whether the byte just before `offset` is a newline: `Some(true)` at a
