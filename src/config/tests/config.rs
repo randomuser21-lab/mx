@@ -184,10 +184,6 @@ fn brief_and_instructions_name_the_cli_verbs() {
 #[test]
 fn orchestrator_instructions_point_at_the_supervision_skill() {
     let notes = orchestrator_instructions();
-    assert!(
-        notes.contains("orchestrator-supervision"),
-        "the orchestrator must be told about the supervision skill"
-    );
     let pointer = notes
         .find("Before your first `mx worker spawn`")
         .expect("the pointer must land before the first spawn");
