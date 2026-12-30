@@ -3303,16 +3303,32 @@ fn prune_goes_on_after_a_failure() {
     assert!(has_record(&p, "leaf") && !has_record(&p, "other"));
 }
 
-/// Restarting the session one runs in ends the restart before it starts again.
+/// A restart closes the session, so it has the rule of a kill: descendants only.
+/// Restarting the session one runs in would also end the restart half way.
 #[test]
-fn restart_refuses_the_callers_own_session() {
-    let p = Project::new("restart-self");
+fn restart_by_a_worker_reaches_only_its_descendants() {
+    let p = Project::new("restart-rights");
     family(&p, "running");
-    let before = p.logged();
-    let (ok, _, err) = p.run_env(&["worker", "restart", "lead"], &[("MX_WORKER", "lead")]);
-    assert!(!ok);
-    assert!(err.contains("refusing to restart `lead`"), "{err}");
-    assert_eq!(p.logged(), before, "{}", p.logged());
+    p.fake_bin("omp");
+    let restart = |caller: &str, name: &str| {
+        p.run_env(&["worker", "restart", name], &[("MX_WORKER", caller)])
+    };
+    for (caller, name) in [
+        ("lead", "lead"),
+        ("lead", "other"),
+        ("mid", "lead"),
+        ("ghost", "other"),
+    ] {
+        let (ok, out, err) = restart(caller, name);
+        assert!(!ok, "{caller} restarted {name}: {out}");
+        let refusal = format!("refusing to restart `{name}`");
+        assert!(err.contains(&refusal), "{err}");
+        assert!(!p.logged().contains("kill-session"), "{}", p.logged());
+    }
+    let (ok, _, err) = restart("lead", "leaf");
+    assert!(ok, "{err}");
+    let (ok, _, err) = p.run(&["worker", "restart", "other"]);
+    assert!(ok, "the user may restart any worker: {err}");
 }
 
 /// A moved project keeps its workers in reach: they are listed and closed by the

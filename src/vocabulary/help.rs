@@ -1111,7 +1111,8 @@ Restarts the worker's harness in the same tmux session. The worker resumes its
 conversation when the harness can, and otherwise gets its task again; --fresh
 starts a new conversation instead. Omitted options keep the recorded values.
 `mx docs agents` says what each harness can resume. Refused for a worker that is
-pending, denied, killed or still starting, and for the caller's own session.
+pending, denied, killed or still starting, and for the caller's own session. A
+worker may only restart its own descendants.
 `--model NAME` pins a new model (an empty value clears it) and needs a harness
 with `model_args`.
 ";

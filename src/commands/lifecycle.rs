@@ -319,7 +319,6 @@ pub(crate) fn cmd_restart(root: &Path, cfg: &Config, args: &[String]) -> Result<
         }
     }
     let name = name.ok_or("mx worker restart needs a worker name")?;
-    worker::check_self_restart(root, &name)?;
     let options = worker::RestartOptions { fresh, model };
     let agent = worker::restart_with(root, cfg, &name, options)?;
     println!(

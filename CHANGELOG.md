@@ -36,7 +36,7 @@ No version has been tagged yet.
 - A launch cut before the task was typed (free-pi, Freebuff) is remembered: the
   next restart types it, unless you sent the worker something else.
 - A worker may close its own descendants and nobody else, `--force` or not.
-  `prune` run by a worker follows the same rule.
+  `prune` and `restart` run by a worker follow the same rule.
 - `mx worker wait --pending` waits for the workers not finished yet.
 - A worker being launched is not taken for a stopped one, and two restores do not
   start every worker twice. `mx restore` names a worker that is still starting.

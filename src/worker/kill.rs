@@ -93,6 +93,7 @@ fn kill_refusal(worker: &Worker) -> String {
 /// does not change that. What `force` does allow is closing the caller's own
 /// session, which is refused by default: the worker would die before it can
 /// report, and its parent would wait out the timeout with no result.
+/// [`check_restart_rights`] is the same rule for a restart.
 fn check_kill_rights(
     caller: Option<&str>,
     all: &[Worker],
@@ -115,16 +116,29 @@ fn check_kill_rights(
     Err(foreign_kill_refusal(all, caller, target))
 }
 
-/// Refuse a restart of the session this process runs in: closing it ends this
-/// process too, before it can start the worker again. There is no override.
-pub(crate) fn check_self_restart(root: &Path, name: &str) -> Result<(), String> {
-    if caller_identity(root).as_deref() != Some(name) {
+/// Refuse a restart the caller has no right to, on a fresh listing. A restart
+/// closes the session too, so the rule is that of [`check_kill_rights`], less
+/// the override: restarting the session this process runs in ends this process
+/// before it can start the worker again.
+pub(crate) fn check_restart_rights(
+    caller: Option<&str>,
+    all: &[Worker],
+    target: &str,
+) -> Result<(), String> {
+    let Some(caller) = caller.filter(|caller| !is_descendant(all, caller, target)) else {
         return Ok(());
+    };
+    let refused = format!("refusing to restart `{}`", display_safe(target, false));
+    if caller == target {
+        return Err(format!(
+            "{refused}: this process runs inside that worker's session, so it would die before \
+             starting it again; ask your parent or the orchestrator to restart it"
+        ));
     }
     Err(format!(
-        "refusing to restart `{}`: this process runs inside that worker's session, so it would \
-         die before starting it again; ask your parent or the orchestrator to restart it",
-        display_safe(name, false)
+        "{refused}: worker `{}` may only restart its own descendants; ask your parent or the \
+         orchestrator to restart it",
+        display_safe(caller, false)
     ))
 }
 

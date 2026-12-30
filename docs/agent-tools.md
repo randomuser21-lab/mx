@@ -548,8 +548,8 @@ mx worker open NAME
   `--fresh` starts a new one. Omitted options keep the recorded
   values, and `--model` pins a new model (an empty value clears it). See "What a
   restart resumes" below. Refused for a worker that is pending, denied, killed or
-  still starting, and for the caller's own session. A worker may restart any
-  other one, a sibling included: unlike `kill`, there is no check.
+  still starting, and for the caller's own session. Like `kill`, a worker may
+  only restart its own descendants.
 - `kill` closes the session and prints `NAME closed`; the record stays listed
   until `--forget`, which prints `NAME removed`. Children of the worker are
   closed with it. A worker may only close its own descendants, with or without

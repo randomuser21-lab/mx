@@ -117,15 +117,14 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   built with `panic = "abort"`, so there a panic in any thread ends mx. A slow pass
   therefore degrades to a stale list plus a log line, never to a silently stuck
   dashboard.
-- `mx worker restart` has no such rule: a worker can restart a sibling or a parent.
-  Only its own session is refused. This is a known limit, not a promise.
 - `mx worker kill` closes the whole descendant subtree, deepest first; records stay as
   killed until `--forget`.
 - `mx worker kill` and `prune` let a worker close its own descendants only, never a
   sibling, an ancestor or any other worker, also with `--force`. Its own session is the
   one thing `--force` unlocks: a worker that closes it dies before it can report, and
   its parent waits out the timeout with no result. The caller is resolved from the tmux
-  pane, so unsetting `MX_WORKER` does not lift the rule.
+  pane, so unsetting `MX_WORKER` does not lift the rule. `mx worker restart` closes a
+  session too and follows the same rule, without `--force`.
 - The tmux socket recorded on the worker is the lifecycle target, not the socket
   the current command resolved. An empty recorded socket means the shared
   `default` server, so pre-migration workers stay killable and restartable.

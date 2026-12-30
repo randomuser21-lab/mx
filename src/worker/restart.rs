@@ -1,4 +1,7 @@
-use super::{harness_runs, launch, tmux_for, unknown_worker_error, Relaunch, SpawnRequest};
+use super::{
+    caller_identity, check_restart_rights, harness_runs, launch, tmux_for, unknown_worker_error,
+    Relaunch, SpawnRequest,
+};
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
@@ -37,9 +40,14 @@ pub(crate) fn restart_with(
     options: RestartOptions,
 ) -> Result<Worker, String> {
     let RestartOptions { fresh, model } = options;
+    // Asks every tmux server, so before the lock.
+    let caller = caller_identity(root);
     let lock = crate::registry::lock(root)?;
     let mut original =
         crate::registry::find(root, name)?.ok_or_else(|| unknown_worker_error(name))?;
+    if caller.is_some() {
+        check_restart_rights(caller.as_deref(), &crate::registry::list(root)?, name)?;
+    }
     // The relaunch drops the report of the session it replaces: land it first,
     // so a launch that fails puts the record back with it.
     crate::registry::merge_status_channels_into(root, std::slice::from_mut(&mut original), false);
