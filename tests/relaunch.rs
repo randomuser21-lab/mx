@@ -358,6 +358,45 @@ fn opencode_keeps_one_session_per_worker() {
     assert_ne!(session(&p), first);
 }
 
+/// P1-07: Pi continues in the folder mx gave to this conversation, once it has
+/// saved something there.
+#[test]
+fn pi_continues_in_the_folder_of_its_conversation() {
+    let p = Project::new("relaunch-pi");
+    p.fake_bin("pi");
+    let spawn = ["worker", "spawn", "--name", "w", "--harness", "pi"];
+    ok(&p, &[&spawn[..], &["--task", TASK]].concat());
+    let folder = |p: &Project| {
+        state_dir(&p.dir)
+            .join("pi/sessions/mx-w")
+            .join(field(p, "conversation"))
+    };
+    let first = folder(&p);
+    let flag = format!("--session-dir {}", first.display());
+    let launch = last_launch(&p);
+    assert!(launch.contains(&flag), "{launch}");
+    assert!(!launch.contains("--continue"), "{launch}");
+
+    fs::write(first.join("2026-01-01_x.jsonl"), "{}\n").unwrap();
+    ok(&p, &["worker", "restart", "w"]);
+    let resumed = last_launch(&p);
+    assert!(resumed.contains(&format!("{flag} --continue")), "{resumed}");
+    assert!(resumed.contains("mx restarted your session"), "{resumed}");
+    assert!(!resumed.contains(TASK), "{resumed}");
+
+    // The new conversation has nothing saved, and the old one is not taken up.
+    ok(&p, &["worker", "restart", "w", "--fresh"]);
+    let (_, err) = ok(&p, &["worker", "restart", "w"]);
+    assert!(err.contains("starts over"), "{err}");
+    let again = last_launch(&p);
+    assert!(again.contains(TASK), "{again}");
+    assert!(!again.contains("--continue"), "{again}");
+    assert_ne!(folder(&p), first);
+
+    ok(&p, &["worker", "kill", "w", "--forget"]);
+    assert!(!first.exists());
+}
+
 /// P1-09: `freebuff --continue` takes the newest conversation of the folder.
 #[test]
 fn freebuff_starts_over_when_a_sibling_shares_its_folder() {

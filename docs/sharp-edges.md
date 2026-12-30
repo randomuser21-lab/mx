@@ -302,9 +302,16 @@ Verified behaviours that are easy to get wrong. Each one cost real debugging tim
   worker starts over.
 - An OpenCode config written by an old `mx init` holds `--session ses_{session}`.
   mx drops exactly that pair at load. Any other `--session` is yours and wins.
-- mx adds a session flag for Claude Code and OpenCode only when `command` is that
-  program, by its file name: a wrapper may refuse flags it does not know. Give a
-  wrapper its own `resume_args`.
+- Pi gets `--session-dir <state>/pi/sessions/<session>/<conversation>`, and
+  `--continue` on a restart. Not `--session-id`: Pi has it only since 0.76.0 and
+  exits on an option it does not know. So `pi --resume` does not list the
+  conversations of workers, and `kill --forget` deletes them.
+- Freebuff given an unknown id with `--continue` opens the latest conversation of
+  the folder, a neighbour's maybe, and free-pi exits. Neither lets the caller
+  choose the id of a new conversation: do not pass one you guessed.
+- mx adds a session flag for Claude Code, OpenCode and Pi only when `command` is
+  that program, by its file name: a wrapper may refuse flags it does not know.
+  Give a wrapper its own `resume_args`.
 
 ## Free-pi
 

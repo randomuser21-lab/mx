@@ -17,12 +17,15 @@ No version has been tagged yet.
 - A `[harnesses.codex-fast]` table (a name built on a built-in's) without a
   `command` cannot be started any more: it inherits nothing. The rest of the config
   still loads, with a warning, and `mx doctor` shows that harness as broken.
-- mx adds its session flags for Claude Code and OpenCode only when the harness's
-  `command` is `claude` or `opencode` itself. Behind a wrapper of another name, a
+- mx adds its session flags for Claude Code, OpenCode and Pi only when the harness's
+  `command` is `claude`, `opencode` or `pi` itself. Behind a wrapper of another name, a
   restart gives the task again.
 - `mx worker spawn`, `approve` and `spawn-team` exit 1 when a worker started but
   its task never reached it. `prune` and `inbox --all` exit 1 when one worker
   could not be handled.
+- **Pi:** mx now keeps the conversation of each worker in its own state directory,
+  so `pi --resume` does not list it and `mx worker kill --forget` deletes it. This
+  needs Pi 0.30.0 or later.
 - mx compiles on Linux only.
 
 ### Workers
