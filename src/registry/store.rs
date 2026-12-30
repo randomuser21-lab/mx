@@ -332,7 +332,7 @@ where
 /// name is not `file_stem(name)` still resolves. The status merge needs
 /// this because it otherwise rebuilds a canonical path that does not exist
 /// for those records and silently drops their report. A read error is
-/// fatal (matching [`list`](super::list)).
+/// fatal (matching [`list`]).
 pub(crate) fn record_paths(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut out = Vec::new();
     let dir = workers_dir(root);

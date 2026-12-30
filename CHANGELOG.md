@@ -41,6 +41,7 @@ No version has been tagged yet.
 - A worker may close its own descendants and nobody else, `--force` or not.
   `prune` and `restart` run by a worker follow the same rule.
 - `mx worker wait --pending` waits for the workers not finished yet.
+- `mx worker wait` does not take a worker that is being killed for a finished one.
 - A worker being launched is not taken for a stopped one, and two restores do not
   start every worker twice. `mx restore` names a worker that is still starting.
 - A failed relaunch keeps the previous record.
