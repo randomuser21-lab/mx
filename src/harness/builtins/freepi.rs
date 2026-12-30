@@ -19,7 +19,8 @@ const SPEC: HarnessSpec = HarnessSpec {
     label: "free-pi",
     // npx keeps the harness on the published CLI, which is what the user asked
     // for; the pinned `--continue` resume flag is the one free-pi itself
-    // documents.
+    // documents. `--session <id>` only opens a session that exists, and exits
+    // when it does not (0.6.45, read, not run): mx cannot choose the id.
     command: "npx",
     args: &["-y", "free-pi-cli@latest"],
     // free-pi's own parser refuses a positional prompt, so mx types the task

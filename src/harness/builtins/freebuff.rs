@@ -17,7 +17,10 @@
 //!   worker's directory explicitly instead of relying on the pane's cwd alone.
 //! * **Resume.** `--continue [conversation-id]` is documented, and the TUI
 //!   prints it itself when it opens: `To continue this session later, run:
-//!   freebuff --continue <id>`.
+//!   freebuff --continue <id>`. mx passes no id: freebuff makes it from the time
+//!   it starts and takes none for a new conversation, and an id it does not find
+//!   resumes the latest conversation of the folder instead (`cli/src/` of the
+//!   public repository, read in December 2026, not run).
 //! * **No model flag.** `freebuff --version` prints `0.2.39` and `freebuff
 //!   --help` lists `-v/--version`, `--continue`, `--cwd`, `--trust-agents` and
 //!   `-h/--help` and nothing else; `grep -a -o "[ -~]\{0,60\}--model[ -~]\{0,60\}"
