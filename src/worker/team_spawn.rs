@@ -1,20 +1,20 @@
 use super::{
     build_brief, build_envs, check_name, depth_in, descendants_from, is_finished_status,
-    launch_vars, plan_stream, ready_to_start, refresh_statuses_full, request_parent,
+    launch_vars, plan_stream, prepare, ready_to_start, refresh_statuses_full, request_parent,
     reserved_error, reserved_sessions, resolve_harness, resolve_objective, resolve_working_dir,
-    session_name, session_slug, socket_ref, spawn_with_existing, tmux_for, MachineVars,
-    Reservation, SpawnRequest, Spawned, StreamBudget, StreamPlan, TeamSpawned, MAX_TEAM,
+    session_name, session_slug, socket_ref, start, tmux_for, MachineVars, Prepared, Reservation,
+    SpawnRequest, Spawned, StreamBudget, StreamPlan, TeamSpawned, MAX_TEAM,
 };
 use crate::config::Config;
-use crate::registry::Listing;
+use crate::registry::{Listing, Worker};
 use crate::tmux::Tmux;
 use crate::util::display_safe;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// How many members are launched at the same time. The launches share one
-/// registry lock with a timeout, so an unbounded batch makes its own members
-/// fail on it.
+/// How many members are recorded together, then launched at the same time. A
+/// record says that its launch has begun, and that mark expires, so a member
+/// that has to wait for a free thread must not have one yet.
 const MAX_LAUNCHES: usize = 8;
 
 /// How many pending members are recorded under one lock, and the pause between
@@ -209,35 +209,8 @@ fn check_member_launch(
     crate::tmux::check_launch_size(&command, &envs)
 }
 
-/// Spawn several workers for one objective in a single call.
-///
-/// Everything that can be checked without touching tmux is checked first, for
-/// every member, before the first session exists: a tmux session cannot be
-/// rolled back, so a batch that fails halfway leaves live workers behind. The
-/// return value says exactly which of them were created, and the caller
-/// decides whether a partial team is useful.
-///
-/// The budget is optional, and with none every member starts without waiting
-/// for another one to finish. With one, the members start in spec order, at
-/// most `cap` working at a time and only while the declared memory of the
-/// processes still there adds up to the budget. The call returns once, with
-/// one report, as soon as the last member is launched; when the stream has to
-/// stop before that, the members it did not start are in `deferred`.
-pub(crate) fn spawn_team(
-    root: &Path,
-    cfg: &Config,
-    tmux: &Tmux,
-    mut requests: Vec<SpawnRequest>,
-    budget: StreamBudget,
-) -> Result<TeamSpawned, String> {
-    if requests.is_empty() {
-        return Err("a team needs at least one worker".to_string());
-    }
-    if requests.len() > MAX_TEAM {
-        return Err(format!(
-            "a team is at most {MAX_TEAM} workers; split it or spawn the rest with `mx worker spawn`"
-        ));
-    }
+/// Refuse a member whose own fields are not usable.
+fn check_members(root: &Path, cfg: &Config, requests: &[SpawnRequest]) -> Result<(), String> {
     for (i, request) in requests.iter().enumerate() {
         let name = request.name.trim().to_string();
         check_name(&name).map_err(|e| {
@@ -266,10 +239,15 @@ pub(crate) fn spawn_team(
         resolve_harness(cfg, &request.harness, &request.model, root)
             .map_err(|e| format!("{}: {e}", member_label(i, request)))?;
     }
+    Ok(())
+}
+
+/// Put the one directory of the team in every request.
+fn resolve_team_dir(root: &Path, requests: &mut [SpawnRequest]) -> Result<(), String> {
     // Each path is resolved before the comparison, so that two spellings of
     // one directory are the same, and a member that names none runs in `root`.
     let mut team_dir: Option<PathBuf> = None;
-    for request in &mut requests {
+    for request in requests {
         let dir = resolve_working_dir(request.dir.as_deref().unwrap_or(root))?;
         if team_dir.as_ref().is_some_and(|first| *first != dir) {
             return Err("every member of a team must run in the same directory".to_string());
@@ -277,24 +255,18 @@ pub(crate) fn spawn_team(
         request.dir = Some(dir.clone());
         team_dir = Some(dir);
     }
-    // One listing answers for the whole team instead of one probe per member
-    // under the lock.
-    let open_sessions = tmux
-        .sessions_state()
-        .map_err(|e| format!("cannot list the tmux sessions: {}", display_safe(&e, false)))?;
-    let sessions: Vec<String> = requests
-        .iter()
-        .map(|r| session_name(cfg, &session_slug(r.name.trim(), 36)))
-        .collect();
-    let machine = MachineVars::new();
-    for (i, request) in requests.iter().enumerate() {
-        check_member_launch(root, cfg, tmux, request, &sessions[i], &machine)
-            .map_err(|e| format!("{}: {e}", member_label(i, request)))?;
-    }
-    // One transaction for the names of the whole team: from here to the drop of
-    // the lock, they are checked, then taken.
-    let lock = crate::registry::lock(root)?;
-    let existing = crate::registry::list(root)?;
+    Ok(())
+}
+
+/// Refuse a name or a session that somebody has, or that two members share. The
+/// caller holds the registry lock, and `existing` is what it listed under it.
+fn check_names_free(
+    root: &Path,
+    requests: &[SpawnRequest],
+    sessions: &[String],
+    existing: &[Worker],
+    open_sessions: &[String],
+) -> Result<(), String> {
     let reserved = reserved_sessions(root);
     for (i, session) in sessions.iter().enumerate() {
         if reserved.contains(session) {
@@ -337,15 +309,23 @@ pub(crate) fn spawn_team(
             ));
         }
     }
+    Ok(())
+}
+
+fn check_depths(
+    cfg: &Config,
+    requests: &[SpawnRequest],
+    existing: &[Worker],
+) -> Result<(), String> {
     // Each member is checked against its OWN parent: a direct caller of the
     // pub `spawn_team` may pass heterogeneous parents, and the pre-flight must
     // match what each member's spawn will enforce.
-    for request in &requests {
+    for request in requests {
         let parent = request.parent.clone().unwrap_or_default();
         let depth = if parent.is_empty() {
             0
         } else {
-            depth_in(&existing, &parent) + 1
+            depth_in(existing, &parent) + 1
         };
         if depth > cfg.general.max_depth {
             return Err(format!(
@@ -355,6 +335,60 @@ pub(crate) fn spawn_team(
             ));
         }
     }
+    Ok(())
+}
+
+/// Spawn several workers for one objective in a single call.
+///
+/// Everything that can be checked without touching tmux is checked first, for
+/// every member, before the first session exists: a tmux session cannot be
+/// rolled back, so a batch that fails halfway leaves live workers behind. The
+/// return value says exactly which of them were created, and the caller
+/// decides whether a partial team is useful.
+///
+/// The budget is optional, and with none every member starts without waiting
+/// for another one to finish. With one, the members start in spec order, at
+/// most `cap` working at a time and only while the declared memory of the
+/// processes still there adds up to the budget. The call returns once, with
+/// one report, as soon as the last member is launched; when the stream has to
+/// stop before that, the members it did not start are in `deferred`.
+pub(crate) fn spawn_team(
+    root: &Path,
+    cfg: &Config,
+    tmux: &Tmux,
+    mut requests: Vec<SpawnRequest>,
+    budget: StreamBudget,
+) -> Result<TeamSpawned, String> {
+    if requests.is_empty() {
+        return Err("a team needs at least one worker".to_string());
+    }
+    if requests.len() > MAX_TEAM {
+        return Err(format!(
+            "a team is at most {MAX_TEAM} workers; split it or spawn the rest with `mx worker spawn`"
+        ));
+    }
+    check_members(root, cfg, &requests)?;
+    resolve_team_dir(root, &mut requests)?;
+    // One listing answers for the whole team instead of one probe per member
+    // under the lock.
+    let open_sessions = tmux
+        .sessions_state()
+        .map_err(|e| format!("cannot list the tmux sessions: {}", display_safe(&e, false)))?;
+    let sessions: Vec<String> = requests
+        .iter()
+        .map(|r| session_name(cfg, &session_slug(r.name.trim(), 36)))
+        .collect();
+    let machine = MachineVars::new();
+    for (i, request) in requests.iter().enumerate() {
+        check_member_launch(root, cfg, tmux, request, &sessions[i], &machine)
+            .map_err(|e| format!("{}: {e}", member_label(i, request)))?;
+    }
+    // One transaction for the names of the whole team: from here to the drop of
+    // the lock, they are checked, then taken.
+    let lock = crate::registry::lock(root)?;
+    let existing = crate::registry::list(root)?;
+    check_names_free(root, &requests, &sessions, &existing, &open_sessions)?;
+    check_depths(cfg, &requests, &existing)?;
     let mut launch = TeamSpawned::default();
     let mut reservation = Reservation::new(root, sessions)?;
     drop(lock);
@@ -380,7 +414,7 @@ pub(crate) fn spawn_team(
         );
     } else {
         let batch: Vec<(usize, SpawnRequest)> = requests.into_iter().enumerate().collect();
-        for (_, name, result) in spawn_batch(root, cfg, tmux, batch) {
+        for (_, name, result) in spawn_batch(root, cfg, tmux, &batch) {
             match result {
                 Ok(spawned) => launch.created.push(spawned),
                 // A failure after the pre-flight is a real one (tmux refused
@@ -394,9 +428,53 @@ pub(crate) fn spawn_team(
     Ok(launch)
 }
 
-/// Record a team that waits for approval. Nothing is launched, so a thread per
-/// member would only queue for the registry lock: a few members share one lock
-/// and one listing instead. The pause after them is longer than the interval at
+/// Prepare a group of members and record them, for one registry lock, one
+/// listing and one append to the event log. Returns what became of each, in
+/// input order.
+///
+/// A member that cannot be prepared concerns nobody else. A record that cannot
+/// be written stops the group: no record of it stays.
+fn record_group<'a>(
+    root: &Path,
+    cfg: &'a Config,
+    tmux: &Tmux,
+    requests: &[&SpawnRequest],
+) -> Vec<Result<Prepared<'a>, String>> {
+    let held =
+        crate::registry::lock(root).and_then(|lock| Ok((lock, crate::registry::list(root)?)));
+    let (_lock, mut existing) = match held {
+        Ok(held) => held,
+        Err(e) => return requests.iter().map(|_| Err(e.clone())).collect(),
+    };
+    let mut group: Vec<Result<Prepared<'a>, String>> = requests
+        .iter()
+        .map(|request| {
+            let prepared = prepare(root, cfg, tmux, request, &existing, None)?;
+            // The next one sees it, as it would in a listing of its own.
+            existing.push(prepared.agent.clone());
+            Ok(prepared)
+        })
+        .collect();
+    // The launch begins now, however long a slow tmux made the others take.
+    let now = crate::util::now_secs();
+    for prepared in group.iter_mut().flatten() {
+        if let Some(at) = &mut prepared.agent.launch.starting {
+            *at = now;
+        }
+    }
+    let agents: Vec<&Worker> = group.iter().flatten().map(|p| &p.agent).collect();
+    if let Err(e) = crate::registry::save_new(root, &agents) {
+        for member in &mut group {
+            if let Ok(prepared) = member {
+                *member = Err(prepared.save_error(&e));
+            }
+        }
+    }
+    group
+}
+
+/// Record a team that waits for approval. Nothing is launched, so a group can
+/// be larger than a wave. The pause after it is longer than the interval at
 /// which a waiting process tries the lock again, so that a large team does not
 /// keep everybody else out until they give up.
 fn record_pending(
@@ -411,17 +489,9 @@ fn record_pending(
         if at > 0 {
             std::thread::sleep(PENDING_PAUSE);
         }
-        let held =
-            crate::registry::lock(root).and_then(|lock| Ok((lock, crate::registry::list(root)?)));
-        for request in some {
-            let recorded = held
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|(_, existing)| {
-                    let lock = crate::registry::lock(root)?;
-                    spawn_with_existing(root, cfg, tmux, request, existing, lock)
-                });
-            match recorded {
+        let group = record_group(root, cfg, tmux, &some.iter().collect::<Vec<_>>());
+        for (request, member) in some.iter().zip(group) {
+            match member.and_then(|prepared| start(root, cfg, tmux, prepared, None)) {
                 Ok(spawned) => out.created.push(spawned),
                 Err(e) => out.failed.push((request.name.trim().to_string(), e)),
             }
@@ -479,43 +549,26 @@ fn run_bounded<T: Send, R: Send>(items: Vec<T>, job: impl Fn(T) -> R + Sync) -> 
     results
 }
 
-/// Start one wave of members, a few at a time, and return their results in
-/// input order. Each spawn takes its own registry lock, checks the records again
-/// and drops the lock before `tmux new-session`, so the slow part runs in
-/// parallel while the check-then-record sequence stays serialised.
-///
-/// The registry lock is not fair and its wait is limited: with 8 threads on it,
-/// one could lose every round until it failed. Only one of them asks for it at
-/// a time, and the others wait for their turn without a limit.
+/// Start members in waves of [`MAX_LAUNCHES`] and return their results in input
+/// order. The members of a wave are recorded together, under one lock that is
+/// dropped before their sessions are created in parallel.
 fn spawn_batch(
     root: &Path,
     cfg: &Config,
     tmux: &Tmux,
-    batch: Vec<(usize, SpawnRequest)>,
+    batch: &[(usize, SpawnRequest)],
 ) -> Vec<(usize, String, Result<Spawned, String>)> {
-    let members: Vec<(usize, String)> = batch
-        .iter()
-        .map(|(index, request)| (*index, request.name.trim().to_string()))
-        .collect();
-    let turn = std::sync::Mutex::new(());
-    let results = run_bounded(batch, |(_, request)| {
-        let lock = {
-            let _turn = turn
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::registry::lock(root)?
-        };
-        let existing = crate::registry::list(root)?;
-        spawn_with_existing(root, cfg, tmux, &request, &existing, lock)
-    });
-    members
-        .into_iter()
-        .zip(results)
-        .map(|((index, name), result)| {
+    let mut out = Vec::with_capacity(batch.len());
+    for wave in batch.chunks(MAX_LAUNCHES) {
+        let requests: Vec<&SpawnRequest> = wave.iter().map(|(_, request)| request).collect();
+        let group = record_group(root, cfg, tmux, &requests);
+        let results = run_bounded(group, |member| start(root, cfg, tmux, member?, None));
+        for ((index, request), result) in wave.iter().zip(results) {
             let result = result.unwrap_or_else(|| Err("mx panicked while starting it".to_string()));
-            (index, name, result)
-        })
-        .collect()
+            out.push((*index, request.name.trim().to_string(), result));
+        }
+    }
+    out
 }
 
 /// Start the team in streaming order: as many as the plan allows, then the
@@ -594,7 +647,7 @@ fn launch_streaming(
         }
         blocked = None;
         let batch: Vec<(usize, SpawnRequest)> = waiting.by_ref().take(ready.len()).collect();
-        for (index, name, result) in spawn_batch(root, cfg, tmux, batch) {
+        for (index, name, result) in spawn_batch(root, cfg, tmux, &batch) {
             match result {
                 Ok(spawned) => {
                     let undelivered = spawned.undelivered.is_some();
