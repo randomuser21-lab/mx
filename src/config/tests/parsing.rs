@@ -35,6 +35,20 @@ fn parses_sections_and_merges_defaults() {
 }
 
 #[test]
+fn the_theme_is_auto_dark_or_light() {
+    use crate::config::Theme;
+    let mut cfg = Config::default();
+    assert_eq!(cfg.general.theme, Theme::Auto);
+    cfg.apply(parse("[general]\ntheme = \"light\"\n").unwrap());
+    assert_eq!(cfg.general.theme, Theme::Light);
+    let generated = uncommented(&crate::config::default_config_text());
+    cfg.apply(parse(&generated).unwrap());
+    assert_eq!(cfg.general.theme, Theme::Auto);
+    let err = parse("[general]\ntheme = \"white\"\n").unwrap_err();
+    assert!(err.starts_with("line 2: theme must be"), "{err}");
+}
+
+#[test]
 fn unknown_section_is_reported_at_the_header_line() {
     // The error must point at the `[section]` header, not the first key
     // under it, and name the real set of valid sections.

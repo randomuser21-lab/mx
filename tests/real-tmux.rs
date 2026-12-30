@@ -95,6 +95,7 @@ impl Lab {
             .env("MX_STATE_HOME", self.base.join("state"))
             .env("TMUX_TMPDIR", self.base.join("tmux"))
             .env("SHELL", "/bin/sh")
+            .env("PS1", "prompt> ")
             // What cron, a container or CI gives: no UTF-8 locale.
             .env("LC_ALL", "C")
             .env("TERM", "xterm-256color");
@@ -203,6 +204,57 @@ impl Lab {
         );
         assert!(self.tmux(&socket, &["send-keys", "-t", &target, "Enter"]).0);
         self.wait_for(name, "ran", |text| text.contains("rc="))
+    }
+}
+
+/// The user's own tmux: another server, with a shell in session `main`.
+struct UserTmux<'a> {
+    lab: &'a Lab,
+    socket: PathBuf,
+}
+
+impl UserTmux<'_> {
+    fn start(lab: &Lab) -> UserTmux<'_> {
+        let start = ["-L", "user", "new-session", "-d", "-s", "main"];
+        let mut tmux = lab.command("tmux");
+        tmux.args(start).args(["-x", "100", "-y", "30", "sh"]);
+        assert!(tmux.status().unwrap().success());
+        let socket = lab
+            .sockets()
+            .into_iter()
+            .find(|path| path.ends_with("user"))
+            .unwrap();
+        let user = UserTmux { lab, socket };
+        // Typed any earlier, a line is echoed above the first prompt.
+        user.until("the shell starts", || user.screen().starts_with("prompt>"));
+        user
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let (ok, text) = self.lab.tmux(&self.socket, args);
+        assert!(ok, "tmux {args:?}");
+        text
+    }
+
+    fn keys(&self, keys: &[&str]) {
+        self.run(&[&["send-keys", "-t", "=main:"], keys].concat());
+    }
+
+    fn screen(&self) -> String {
+        self.run(&["capture-pane", "-p", "-t", "=main:"])
+    }
+
+    fn format(&self, format: &str) -> String {
+        let text = self.run(&["display-message", "-p", "-t", "=main:", format]);
+        text.trim_end().to_string()
+    }
+
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}: {}", self.screen());
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -380,37 +432,70 @@ fn a_team_of_five_starts() {
 fn the_users_own_tmux_can_spawn_open_and_come_back() {
     let lab = Lab::new("user");
     let bin = mx().display().to_string();
-    let start = ["-L", "user", "new-session", "-d", "-s", "main", "sh"];
-    assert!(lab.command("tmux").args(start).status().unwrap().success());
-    let user = lab.sockets().remove(0);
-    let on_user = |args: &[&str]| {
-        let (ok, text) = lab.tmux(&user, args);
-        assert!(ok, "tmux {args:?}");
-        text
-    };
-    let until = |what: &str, done: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !done() {
-            assert!(Instant::now() < deadline, "{what}: {}", {
-                on_user(&["capture-pane", "-p", "-t", "=main:"])
-            });
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    };
+    let user = UserTmux::start(&lab);
     // P0-05: this pane has no record, and it is no worker.
     let typed = format!("{bin} worker spawn --name w --task x");
-    on_user(&["send-keys", "-t", "=main:", &typed, "Enter"]);
-    until("spawn from the user's pane", &|| {
+    user.keys(&[&typed, "Enter"]);
+    user.until("spawn from the user's pane", || {
         !lab.read("w", "starts").is_empty()
     });
     // P1-01: this terminal is a client of the user's server, not the project's.
     let typed = format!("{bin} worker open w");
-    on_user(&["send-keys", "-t", "=main:", &typed, "Enter"]);
-    until("open from the user's pane", &|| {
+    user.keys(&[&typed, "Enter"]);
+    user.until("open from the user's pane", || {
         lab.tmux(&lab.server(), &["list-clients", "-F", "#{session_name}"])
             .1
             == "mx-w\n"
     });
+}
+
+#[test]
+#[ignore = "needs a real tmux"]
+fn the_dashboard_opens_a_worker_and_gives_the_terminal_back() {
+    let lab = Lab::new("dash");
+    lab.spawn("painter", "x");
+    let user = UserTmux::start(&lab);
+    let clients = || {
+        lab.tmux(&lab.server(), &["list-clients", "-F", "#{session_name}"])
+            .1
+    };
+    let listed = || {
+        let screen = user.screen();
+        let row = screen.lines().find(|line| line.contains("painter"));
+        user.format("#{alternate_on}") == "1"
+            && row.is_some_and(|row| row.contains("loop"))
+            && screen.contains("workers 1")
+            && screen.contains("q quit")
+    };
+    let typed = format!("echo before; {}", mx().display());
+    user.keys(&[&typed, "Enter"]);
+    user.until("the dashboard lists the worker", listed);
+
+    user.keys(&["Enter"]);
+    user.until("enter opens the worker", || clients() == "mx-painter\n");
+    user.keys(&["hello", "Enter"]);
+    lab.wait_for("painter", "in", |text| text == "hello\n");
+    user.keys(&["C-b", "d"]);
+    user.until("detaching brings the dashboard back", || {
+        clients().is_empty() && listed()
+    });
+
+    user.keys(&["q"]);
+    user.until("q gives the prompt back", || {
+        user.format("#{alternate_on}") == "0" && user.screen().trim_end().ends_with("\nprompt>")
+    });
+    let screen = user.screen();
+    assert!(screen.contains("\nbefore\n"), "{screen}");
+    assert!(!screen.contains("q quit"), "{screen}");
+    let modes = "#{cursor_flag} #{wrap_flag} #{mouse_any_flag}";
+    assert_eq!(user.format(modes), "1 1 0");
+    // The line is echoed, and Enter runs it.
+    user.keys(&["echo ty''ped", "Enter"]);
+    user.until("typing works", || {
+        let screen = user.screen();
+        screen.contains("\nprompt> echo ty''ped\ntyped\n")
+    });
+    assert_eq!(lab.status("painter"), "running");
 }
 
 /// Identity through the pane alone, with the variables mx exports removed.

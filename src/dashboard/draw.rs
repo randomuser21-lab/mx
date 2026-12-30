@@ -129,9 +129,7 @@ pub(super) fn draw(terminal: &mut Terminal, app: &App, tick: &mut LoopState) -> 
     out.clear();
     tui::paint(&frame, tick.painted.as_ref(), out);
     if !out.is_empty() {
-        if tick.no_color {
-            tui::strip_colors(out);
-        }
+        tick.palette.apply(out);
         terminal
             .draw(out)
             .map_err(|e| format!("cannot draw: {e}"))?;
