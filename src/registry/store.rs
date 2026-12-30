@@ -152,6 +152,20 @@ fn index_write(root: &Path, name: &str, path: &Path) {
 }
 
 pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
+    let _lock = lock(root)?;
+    match write_record(root, worker)?.filter(|p| p.same_incarnation(worker)) {
+        Some(prev) => {
+            if prev.status != worker.status {
+                super::events::record_transition(root, worker, &prev.status, None);
+            }
+        }
+        None => super::events::record_transition(root, worker, "", None),
+    }
+    Ok(())
+}
+
+/// Write the record and nothing else. Returns the one it replaced.
+fn write_record(root: &Path, worker: &Worker) -> Result<Option<Worker>, String> {
     // This lock covers the write only, not the read-modify-write around it:
     // two callers that each `find` a record, mutate their own snapshot and
     // `save` it back can still clobber each other (a concurrent kill lost to a
@@ -166,25 +180,15 @@ pub(crate) fn save(root: &Path, worker: &Worker) -> Result<(), String> {
     let path = save_path(root, &worker.name);
     let previous = read_worker(&path).ok();
     let text = to_json(worker);
-    let written = atomic_write(&path, &text);
-    if written.is_ok() {
-        index_write(root, &worker.name, &path);
-        match previous.filter(|p| p.same_incarnation(worker)) {
-            Some(prev) => {
-                if prev.status != worker.status {
-                    super::events::record_transition(root, worker, &prev.status, None);
-                }
-            }
-            None => super::events::record_transition(root, worker, "", None),
-        }
-    }
-    written.map_err(|e| {
+    atomic_write(&path, &text).map_err(|e| {
         format!(
             "cannot write {}: {}",
             display_safe(&path.display().to_string(), false),
             display_safe(&e.to_string(), false)
         )
-    })
+    })?;
+    index_write(root, &worker.name, &path);
+    Ok(previous)
 }
 
 /// Write `replacement` only when the record on disk is still the
@@ -204,6 +208,28 @@ pub(crate) fn save_if_identity(
     expected: &Worker,
     replacement: &Worker,
 ) -> Result<bool, String> {
+    replace_with(root, expected, replacement, save)
+}
+
+/// [`save_if_identity`] without an event: for a launch whose outcome is not
+/// known yet, and for a rollback, which puts back a status the log already has.
+/// The caller records what the log has to learn.
+pub(crate) fn replace_quietly(
+    root: &Path,
+    expected: &Worker,
+    replacement: &Worker,
+) -> Result<bool, String> {
+    replace_with(root, expected, replacement, |root, worker| {
+        write_record(root, worker).map(|_| ())
+    })
+}
+
+fn replace_with(
+    root: &Path,
+    expected: &Worker,
+    replacement: &Worker,
+    write: impl FnOnce(&Path, &Worker) -> Result<(), String>,
+) -> Result<bool, String> {
     if replacement.name != expected.name {
         return Err(format!(
             "cannot save {} over {}: record names differ",
@@ -218,7 +244,7 @@ pub(crate) fn save_if_identity(
     if !live.same_incarnation(expected) {
         return Ok(false);
     }
-    save(root, replacement)?;
+    write(root, replacement)?;
     Ok(true)
 }
 

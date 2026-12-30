@@ -47,12 +47,11 @@ pub(crate) use record_io::read_record;
 pub(crate) use snapshot::{list, list_snapshot, Listing};
 pub(crate) use status::{merge_status_channels_into, status_channel, write_status_channel};
 pub(crate) use store::{
-    find, find_with_listing, may_have_record, remove, remove_if_identity, save, save_if_identity,
+    find, find_with_listing, may_have_record, remove, remove_if_identity, replace_quietly, save,
     update,
 };
 pub(crate) use write::{to_json, to_json_line};
 
-#[cfg(test)]
 #[cfg(test)]
 pub(crate) use lock::reset_temp_sweep_for_test;
 #[cfg(test)]
@@ -61,6 +60,8 @@ pub(crate) use record_io::read_worker;
 pub(crate) use snapshot::reset_corrupt_warning_count;
 #[cfg(test)]
 pub(crate) use snapshot::{corrupt_warning_count, Remembered, RECORD_STAMPS};
+#[cfg(test)]
+pub(crate) use store::save_if_identity;
 #[cfg(test)]
 pub(crate) use tree::tree_order;
 

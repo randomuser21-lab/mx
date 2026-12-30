@@ -9,7 +9,7 @@ use crate::log;
 use crate::registry::{self, Worker};
 use crate::tmux::Tmux;
 use crate::util;
-use crate::worker;
+use crate::worker::{self, RestoreOutcome};
 use std::collections::HashSet;
 use std::env;
 use std::path::Path;
@@ -21,9 +21,13 @@ pub(crate) fn cmd_restore(root: &Path, cfg: &Config) -> Result<i32, String> {
     }
     let mut failed = 0;
     for item in restored {
-        match item.result {
-            Ok(desc) => println!("restored  {}", util::display_safe(&desc, false)),
-            Err(e) => {
+        match item.outcome {
+            RestoreOutcome::Done(desc) => println!("restored  {}", util::display_safe(&desc, false)),
+            RestoreOutcome::Starting => println!(
+                "starting  {}: still starting; run mx restore again in a minute if it does not come up",
+                util::display_safe(&item.name, false)
+            ),
+            RestoreOutcome::Failed(e) => {
                 println!(
                     "failed    {}: {}",
                     util::display_safe(&item.name, false),

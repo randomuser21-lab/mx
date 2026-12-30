@@ -1,4 +1,4 @@
-use super::{launch, tmux_for, unknown_worker_error, Relaunch, SpawnRequest};
+use super::{harness_runs, launch, tmux_for, unknown_worker_error, Relaunch, SpawnRequest};
 use crate::config::Config;
 use crate::registry::{can_transition, TransitionVia, Worker};
 use crate::tmux::Tmux;
@@ -92,6 +92,10 @@ pub(crate) fn restart_with(
             display_safe(&e, false)
         )
     })?;
+    // Nobody looked since a launcher died with the harness up: its task is there.
+    if original.launch.starting.is_some() && harness_runs(&target, &original.session) {
+        original.clear_launch_marks(false);
+    }
     let relaunch = Relaunch {
         previous: &original,
         close,
@@ -169,7 +173,17 @@ fn respawn_record(
 
 pub(crate) struct Restored {
     pub name: String,
-    pub result: Result<String, String>,
+    pub outcome: RestoreOutcome,
+}
+
+pub(crate) enum RestoreOutcome {
+    /// What was restored.
+    Done(String),
+    Failed(String),
+    /// A launch of it began less than a minute ago. Most often another mx is
+    /// still at it, so this is no failure; if that one died, a later restore
+    /// starts the worker.
+    Starting,
 }
 
 /// Recreate every worker whose tmux session vanished, parents first, so a
@@ -208,6 +222,10 @@ pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String
         }
         // Another process is launching it: its session is about to exist.
         if worker.is_starting() {
+            out.push(Restored {
+                name: worker.name.to_string(),
+                outcome: RestoreOutcome::Starting,
+            });
             continue;
         }
         let handle = tmux_for(&worker);
@@ -217,7 +235,7 @@ pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String
             Err(e) => {
                 out.push(Restored {
                     name: worker.name.to_string(),
-                    result: Err(format!(
+                    outcome: RestoreOutcome::Failed(format!(
                         "cannot check tmux session `{}`: {}",
                         display_safe(&worker.session, false),
                         display_safe(&e, false)
@@ -242,7 +260,7 @@ pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String
             Err(e) => {
                 out.push(Restored {
                     name: worker.name.to_string(),
-                    result: Err(e),
+                    outcome: RestoreOutcome::Failed(e),
                 });
                 continue;
             }
@@ -251,22 +269,22 @@ pub(crate) fn restore(root: &Path, cfg: &Config) -> Result<Vec<Restored>, String
             previous: &current,
             close: false,
         };
-        let result = check_relaunch(root, cfg, &current)
+        let outcome = check_relaunch(root, cfg, &current)
             .and_then(|()| {
                 // Restore reattaches the same incarnation after a reboot.
                 let token = Some(current.incarnation.to_string());
                 respawn_record(root, cfg, &handle, &current, false, token, lock, &relaunch)
             })
-            .map(|w| {
-                format!(
+            .map_or_else(RestoreOutcome::Failed, |w| {
+                RestoreOutcome::Done(format!(
                     "{} ({})",
                     display_safe(&w.name, false),
                     display_safe(&w.session, false)
-                )
+                ))
             });
         out.push(Restored {
             name: current.name.to_string(),
-            result,
+            outcome,
         });
     }
     Ok(out)

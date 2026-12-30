@@ -198,6 +198,9 @@ pub(crate) struct Launch {
     /// is written first, so for that time a missing session means nothing: see
     /// [`Worker::is_starting`].
     pub starting: Option<u64>,
+    /// The task goes in as keystrokes and has not been typed yet: a relaunch
+    /// has to deliver it. See [`Worker::clear_launch_marks`].
+    pub undelivered: bool,
     /// Id of the harness conversation, for the harnesses that let mx choose
     /// it. A restart and a restore keep it. Empty on an older record.
     pub conversation: Box<str>,
@@ -317,6 +320,21 @@ impl Worker {
                 .launch
                 .starting
                 .is_some_and(|at| crate::util::now_secs().abs_diff(at) < STARTING_SECS)
+    }
+
+    /// Drop what an interrupted launch left in the record, once a message or a
+    /// report shows that the harness runs. `has_work`: it was also given
+    /// something to do since, by a message or by hand, so that a relaunch
+    /// continues that instead of typing the original task. True when the
+    /// record changed.
+    pub(crate) fn clear_launch_marks(&mut self, has_work: bool) -> bool {
+        // A launch that is still under way clears its own mark.
+        let stale = self.launch.starting.is_some() && !self.is_starting();
+        if stale {
+            self.launch.starting = None;
+        }
+        let typed = has_work && std::mem::take(&mut self.launch.undelivered);
+        stale || typed
     }
 
     /// THE incarnation identity comparison, for every site that used to

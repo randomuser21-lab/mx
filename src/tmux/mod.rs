@@ -10,6 +10,10 @@ mod session;
 
 pub(crate) use launch::check_launch_size;
 
+/// What a new session runs until the harness takes its pane over, a second at
+/// most unless the launcher died.
+pub(crate) const PLACEHOLDER: &str = "sleep";
+
 /// One pane as the backend last saw it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PaneInfo {

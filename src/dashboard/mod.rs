@@ -17,7 +17,8 @@ use crate::term::{Key, KeyParser, Terminal};
 use crate::tmux::{self, Tmux};
 use crate::tui::{self, App, Screen};
 use crate::util::now_secs;
-use crate::worker;
+use crate::worker::{self, RestoreOutcome};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -246,16 +247,20 @@ fn bootstrap(
     let restore_note = if cfg.general.restore_on_start {
         match worker::restore(root, &cfg) {
             Ok(items) if !items.is_empty() => {
-                let failed = items.iter().filter(|i| i.result.is_err()).count();
-                Some(if failed == 0 {
-                    format!("restored {} worker(s)", items.len())
-                } else {
-                    format!(
-                        "restored {} worker(s), {} failed",
-                        items.len() - failed,
-                        failed
-                    )
-                })
+                let count = |wanted: fn(&RestoreOutcome) -> bool| {
+                    items.iter().filter(|i| wanted(&i.outcome)).count()
+                };
+                let done = count(|o| matches!(o, RestoreOutcome::Done(_)));
+                let failed = count(|o| matches!(o, RestoreOutcome::Failed(_)));
+                let starting = count(|o| matches!(o, RestoreOutcome::Starting));
+                let mut note = format!("restored {done} worker(s)");
+                if failed > 0 {
+                    let _ = write!(note, ", {failed} failed");
+                }
+                if starting > 0 {
+                    let _ = write!(note, ", {starting} still starting");
+                }
+                Some(note)
             }
             Ok(_) => None,
             Err(e) => Some(format!("restore failed: {e}")),

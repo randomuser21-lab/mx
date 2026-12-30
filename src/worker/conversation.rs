@@ -73,6 +73,9 @@ pub(crate) fn opening(
             )),
         )
     };
+    if previous.launch.undelivered {
+        return start_over("its last launch ended before the task was typed");
+    }
     let resumed = |by_resume_args: bool, prompt: String| Opening {
         conversation: previous.launch.conversation.clone(),
         resume: true,

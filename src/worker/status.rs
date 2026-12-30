@@ -59,6 +59,7 @@ pub(crate) fn set_status(root: &Path, name: &str, status: &str) -> Result<Worker
         agent.status = status.into();
         agent.turn_failures = 0;
         agent.updated = crate::util::now_secs();
+        agent.clear_launch_marks(status == "done");
         crate::registry::save(root, &agent)?;
         Ok(agent)
     })();
@@ -202,9 +203,87 @@ pub(crate) fn send_without_reopening(
     deliver(root, name, from, text, false)
 }
 
-/// Size of a worker's outbox, which every submitted result adds to.
-fn outbox_len(worker: &Worker) -> u64 {
-    std::fs::symlink_metadata(crate::inbox::outbox_path(worker)).map_or(0, |m| m.len())
+/// The record a message put to work, for the case that it does not arrive.
+struct Reopened {
+    before: Worker,
+    after: Worker,
+    /// When the turn of `before` began.
+    since: u64,
+}
+
+/// Mark a worker `running` for the message it is about to get, under the
+/// registry lock. This comes before the typing: a harness that answers at once
+/// reports its result while the message is still being checked, and only a
+/// running worker can report. `Ok(None)` when its status does not change.
+fn put_to_work(root: &Path, located: &Worker, reopen: bool) -> Result<Option<Reopened>, String> {
+    let _lock = crate::registry::lock(root)
+        .map_err(|e| format!("cannot lock the worker registry ({e}); message not sent"))?;
+    let mut before = same_worker(root, located)?;
+    // A report still queued in the status channel is older than this message:
+    // land it now, so it is not taken for an answer to the message.
+    crate::registry::merge_status_channels_into(root, std::slice::from_mut(&mut before), false);
+    // What a restart may revive, a message to that one worker may too.
+    let runs = can_transition(&before.status, "running", TransitionVia::Send)
+        || (reopen && can_transition(&before.status, "running", TransitionVia::Restart));
+    // A worker that is running already is left alone: a newer `updated` would
+    // only outrank a report another process is merging right now.
+    if !runs || &*before.status == "running" {
+        return Ok(None);
+    }
+    let since = crate::registry::events::turn_began(root, &before);
+    let mut after = before.clone();
+    after.status = "running".into();
+    after.turn_failures = 0;
+    after.updated = crate::util::now_secs();
+    crate::registry::save(root, &after)?;
+    Ok(Some(Reopened {
+        before,
+        after,
+        since,
+    }))
+}
+
+/// Take [`put_to_work`] back when the message did not arrive, unless anything
+/// happened to the record since: a report stands.
+fn back_to_rest(root: &Path, reopened: &Reopened) {
+    let undo = || -> Result<(), String> {
+        let _lock = crate::registry::lock(root)?;
+        let Some(mut live) = crate::registry::find(root, &reopened.after.name)? else {
+            return Ok(());
+        };
+        crate::registry::merge_status_channels_into(root, std::slice::from_mut(&mut live), false);
+        let untouched =
+            crate::registry::to_json(&live) == crate::registry::to_json(&reopened.after);
+        if untouched && crate::registry::replace_quietly(root, &reopened.after, &reopened.before)? {
+            crate::registry::events::record_undone(root, &reopened.before, reopened.since);
+        }
+        Ok(())
+    };
+    if let Err(e) = undo() {
+        crate::log::warning(
+            "send",
+            &format!(
+                "worker `{}` stays `running` although the message did not arrive: {}",
+                display_safe(&reopened.after.name, false),
+                display_safe(&e, false)
+            ),
+        );
+    }
+}
+
+/// The record of `located` as it is now, or why the message is not for it.
+fn same_worker(root: &Path, located: &Worker) -> Result<Worker, String> {
+    let name = display_safe(&located.name, false);
+    let live = crate::registry::find(root, &located.name)?.ok_or_else(|| {
+        format!("worker `{name}` was removed while the message was being delivered")
+    })?;
+    if !located.same_incarnation(&live) {
+        // Some other worker now owns the name.
+        return Err(format!(
+            "worker `{name}` is not running: the name now belongs to another session"
+        ));
+    }
+    Ok(live)
 }
 
 /// Type a message and save what it does to the record, as one locked sequence.
@@ -224,7 +303,7 @@ fn outbox_len(worker: &Worker) -> u64 {
 ///   is an honest `Err` and nothing is typed.
 /// - A per-session flock (`send-locks/<session>.lock`, bounded by the
 ///   registry lock's 10 s) is then held across locate, type+Enter,
-///   the composer confirm and the final save, so two senders to the
+///   the composer confirm and the log append, so two senders to the
 ///   same pane can never merge their texts into one composer line.
 /// - The pane is located by its immutable tmux `pane_id` (`%N`),
 ///   re-verified before typing and again after the confirm (same id,
@@ -233,17 +312,14 @@ fn outbox_len(worker: &Worker) -> u64 {
 ///   new pane, no status save and no message-log line claiming a
 ///   delivery. Text typed by `pane_id` also stops resolving once
 ///   that pane is gone, so the tmux call itself fails honestly.
-/// - The final save re-finds the record under the registry lock and
+/// - The last step re-finds the record under the registry lock and
 ///   requires the same incarnation (session + created + incarnation token) it
 ///   located: a record killed, restarted or replaced -- even in the
 ///   same second, under the same session -- while typing is an `Err`,
 ///   never a resurrection.
 ///
-/// The status is judged at the end, under the registry lock. A report that
-/// landed while the text was being typed stands: it may already be the answer,
-/// and reopening the worker then would leave it running with nothing to do. The
-/// worker loses no result either way, since `submit-result` always writes its
-/// line.
+/// The status is written before the text (see [`put_to_work`]) and not again
+/// after it: a report that lands meanwhile may already be the answer.
 fn deliver(
     root: &Path,
     name: &str,
@@ -280,29 +356,16 @@ fn deliver(
         let _probe = crate::registry::lock(root)
             .map_err(|e| format!("cannot lock the worker registry ({e}); message not sent"))?;
     }
-    // Held until the save below completes: locate, type+Enter, the
-    // composer confirm, the post-send verify and the status save are
-    // one serialised sequence for this pane.
+    // Held to the end: locate, status, type+Enter, the composer confirm, the
+    // post-send verify and the log append are one serialised sequence for this
+    // pane.
     let _pane_guard = acquire_pane_send_lock(root, &target.socket, &session)?;
     // Re-read the identity under the pane lock: while this sender
     // waited for the lock, the record may have been killed or the
     // name reused by a successor. Reads are atomic renames, so this
     // is a current snapshot; the incarnation checks around the
     // typing window catch a change that lands after it.
-    let mut current = crate::registry::find(root, name)?.ok_or_else(|| {
-        format!(
-            "worker `{}` was removed while the message was being delivered",
-            display_safe(name, false)
-        )
-    })?;
-    if !snapshot.same_incarnation(&current) {
-        // Some other worker now owns the name; our text must not land
-        // in its pane under a claim about the worker we located.
-        return Err(format!(
-            "worker `{}` is not running: the name now belongs to another session",
-            display_safe(name, false)
-        ));
-    }
+    let current = same_worker(root, &snapshot)?;
     if current.is_starting() {
         // The pane is still the inert placeholder, or not there at all.
         return Err(format!(
@@ -310,23 +373,52 @@ fn deliver(
             display_safe(name, false)
         ));
     }
-    // A report still queued in the status channel is older than this message:
-    // land it now, so it is neither taken for an answer to the message nor
-    // outranked by it.
-    let merge_queued = |worker: &mut Worker| {
-        crate::registry::merge_status_channels_into(root, std::slice::from_mut(worker), false);
-    };
-    merge_queued(&mut current);
-    let outbox_before = outbox_len(&current);
     let located = target
         .locate_pane(&session)
         .map_err(|e| format!("worker `{}` is not running: {e}", display_safe(name, false)))?;
-    let before = Screen::of_pane(&target, &located.pane_id);
+    let reopened = put_to_work(root, &snapshot, reopen)?;
+    let typed = type_and_confirm(&target, &session, &located.pane_id, &text);
+    if let (Err(_), Some(reopened)) = (&typed, &reopened) {
+        back_to_rest(root, reopened);
+    }
+    typed?;
+    let _lock = crate::registry::lock(root).map_err(|e| {
+        format!("cannot lock the worker registry ({e}); message delivery not saved")
+    })?;
+    // Killed or replaced while the text was typing: the text may be sitting in
+    // a dead pane, and this record is not ours to touch.
+    let mut agent = same_worker(root, &snapshot)?;
+    // A message to everybody is not the task.
+    if agent.clear_launch_marks(reopen) {
+        crate::registry::save(root, &agent)?;
+    }
+    if reopen && &*agent.status == "running" {
+        crate::registry::events::record_reopened(root, &agent, "running");
+    }
+    // Only a landed send is logged, and the log line lands in the same
+    // locked window as the check above, so a kill cannot split them.
+    if let Err(e) = crate::messages::append(root, name, from, &text) {
+        // The delivery happened; the log is a convenience and must not
+        // fail it after the fact.
+        crate::log::warning("send", &e);
+    }
+    Ok(agent)
+}
+
+/// Type `text` into the located pane, submit it, and check that it went out of
+/// the composer of the same pane.
+fn type_and_confirm(
+    target: &crate::tmux::Tmux,
+    session: &str,
+    pane_id: &str,
+    text: &str,
+) -> Result<(), String> {
+    let before = Screen::of_pane(target, pane_id);
     // Re-verify the incarnation immediately before typing: a
     // restart/respawn since the locate changed the pane id, and the
     // text must not be typed into the successor.
-    target.verify_pane_incarnation(&session, &located.pane_id)?;
-    target.send_text_to_pane(&located.pane_id, &text)?;
+    target.verify_pane_incarnation(session, pane_id)?;
+    target.send_text_to_pane(pane_id, text)?;
     // tmux accepting the bytes is not the harness having submitted them: the
     // spawn path already re-checks its composer because a TUI that repaints
     // can swallow the Enter and leave the prompt parked while mx reports
@@ -338,9 +430,9 @@ fn deliver(
     // Its result is propagated, not only logged: still parked after the
     // recovery Enter means delivery is not confirmed, so this `Err`
     // reaches the caller (CLI exit, broadcast failure list) before the
-    // status save or message-log append below can claim the send landed.
+    // message-log append can claim the send landed.
     // The text may remain in the composer.
-    confirm_submitted_pane(&target, &located.pane_id, &session, &before, &text)?;
+    confirm_submitted_pane(target, pane_id, session, &before, text)?;
     // Post-send verify: the incarnation that received the text is
     // still the pane on the server. A respawn during the typing
     // window breaks the equality, and the send fails honestly
@@ -348,52 +440,8 @@ fn deliver(
     // exists (the text may have reached the dying pane; it is not
     // confirmed delivered to the worker named).
     target
-        .verify_pane_incarnation(&session, &located.pane_id)
-        .map_err(|e| format!("{e}; delivery to the located pane is not confirmed"))?;
-    let _lock = crate::registry::lock(root).map_err(|e| {
-        format!("cannot lock the worker registry ({e}); message delivery not saved")
-    })?;
-    let mut agent = crate::registry::find(root, name)?.ok_or_else(|| {
-        // Killed while the text was typing. The text may be sitting in a
-        // dead pane, but the record is gone: fail rather than resurrect.
-        format!(
-            "worker `{}` was removed while the message was being delivered",
-            display_safe(name, false)
-        )
-    })?;
-    if !snapshot.same_incarnation(&agent) {
-        // Some other worker now owns the name; our text landed elsewhere
-        // and this record is not ours to touch.
-        return Err(format!(
-            "worker `{}` is not running: the name now belongs to another session",
-            display_safe(name, false)
-        ));
-    }
-    merge_queued(&mut agent);
-    let reported = agent.status != current.status
-        || agent.updated != current.updated
-        || outbox_len(&agent) != outbox_before;
-    // What a restart may revive, a message to that one worker may too.
-    let runs = can_transition(&agent.status, "running", TransitionVia::Send)
-        || (reopen
-            && !reported
-            && can_transition(&agent.status, "running", TransitionVia::Restart));
-    // A worker that is running already is left alone: a newer `updated` would
-    // only outrank a report another process is merging right now.
-    if runs && &*agent.status != "running" {
-        agent.status = "running".into();
-        agent.turn_failures = 0;
-        agent.updated = crate::util::now_secs();
-        crate::registry::save(root, &agent)?;
-    }
-    // Only a landed send is logged, and the log line lands in the same
-    // locked window as the save, so a kill cannot split them.
-    if let Err(e) = crate::messages::append(root, name, from, &text) {
-        // The delivery happened; the log is a convenience and must not
-        // fail it after the fact.
-        crate::log::warning("send", &e);
-    }
-    Ok(agent)
+        .verify_pane_incarnation(session, pane_id)
+        .map_err(|e| format!("{e}; delivery to the located pane is not confirmed"))
 }
 
 #[cfg(test)]

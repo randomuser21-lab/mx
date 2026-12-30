@@ -2,7 +2,7 @@ use super::is_terminal_status;
 use super::missing_harness_hint;
 use crate::config::Config;
 use crate::registry::Worker;
-use crate::tmux::Tmux;
+use crate::tmux::{Tmux, PLACEHOLDER};
 use crate::util::display_safe;
 use std::path::Path;
 use std::time::Duration;
@@ -87,11 +87,17 @@ pub(crate) fn start_session(
     });
     let (primary, what) = match started {
         Ok(Some(started)) => {
-            // A refresh may have logged the end of the session this launch
-            // replaces. The same incarnation is running again, and without this
-            // event its real end would look like a repeat.
-            if previous.is_some() {
-                crate::registry::events::record_transition(root, &started, "exited", None);
+            use crate::registry::events;
+            match previous {
+                // A refresh may have logged the end of the session this launch
+                // replaces. The same incarnation is running again, and without
+                // this event its real end would look like a repeat.
+                Some(previous) if started.same_incarnation(previous) => {
+                    events::record_reopened(root, &started, "exited");
+                }
+                // The record was replaced without an event.
+                Some(_) => events::record_transition(root, &started, "", None),
+                None => {}
             }
             return Ok(started);
         }
@@ -121,7 +127,7 @@ pub(crate) fn start_session(
     };
     // Closing the session is part of the failure report: if tmux refuses, say
     // so next to the primary error instead of dropping it (LC-09).
-    Err(match tmux.kill_session(session) {
+    Err(match close_own_session(root, tmux, session, agent) {
         Ok(()) => primary,
         Err(rb) => combined_error(
             "launch rollback",
@@ -129,6 +135,37 @@ pub(crate) fn start_session(
             &primary,
             &format!("failed: {}", display_safe(&rb, false)),
         ),
+    })
+}
+
+/// Close the session of a launch whose record is gone or closed. The name of a
+/// session is that of its worker, so after a `kill --forget` it may already
+/// belong to a successor, whose record is written before its session exists:
+/// under the lock, no record means no such session either.
+fn close_own_session(
+    root: &Path,
+    tmux: &Tmux,
+    session: &str,
+    agent: &Worker,
+) -> Result<(), String> {
+    let _lock = crate::registry::lock(root);
+    let taken = crate::registry::list(root)
+        .unwrap_or_default()
+        .iter()
+        .any(|w| *w.session == *session && !w.same_incarnation(agent));
+    if taken {
+        return Ok(());
+    }
+    tmux.kill_session(session)
+}
+
+/// Whether the harness of a worker runs in `session`, and not just what a
+/// launch that died half way left there.
+pub(crate) fn harness_runs(tmux: &Tmux, session: &str) -> bool {
+    tmux.panes_state().is_ok_and(|panes| {
+        panes
+            .iter()
+            .any(|(name, pane)| name == session && !pane.dead && pane.command != PLACEHOLDER)
     })
 }
 
@@ -156,6 +193,8 @@ fn left_running(root: &Path, tmux: &Tmux, session: &str, agent: &Worker, error: 
 /// or remove it when there was none. Returns `detail`, the launch error, with
 /// what the rollback could not do.
 ///
+/// The log never heard of the failed launch, so this is no event either.
+///
 /// Only the record this launch wrote is touched (LC-04). One that a concurrent
 /// `kill` removed or settled in the meantime stays as that kill left it.
 pub(crate) fn undo_launch(
@@ -181,7 +220,7 @@ pub(crate) fn undo_launch(
             return Ok(Some("the worker was closed while launching"));
         }
         match previous {
-            Some(previous) => crate::registry::save_if_identity(root, agent, previous)?,
+            Some(previous) => crate::registry::replace_quietly(root, agent, previous)?,
             None => crate::registry::remove_if_identity(root, agent)?,
         };
         Ok(None)
@@ -207,9 +246,7 @@ pub(crate) fn undo_launch(
 /// when the task could not be typed (see [`super::Spawned::undelivered`]).
 ///
 /// This adds the status hint, binds the return key, and — for a harness whose
-/// CLI refuses a positional prompt — types the task into the pane. The task is
-/// skipped on a resume: the saved conversation already contains the original
-/// task, and typing it again would duplicate it.
+/// CLI refuses a positional prompt — types `task` into the pane.
 #[expect(
     clippy::too_many_arguments,
     reason = "the launch argument list is the tmux/env contract; a struct would only move the names one screen away"
@@ -221,9 +258,7 @@ pub(crate) fn post_session_warnings(
     session: &str,
     orchestrator: &str,
     kind: &'static crate::harness::Builtin,
-    task: &str,
-    resume: bool,
-    fresh: bool,
+    task: Option<&str>,
     brief_text: &str,
     harness_name: &str,
     worker_name: &str,
@@ -258,13 +293,7 @@ pub(crate) fn post_session_warnings(
             display_safe(&e, false)
         ));
     }
-    // A harness whose CLI refuses a positional prompt gets its task typed into
-    // the pane instead. Skipped on a resume: the saved conversation already
-    // contains the original task, and typing it again would duplicate it.
-    if kind.task_delivery() == crate::harness::TaskDelivery::Keys
-        && !task.is_empty()
-        && (!resume || fresh)
-    {
+    if let Some(task) = task {
         let text = if brief_text.trim().is_empty() {
             task.to_string()
         } else {
