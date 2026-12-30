@@ -508,13 +508,20 @@ fn append(path: &Path, lines: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn exit_code(status: &str) -> Option<i64> {
+    match status {
+        "done" => Some(0),
+        "error" => Some(1),
+        _ => None,
+    }
+}
+
 fn render_event(
     seq: u64,
     ts: u64,
     kind: &str,
     worker: &Worker,
     prev_status: &str,
-    exit_code: Option<i64>,
     report: &str,
     origin: Origin,
 ) -> String {
@@ -528,7 +535,7 @@ fn render_event(
     out.push_str(",\"prev_status\":");
     super::json_string_into(&mut out, prev_status);
     out.push_str(",\"exit_code\":");
-    match exit_code {
+    match exit_code(&worker.status) {
         Some(code) => {
             let _ = write!(out, "{code}");
         }
@@ -726,11 +733,6 @@ fn append_events<'a>(
             } else {
                 "worker.status"
             };
-            let exit_code = match &*worker.status {
-                "done" => Some(0),
-                "error" => Some(1),
-                _ => None,
-            };
             let report = if ended {
                 let since = last.map_or(worker.created, |last| last.since);
                 latest_report(root, worker, since)
@@ -744,7 +746,6 @@ fn append_events<'a>(
                 kind,
                 worker,
                 prev,
-                exit_code,
                 &report,
                 origin,
             ));
@@ -759,7 +760,7 @@ fn append_events<'a>(
                 finishes.push(Finish {
                     worker,
                     kind,
-                    exit_code,
+                    exit_code: exit_code(&worker.status),
                     report,
                 });
             }
@@ -913,7 +914,7 @@ mod tests {
         let mut worker = sample("w", 1);
         note(&root, &mut worker, "waiting");
         // One whole event that lacks its newline, then a fragment.
-        let line = render_event(2, 5, "worker.status", &worker, "", None, "", Origin::Status);
+        let line = render_event(2, 5, "worker.status", &worker, "", "", Origin::Status);
         append(&path, &line.replace("waiting", "paused")).unwrap();
         note(&root, &mut worker, "running");
         append(&path, "{\"seq\":4,\"na").unwrap();

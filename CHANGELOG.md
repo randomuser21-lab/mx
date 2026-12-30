@@ -48,7 +48,7 @@ No version has been tagged yet.
 - The finish hook runs each time a worker finishes, not once in its life. A failed
   restart or message does not run it again, nor does a worker that seems to exit
   and come back.
-- `mx worker prune --failed` leaves a worker alone when mx only read the error on
+- `mx worker prune` leaves a failed worker alone when mx only read the error on
   its screen and its session still runs.
 - `mx worker submit-result` says so when the worker's folder was moved or deleted,
   and does not create it again.
