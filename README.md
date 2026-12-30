@@ -18,7 +18,17 @@ unharnessed.
 
 ## Install
 
-In a checkout of this repository:
+```sh
+curl -fsSL https://raw.githubusercontent.com/randomuser21-lab/mx/main/install.sh | sh
+```
+
+This clones the project into `~/.cache/mx` (or `$XDG_CACHE_HOME/mx`) — updating
+that checkout if it already exists — builds the `dist` profile there and
+installs the binary to `~/.local/bin/mx`. Run it again to update. It needs
+`git`, and installs Rust via rustup if `cargo` is missing; `MX_REPO` and
+`MX_BRANCH` override the source.
+
+Manual install, in a checkout of this repository:
 
 ```sh
 cargo build --profile dist
