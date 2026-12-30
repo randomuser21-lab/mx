@@ -247,25 +247,18 @@ fn report_field(text: &str, flag: &str) -> String {
     bounded_report(&text).into_owned()
 }
 
-/// `mx worker submit-result`: record a structured result and set the status.
-///
-/// Two writes, in this order: the outbox line first, then the status. A
-/// status without a line would make `mx worker wait` return a worker whose
-/// result a parent can never read. A line without a status is only a line
-/// more: when the record refuses the transition, the result is kept and the
-/// command fails saying that the status did not change. The status is only
-/// printed once the persisted record carries it, or reported as queued when
-/// `set_status` could only queue it in the status channel.
-///
-/// Exit code (CLI-04): 0 when the recorded result is `--ok`, 1 when it is
-/// `--fail`/`--error`. The command itself succeeded in both cases -- the
-/// line is written and the status set before returning -- but the exit
-/// code reports the *task* outcome, aligned with the sibling commands:
-/// `broadcast` exits 1 when nothing was delivered, `spawn-team` exits 1
-/// on a partial team, `worker wait` exits 1 on timeout/incomplete, and
-/// `doctor` exits 1 (via `Err`) when it found problems. A caller that
-/// only checks `$?` must never read a failed task as a success.
-pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
+struct SubmitArgs {
+    name: Option<String>,
+    ok: bool,
+    summary: Option<String>,
+    files: Vec<String>,
+    artifact: Vec<String>,
+    blocked: Option<String>,
+}
+
+/// The options of `submit-result`, with the summary read from stdin when
+/// `--stdin` asks for it.
+fn parse_submit_args(args: &[String]) -> Result<SubmitArgs, String> {
     let mut name: Option<String> = None;
     let mut ok = true;
     let mut summary: Option<String> = None;
@@ -273,8 +266,6 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
     let mut artifact: Vec<String> = Vec::new();
     let mut blocked: Option<String> = None;
     let mut from_stdin = false;
-    let caller = worker::resolve_caller(root);
-    let resolved_agent = caller.effective_worker_name(root);
     let mut cursor = ArgCursor::new(args);
     while let Some(arg) = cursor.next() {
         match arg {
@@ -352,20 +343,25 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             .map_err(|e| format!("cannot read stdin: {e}"))?;
         summary = Some(text.trim().to_string());
     }
-    let name = match (name, resolved_agent.clone()) {
-        (Some(name), _) => name,
-        (None, Some(agent)) => agent,
-        (None, None) => {
-            return Err(
-                "mx worker submit-result needs a worker name, or a resolvable worker identity (its tmux pane, or MX_AGENT/MX_WORKER with no controlling tty backed by a record)"
-                    .to_string(),
-            )
-        }
-    };
-    // The completion channel is always open, so it must not become a way to
-    // write another worker's record. A caller with a record may submit only
-    // its own result; the orchestrator has no record and may name one.
-    match &caller {
+    Ok(SubmitArgs {
+        name,
+        ok,
+        summary,
+        files,
+        artifact,
+        blocked,
+    })
+}
+
+/// The completion channel is always open, so it must not become a way to
+/// write another worker's record. A caller with a record may submit only
+/// its own result; the orchestrator has no record and may name one.
+fn check_submitter(
+    caller: &Caller,
+    resolved_agent: Option<&str>,
+    name: &str,
+) -> Result<(), String> {
+    match caller {
         Caller::PaneWithoutRecord { session, .. } => {
             return Err(format!(
                 "this process runs on tmux pane `{}` but has no worker record; it may not submit a result",
@@ -373,7 +369,7 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             ));
         }
         Caller::Worker { .. } | Caller::NoTty { env_name: Some(_) } => {
-            let Some(agent) = resolved_agent.as_deref() else {
+            let Some(agent) = resolved_agent else {
                 let claimed = caller.claimed_name().unwrap_or_default();
                 return Err(format!(
                     "worker `{}` has no worker record; it may not submit a result",
@@ -384,12 +380,55 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
                 return Err(format!(
                     "worker `{}` may only submit its own result (not `{}`)",
                     util::display_safe(agent, false),
-                    util::display_safe(&name, false)
+                    util::display_safe(name, false)
                 ));
             }
         }
         Caller::Orchestrator | Caller::NoTty { env_name: None } => {}
     }
+    Ok(())
+}
+
+/// `mx worker submit-result`: record a structured result and set the status.
+///
+/// Two writes, in this order: the outbox line first, then the status. A
+/// status without a line would make `mx worker wait` return a worker whose
+/// result a parent can never read. A line without a status is only a line
+/// more: when the record refuses the transition, the result is kept and the
+/// command fails saying that the status did not change. The status is only
+/// printed once the persisted record carries it, or reported as queued when
+/// `set_status` could only queue it in the status channel.
+///
+/// Exit code (CLI-04): 0 when the recorded result is `--ok`, 1 when it is
+/// `--fail`/`--error`. The command itself succeeded in both cases -- the
+/// line is written and the status set before returning -- but the exit
+/// code reports the *task* outcome, aligned with the sibling commands:
+/// `broadcast` exits 1 when nothing was delivered, `spawn-team` exits 1
+/// on a partial team, `worker wait` exits 1 on timeout/incomplete, and
+/// `doctor` exits 1 (via `Err`) when it found problems. A caller that
+/// only checks `$?` must never read a failed task as a success.
+pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, String> {
+    let caller = worker::resolve_caller(root);
+    let resolved_agent = caller.effective_worker_name(root);
+    let SubmitArgs {
+        name,
+        ok,
+        summary,
+        files,
+        artifact,
+        blocked,
+    } = parse_submit_args(args)?;
+    let name = match (name, resolved_agent.clone()) {
+        (Some(name), _) => name,
+        (None, Some(agent)) => agent,
+        (None, None) => {
+            return Err(
+                "mx worker submit-result needs a worker name, or a resolvable worker identity (its tmux pane, or MX_AGENT/MX_WORKER with no controlling tty backed by a record)"
+                    .to_string(),
+            )
+        }
+    };
+    check_submitter(&caller, resolved_agent.as_deref(), &name)?;
     let target = if ok { "done" } else { "error" };
     let listed: usize = files.iter().chain(&artifact).map(String::len).sum();
     if listed > MAX_PATHS {
@@ -442,11 +481,18 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             util::display_safe(&name, false)
         )
     })?;
-    // Affirm the status only once the persisted record carries it. In
-    // the channel fallback the line is already durable and the report
-    // queued for the host merge, but that merge may still refuse it:
-    // say "queued" instead of printing the target as settled fact.
-    match registry::find(root, &name) {
+    print_recorded(root, &name, target, &agent, &path);
+    // CLI-04: a recorded failure is a non-zero exit (see the fn doc), so
+    // the caller can branch on `$?` without parsing the line just printed.
+    Ok(i32::from(!ok))
+}
+
+/// Affirm the status only once the persisted record carries it. In
+/// the channel fallback the line is already durable and the report
+/// queued for the host merge, but that merge may still refuse it:
+/// say "queued" instead of printing the target as settled fact.
+fn print_recorded(root: &Path, name: &str, target: &str, agent: &Worker, path: &Path) {
+    match registry::find(root, name) {
         Ok(Some(record)) if &*record.status == target => {
             println!(
                 "{} {} {}",
@@ -473,10 +519,8 @@ pub(crate) fn cmd_submit_result(root: &Path, args: &[String]) -> Result<i32, Str
             );
         }
     }
-    // CLI-04: a recorded failure is a non-zero exit (see the fn doc), so
-    // the caller can branch on `$?` without parsing the line just printed.
-    Ok(i32::from(!ok))
 }
+
 /// Whether the last line of the outbox is this very report, written after the
 /// last change of the record: its status is still queued or could not be
 /// written, and the worker is retrying the whole command.
