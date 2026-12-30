@@ -100,6 +100,34 @@ fn cli_wait_reports_a_worker_that_disappears_mid_wait() {
     );
 }
 
+/// `kill --forget` closes the session first and removes the record after. A
+/// wait that looks in between sees a session that is gone, which must not end
+/// it as a finished worker.
+#[test]
+fn cli_wait_does_not_take_a_kill_in_progress_for_an_exit() {
+    let p = Project::new("w3-wait-cli-half-killed");
+    write_config(&p.dir);
+    spawn_one(&p, "half");
+    let record = record_file(&p, "half");
+    let child = p.start(&["worker", "wait", "half", "--timeout", "30"]);
+    p.set_fake_sessions("");
+    // The wait logs the exit on the tick that sees it.
+    let events = state_dir(&p.dir).join("events.jsonl");
+    let started = std::time::Instant::now();
+    while !fs::read_to_string(&events).is_ok_and(|log| log.contains("exited")) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the wait never saw the session gone"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    fs::remove_file(record).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{out}");
+    assert!(out.contains("disappeared: half"), "{out}");
+}
+
 /// A same-name respawn mid-wait replaces the incarnation the wait
 /// saw (`created` changes; the session name does not). The
 /// original worker's outcome is lost even though the name is

@@ -176,7 +176,8 @@ pub(crate) fn wait(root: &Path, request: &WaitRequest) -> Result<WaitOutcome, St
         // success while the requested worker still does not exist would
         // hide exactly the typo this check is for.
         let waiting_on_unknown = !unknown.is_empty() && now < deadline;
-        if ((any_finished || !still_working) && !waiting_on_unknown && !presence.in_grace())
+        let unconfirmed = presence.in_grace() || presence.new_exit;
+        if ((any_finished || !still_working) && !waiting_on_unknown && !unconfirmed)
             || now >= deadline
         {
             if !unknown.is_empty() {
@@ -334,6 +335,12 @@ struct Presence {
     /// Name -> `incarnation_key()` (session + created + token).
     first_seen: HashMap<String, Incarnation>,
     missing_since: HashMap<String, Instant>,
+    /// Names whose session was gone on the last tick.
+    exited: HashSet<String>,
+    /// Whether that tick was the first to see one of them gone. `kill --forget`
+    /// closes a session before it removes the record, so a tick in between
+    /// reads `exited`: only a second one tells it from a harness that died.
+    new_exit: bool,
 }
 
 type Incarnation = (Box<str>, u64, Box<str>);
@@ -350,6 +357,8 @@ impl Presence {
         Presence {
             first_seen: incarnations(watched),
             missing_since: HashMap::new(),
+            exited: HashSet::new(),
+            new_exit: false,
         }
     }
 
@@ -369,6 +378,13 @@ impl Presence {
                     .or_insert_with(Instant::now);
             }
         }
+        let exited: HashSet<String> = watched
+            .iter()
+            .filter(|w| &*w.status == "exited")
+            .map(|w| w.name.to_string())
+            .collect();
+        self.new_exit = !exited.is_subset(&self.exited);
+        self.exited = exited;
     }
 
     /// An absence still inside its grace cannot end the wait on
