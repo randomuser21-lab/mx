@@ -699,30 +699,12 @@ pub(crate) fn unmanaged_session(cfg: &Config, tmux: &Tmux, known: &[Worker]) -> 
 #[cfg(test)]
 mod tests {
     use crate::identity::*;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    /// One lock for every test that mutates the process environment.
-    ///
-    /// These tests used four separate `static ENV: Mutex<()>` declarations —
-    /// which is four separate locks, i.e. no mutual exclusion between the tests
-    /// that need it. Harmless under nextest (a process per test) and live under
-    /// `cargo test`, where the same binary runs them in threads: one test sets
-    /// `PATH` while another reads it. A poisoned mutex is still a held one, so
-    /// the guard is taken through this helper rather than unwrapped at each
-    /// call site.
-    fn env_guard() -> MutexGuard<'static, ()> {
-        static ENV: OnceLock<Mutex<()>> = OnceLock::new();
-        ENV.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 
     /// CF-04: a config that breaks mid-session must neither silently
     /// reset the configured orchestrator session to the default nor
     /// lose the last valid config the dashboard was using.
     #[test]
     fn tui_config_lookup_keeps_the_last_valid_config_on_a_broken_load() {
-        let _guard = env_guard();
         let mut good = Config::default();
         good.general.orchestrator_session = "main-orch".to_string();
         assert_eq!(
@@ -789,21 +771,30 @@ mod tests {
 
     /// A project root and a fake `tmux` whose servers are files: `serve` sets
     /// the `list-panes` answer of one socket, any other server is not running.
-    /// `HOME` and the state home are private, and the environment is restored
-    /// on drop.
+    /// `HOME` and the state home are private. All of it is environment, so each
+    /// of these tests runs in a process of its own.
     struct Servers {
         root: crate::util::TempRoot,
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-        _guard: MutexGuard<'static, ()>,
+    }
+
+    fn set_env(key: &str, value: Option<&std::ffi::OsStr>) {
+        match value {
+            Some(value) => env::set_var(key, value),
+            None => env::remove_var(key),
+        }
     }
 
     const TTY: &str = "/dev/pts/424242";
 
     impl Servers {
-        fn new(tag: &str) -> Self {
+        /// The fixture of the test called `test`, or `None` in the process
+        /// that only started it in a child.
+        fn new(test: &str) -> Option<Self> {
             use std::os::unix::fs::PermissionsExt as _;
-            let guard = env_guard();
-            let root = crate::util::TempRoot::new(tag);
+            if !crate::util::in_own_process(&format!("identity::tests::{test}")) {
+                return None;
+            }
+            let root = crate::util::TempRoot::new("identity");
             let dir: &Path = root.as_ref();
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
@@ -819,33 +810,21 @@ mod tests {
             .unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
             let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
-            let mut servers = Servers {
-                root,
-                saved: Vec::new(),
-                _guard: guard,
-            };
+            let servers = Servers { root };
             let base = servers.dir().to_path_buf();
-            servers.set("PATH", Some(path.as_ref()));
-            servers.set("TMUX_TMPDIR", Some(base.as_os_str()));
-            servers.set("HOME", Some(base.join("home").as_os_str()));
-            servers.set("XDG_CONFIG_HOME", None);
-            servers.set("MX_STATE_HOME", Some(base.join("state").as_os_str()));
+            set_env("PATH", Some(path.as_ref()));
+            set_env("TMUX_TMPDIR", Some(base.as_os_str()));
+            set_env("HOME", Some(base.join("home").as_os_str()));
+            set_env("XDG_CONFIG_HOME", None);
+            set_env("MX_STATE_HOME", Some(base.join("state").as_os_str()));
             for key in ["MX_AGENT", "MX_WORKER", "MX_PROJECT", "MX_TMUX_SOCKET"] {
-                servers.set(key, None);
+                set_env(key, None);
             }
-            servers
+            Some(servers)
         }
 
         fn dir(&self) -> &Path {
             self.root.as_ref()
-        }
-
-        fn set(&mut self, key: &'static str, value: Option<&std::ffi::OsStr>) {
-            self.saved.push((key, env::var_os(key)));
-            match value {
-                Some(value) => env::set_var(key, value),
-                None => env::remove_var(key),
-            }
         }
 
         fn serve(&self, socket: &str, panes: &str) {
@@ -857,17 +836,6 @@ mod tests {
 
         fn caller(&self, tty: &str) -> Caller {
             resolve_caller_on(self.dir(), &[tty.to_string()])
-        }
-    }
-
-    impl Drop for Servers {
-        fn drop(&mut self) {
-            for (key, value) in self.saved.drain(..).rev() {
-                match value {
-                    Some(value) => env::set_var(key, value),
-                    None => env::remove_var(key),
-                }
-            }
         }
     }
 
@@ -902,7 +870,11 @@ mod tests {
     /// durable link a restricted worker cannot forge.
     #[test]
     fn the_slow_path_matches_the_callers_tty_across_socket_dirs() {
-        let servers = Servers::new("ident-slow");
+        let Some(servers) =
+            Servers::new("the_slow_path_matches_the_callers_tty_across_socket_dirs")
+        else {
+            return;
+        };
         servers.serve("default", "/dev/pts/1 work\n");
         servers.serve("mx-p-0123abcd", &format!("{TTY} mx-lead\n"));
         record(servers.dir(), "lead", "mx-p-0123abcd");
@@ -928,7 +900,9 @@ mod tests {
     /// no record is a worker's only when something says so.
     #[test]
     fn the_users_own_pane_is_not_an_orphan_worker() {
-        let mut servers = Servers::new("ident-own");
+        let Some(servers) = Servers::new("the_users_own_pane_is_not_an_orphan_worker") else {
+            return;
+        };
         servers.serve("default", &format!("{TTY} main\n"));
         assert_eq!(servers.caller(TTY), Caller::Orchestrator);
         assert_eq!(identity_of(servers.caller(TTY), servers.dir()), None);
@@ -947,9 +921,9 @@ mod tests {
         std::fs::write(servers.dir().join("env-default"), "MX_WORKER=gone\n").unwrap();
         orphan(&servers, TTY, "MX_WORKER in the session");
         std::fs::remove_file(servers.dir().join("env-default")).unwrap();
-        servers.set("MX_WORKER", Some("gone".as_ref()));
+        set_env("MX_WORKER", Some("gone".as_ref()));
         orphan(&servers, TTY, "MX_WORKER in the process");
-        servers.set("MX_WORKER", None);
+        set_env("MX_WORKER", None);
         servers.serve("mx-p-0123abcd", "/dev/pts/7 main\n");
         orphan(&servers, "/dev/pts/7", "a project server");
     }
@@ -958,7 +932,9 @@ mod tests {
     /// `--root` on another project must not turn a worker into its namesake.
     #[test]
     fn a_worker_is_not_its_namesake_in_another_project() {
-        let mut servers = Servers::new("ident-namesake");
+        let Some(servers) = Servers::new("a_worker_is_not_its_namesake_in_another_project") else {
+            return;
+        };
         let other = servers.dir().join("other");
         std::fs::create_dir_all(&other).unwrap();
         servers.serve("mx-a-0123abcd", &format!("{TTY} mx-tests\n"));
@@ -976,9 +952,9 @@ mod tests {
 
         // The same without a terminal, where only the environment speaks.
         let own = servers.dir().to_path_buf();
-        servers.set("MX_AGENT", Some("tests".as_ref()));
-        servers.set("MX_PROJECT", Some(own.as_os_str()));
-        servers.set("MX_TMUX_SOCKET", Some("mx-a-0123abcd".as_ref()));
+        set_env("MX_AGENT", Some("tests".as_ref()));
+        set_env("MX_PROJECT", Some(own.as_os_str()));
+        set_env("MX_TMUX_SOCKET", Some("mx-a-0123abcd".as_ref()));
         assert_eq!(
             resolve_caller_on(&own, &[]).effective_worker_name(&own),
             Some("tests".to_string())
@@ -999,7 +975,9 @@ mod tests {
     /// A harness that runs commands on its own pty is still on its pane.
     #[test]
     fn a_nested_pty_resolves_through_its_ancestors() {
-        let servers = Servers::new("ident-nested");
+        let Some(servers) = Servers::new("a_nested_pty_resolves_through_its_ancestors") else {
+            return;
+        };
         servers.serve("mx-p-0123abcd", &format!("{TTY} mx-lead\n"));
         record(servers.dir(), "lead", "mx-p-0123abcd");
         let ttys = ["/dev/pts/9".to_string(), TTY.to_string()];
@@ -1017,7 +995,10 @@ mod tests {
     /// mx used to refuse every spawn after a reboot (P0-05).
     #[test]
     fn enumeration_failure_is_not_a_no_match_pane_lookup() {
-        let mut servers = Servers::new("ident-enum");
+        let Some(servers) = Servers::new("enumeration_failure_is_not_a_no_match_pane_lookup")
+        else {
+            return;
+        };
         let ttys = [TTY.to_string()];
         assert!(
             !crate::util::socket_dir().exists(),
@@ -1034,14 +1015,14 @@ mod tests {
         // The socket dir path cannot be a directory.
         let file = servers.dir().join("tmpdir-file");
         std::fs::write(&file, "x").unwrap();
-        servers.set("TMUX_TMPDIR", Some(file.as_os_str()));
+        set_env("TMUX_TMPDIR", Some(file.as_os_str()));
         let unreadable = caller_from_pane_ttys(servers.dir(), &ttys);
 
         // A socket to probe and no `tmux` to probe it with.
         let base = servers.dir().to_path_buf();
-        servers.set("TMUX_TMPDIR", Some(base.as_os_str()));
+        set_env("TMUX_TMPDIR", Some(base.as_os_str()));
         servers.serve("default", "");
-        servers.set("PATH", Some(base.join("empty-bin").as_os_str()));
+        set_env("PATH", Some(base.join("empty-bin").as_os_str()));
         let no_tmux = caller_from_pane_ttys(servers.dir(), &ttys);
 
         for (lookup, what) in [
@@ -1061,11 +1042,11 @@ mod tests {
             matches!(&caller, Caller::PaneWithoutRecord { session, .. } if session.is_empty()),
             "{caller:?}"
         );
-        servers.set("MX_AGENT", Some("w".as_ref()));
-        servers.set("MX_PROJECT", Some(base.as_os_str()));
+        set_env("MX_AGENT", Some("w".as_ref()));
+        set_env("MX_PROJECT", Some(base.as_os_str()));
         let env_name = Some("w".to_string());
         assert_eq!(resolve_caller_on(&base, &ttys), Caller::NoTty { env_name });
-        servers.set("MX_PROJECT", Some(base.join("other").as_os_str()));
+        set_env("MX_PROJECT", Some(base.join("other").as_os_str()));
         let caller = resolve_caller_on(&base, &ttys);
         assert!(
             matches!(&caller, Caller::PaneWithoutRecord { .. }),
@@ -1078,11 +1059,14 @@ mod tests {
     /// tty is not the caller's own must not resolve.
     #[test]
     fn a_spoofed_env_pane_does_not_borrow_a_siblings_identity() {
-        let mut servers = Servers::new("ident-spoof");
+        let Some(servers) = Servers::new("a_spoofed_env_pane_does_not_borrow_a_siblings_identity")
+        else {
+            return;
+        };
         servers.serve("shared", "/dev/pts/7 mx-sibling\n");
         record(servers.dir(), "sibling", "shared");
-        servers.set("MX_TMUX_SOCKET", Some("shared".as_ref()));
-        servers.set("TMUX_PANE", Some("%7".as_ref()));
+        set_env("MX_TMUX_SOCKET", Some("shared".as_ref()));
+        set_env("TMUX_PANE", Some("%7".as_ref()));
         // The record is found from its own tty, so the refusal below is about
         // the tty and not about a fixture nothing reads.
         assert_eq!(servers.caller("/dev/pts/7"), pane_worker("sibling"));

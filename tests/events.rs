@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use std::fmt::Write as _;
 use std::fs;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 fn add_finish_hook(p: &Project) -> std::path::PathBuf {
@@ -55,25 +55,6 @@ fn wait_for_hook(log: &std::path::Path) -> String {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-fn spawn_watch_child(p: &Project, args: &[&str]) -> Child {
-    let path = format!(
-        "{}:{}",
-        p.dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut command = Command::new(mx());
-    command.args(args).current_dir(&p.dir).env("PATH", path);
-    scrub_worker_env(&mut command);
-    command.env("MX_STATE_HOME", p.dir.join("state-home"));
-    command.env("HOME", p.dir.join("test-home"));
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
 }
 
 /// The lines a child prints, as they come.
@@ -213,7 +194,7 @@ fn watch_since_replays_events_from_an_earlier_cursor() {
     let (ok, _, err) = p.run(&["worker", "submit-result", "gamma", "--summary", "ready"]);
     assert!(ok, "{err}");
 
-    let mut child = spawn_watch_child(&p, &["worker", "watch", "--all", "--json", "--since", "0"]);
+    let mut child = p.start(&["worker", "watch", "--all", "--json", "--since", "0"]);
     let rx = lines_of(&mut child);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut lines: Vec<String> = Vec::new();
@@ -425,7 +406,7 @@ fn watch_filters_resumes_and_waits_for_whole_lines() {
         &["worker", "submit-result", "two", "--summary", "second"],
     );
     // Events 1 and 2 are the spawns: resume after them, for `two` only.
-    let mut child = spawn_watch_child(&p, &["worker", "watch", "two", "--json", "--since", "2"]);
+    let mut child = p.start(&["worker", "watch", "two", "--json", "--since", "2"]);
     let rx = lines_of(&mut child);
     let next = |ms| rx.recv_timeout(Duration::from_millis(ms));
     let replayed = next(5000).unwrap();

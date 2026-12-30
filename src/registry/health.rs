@@ -16,7 +16,7 @@ pub(crate) enum Health {
     /// judge.
     Ok,
     /// The pane is alive and its harness has not written for
-    /// [`STALL_AFTER_SECS`].
+    /// `worker::health::STALL_AFTER_SECS`.
     Stalled,
     /// The pane's tail names a cause the harness will not recover from.
     Error(String),

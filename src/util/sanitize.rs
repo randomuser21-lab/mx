@@ -36,7 +36,7 @@ pub(super) fn is_bidi_control(ch: char) -> bool {
 /// consumed. CSI (`ESC [`) runs to a final byte in `@..=~`; OSC (`ESC ]`) and
 /// DCS/SOS/PM/APC (`ESC P/^/_/X`) run to BEL or ST (`ESC \`). This is the one
 /// copy of the skip state machine: both [`sanitize_into`] and
-/// [`crate::util::width::SanitizedChars`] route through it, so the buffered and
+/// `util::width::SanitizedChars` route through it, so the buffered and
 /// streaming sanitizers cannot drift apart and leak an injection.
 pub(super) fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     match chars.next() {

@@ -91,8 +91,18 @@ jobs:
         run: cargo check --workspace --locked --offline
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+      # Links in the doc comments: `rustdoc::broken_intra_doc_links` is denied in
+      # Cargo.toml, and only rustdoc runs that lint.
+      - name: Doc links
+        run: cargo doc --no-deps --locked --offline
       - name: Build the shipped profile
         run: cargo build --profile dist --locked --offline
+      # The shipped profile aborts on a panic, and a closed pipe (`| head`) is
+      # one: the debug build of the test job cannot show that it ends quietly.
+      - name: Closed pipe on the shipped profile
+        run: >-
+          MX_DIST_BIN="$PWD/target/dist/mx"
+          cargo test --test cli-parsing --locked --offline -- --ignored dist_build
 
   test:
     name: test
