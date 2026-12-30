@@ -3,7 +3,7 @@
 //! and the worker/session counts. Only doctor's own problems fail the command.
 
 use crate::config::socket_for;
-use crate::config::Config;
+use crate::config::{Config, Harness};
 use crate::registry;
 use crate::tmux::Tmux;
 use crate::util::{self, project_config_path, project_state_dir, which};
@@ -86,6 +86,125 @@ fn live_count(workers: &[registry::Worker]) -> usize {
         .count()
 }
 
+/// Report on tmux. Returns the number of problems.
+fn check_tmux(tmux: &Tmux) -> usize {
+    if tmux.available() {
+        println!(
+            "tmux        ok{}",
+            if tmux.socket.is_empty() {
+                String::new()
+            } else {
+                format!(" (socket {})", util::display_safe(&tmux.socket, false))
+            }
+        );
+        // The newest thing a launch cannot do without is `respawn-pane -c`,
+        // which tmux has since 2.6.
+        if let Some((major, minor)) = tmux.version() {
+            if (major, minor) < (2, 6) {
+                println!(
+                    "warning     tmux        version {major}.{minor} is older than 2.6: workers cannot start (respawn-pane has no -c)"
+                );
+            }
+        }
+        0
+    } else {
+        println!("tmux        missing  install tmux 2.6 or later and put it in PATH");
+        1
+    }
+}
+
+/// Report on one enabled harness: its binary, its login and, for Codex, the
+/// flags a worker needs. Returns the number of problems.
+fn check_harness(
+    root: &Path,
+    cfg: &Config,
+    h: &Harness,
+    which: &mut impl FnMut(&str) -> Option<PathBuf>,
+) -> usize {
+    // The binary spawn would run: the whole command, placeholder-expanded
+    // with the spawn's machine Vars (`{home}`/`{uid}`/`{runtime}`/`{root}`),
+    // as one executable — a spaced path, a `{home}` path and embedded args
+    // are each a single name here, exactly as `build_command` quotes them.
+    let bin = crate::worker::harness_binary(h, root).unwrap_or_default();
+    let required = h.name == cfg.general.default_harness;
+    if let Some(why) = h.unusable() {
+        println!(
+            "harness     {:<8} broken  {why}{}",
+            util::display_safe(&h.name, false),
+            if required { ", default harness" } else { "" }
+        );
+        return usize::from(required);
+    }
+    let mut problems = 0;
+    if let Some(path) = which(&bin) {
+        println!(
+            "harness     {:<8} ok  {}",
+            util::display_safe(&h.name, false),
+            util::display_safe(&path.display().to_string(), false)
+        );
+    } else {
+        println!(
+            "harness     {:<8} missing  {} (not installed{})",
+            util::display_safe(&h.name, false),
+            util::display_safe(&h.command, false),
+            if required { ", default harness" } else { "" }
+        );
+        if required {
+            println!(
+                "            install it, or set `default_harness` under [general] to one that is installed"
+            );
+            problems = 1;
+        }
+    }
+    // A harness that is installed but signed out starts a worker that can
+    // only ask the user to log in. Report the missing credential file, and
+    // never fail doctor for it: the binary is what the launch needs.
+    if let Some(check) = crate::harness::from_name(&h.name).login_check() {
+        if check.path.is_file() {
+            println!("login       {:<8} ok", util::display_safe(&h.name, false));
+        } else {
+            println!(
+                "login       {:<8} signed out  {}",
+                util::display_safe(&h.name, false),
+                check.hint
+            );
+        }
+    }
+    // Codex stalls on its first shell command when it is launched with an
+    // interactive approval policy, and the stall looks like a busy worker.
+    // `--no-alt-screen` keeps the scrollback that `capture` and `read`
+    // inspect. Warn instead of failing: a user may have a deliberate setup.
+    // Aliases such as `codex-fast` are the same UI, so match the kind.
+    if !crate::harness::from_name(&h.name).is_codex() {
+        return problems;
+    }
+    if !codex_runs_unattended(&h.args) {
+        println!(
+            "warning     codex    no approval flag: workers will wait on a prompt (add args = [\"-a\", \"never\"])"
+        );
+    }
+    if !h.args.iter().any(|a| a == "--no-alt-screen")
+        && !codex_config_is(&h.args, "tui.alternate_screen", "never")
+    {
+        println!("warning     codex    no --no-alt-screen: capture only sees the visible screen");
+    }
+    problems
+}
+
+/// Nobody runs mx in a folder that is gone, so its workers would never show.
+fn warn_vanished_projects() {
+    for gone in util::vanished_projects() {
+        let live = registry::list(&gone).map_or(0, |workers| live_count(&workers));
+        if live > 0 {
+            let gone = util::display_safe(&gone.display().to_string(), false);
+            println!(
+                "warning     project   {gone} no longer exists but {live} of its worker(s) still run; see `mx --root {} worker list`",
+                util::shell_quote(&gone)
+            );
+        }
+    }
+}
+
 pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32, String> {
     let mut problems = 0;
     println!(
@@ -121,28 +240,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         }
     };
     let tmux = Tmux::new(&socket_for(&cfg, root, socket_arg));
-    if tmux.available() {
-        println!(
-            "tmux        ok{}",
-            if tmux.socket.is_empty() {
-                String::new()
-            } else {
-                format!(" (socket {})", util::display_safe(&tmux.socket, false))
-            }
-        );
-        // The newest thing a launch cannot do without is `respawn-pane -c`,
-        // which tmux has since 2.6.
-        if let Some((major, minor)) = tmux.version() {
-            if (major, minor) < (2, 6) {
-                println!(
-                    "warning     tmux        version {major}.{minor} is older than 2.6: workers cannot start (respawn-pane has no -c)"
-                );
-            }
-        }
-    } else {
-        println!("tmux        missing  install tmux 2.6 or later and put it in PATH");
-        problems += 1;
-    }
+    problems += check_tmux(&tmux);
     // `which` walks PATH with one `stat` per directory, and doctor asks for
     // every enabled harness in one pass. Memoize the answer
     // per binary: the same diagnostics, one PATH walk per distinct command.
@@ -154,75 +252,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
             .clone()
     };
     for h in cfg.enabled_harnesses() {
-        // The binary spawn would run: the whole command, placeholder-expanded
-        // with the spawn's machine Vars (`{home}`/`{uid}`/`{runtime}`/`{root}`),
-        // as one executable — a spaced path, a `{home}` path and embedded args
-        // are each a single name here, exactly as `build_command` quotes them.
-        let bin = crate::worker::harness_binary(h, root).unwrap_or_default();
-        let required = h.name == cfg.general.default_harness;
-        if let Some(why) = h.unusable() {
-            println!(
-                "harness     {:<8} broken  {why}{}",
-                util::display_safe(&h.name, false),
-                if required { ", default harness" } else { "" }
-            );
-            problems += usize::from(required);
-            continue;
-        }
-        if let Some(path) = which_cached(&bin) {
-            println!(
-                "harness     {:<8} ok  {}",
-                util::display_safe(&h.name, false),
-                util::display_safe(&path.display().to_string(), false)
-            );
-        } else {
-            println!(
-                "harness     {:<8} missing  {} (not installed{})",
-                util::display_safe(&h.name, false),
-                util::display_safe(&h.command, false),
-                if required { ", default harness" } else { "" }
-            );
-            if required {
-                println!(
-                    "            install it, or set `default_harness` under [general] to one that is installed"
-                );
-                problems += 1;
-            }
-        }
-        // A harness that is installed but signed out starts a worker that can
-        // only ask the user to log in. Report the missing credential file, and
-        // never fail doctor for it: the binary is what the launch needs.
-        if let Some(check) = crate::harness::from_name(&h.name).login_check() {
-            if check.path.is_file() {
-                println!("login       {:<8} ok", util::display_safe(&h.name, false));
-            } else {
-                println!(
-                    "login       {:<8} signed out  {}",
-                    util::display_safe(&h.name, false),
-                    check.hint
-                );
-            }
-        }
-        // Codex stalls on its first shell command when it is launched with an
-        // interactive approval policy, and the stall looks like a busy worker.
-        // `--no-alt-screen` keeps the scrollback that `capture` and `read`
-        // inspect. Warn instead of failing: a user may have a deliberate setup.
-        // Aliases such as `codex-fast` are the same UI, so match the kind.
-        if !crate::harness::from_name(&h.name).is_codex() {
-            continue;
-        }
-        if !codex_runs_unattended(&h.args) {
-            println!(
-                "warning     codex    no approval flag: workers will wait on a prompt (add args = [\"-a\", \"never\"])"
-            );
-        }
-        if !h.args.iter().any(|a| a == "--no-alt-screen")
-            && !codex_config_is(&h.args, "tui.alternate_screen", "never")
-        {
-            println!(
-                "warning     codex    no --no-alt-screen: capture only sees the visible screen"
-            );
-        }
+        problems += check_harness(root, &cfg, h, &mut which_cached);
     }
     // The block `mx install` writes is what a worker reads when its harness has
     // no argv brief channel (OMP) and the rule a user edits on disk. A project
@@ -245,17 +275,7 @@ pub(crate) fn cmd_doctor(root: &Path, socket_arg: Option<String>) -> Result<i32,
         workers.len(),
         live_count(&workers)
     );
-    // Nobody runs mx in a folder that is gone, so its workers would never show.
-    for gone in util::vanished_projects() {
-        let live = registry::list(&gone).map_or(0, |workers| live_count(&workers));
-        if live > 0 {
-            let gone = util::display_safe(&gone.display().to_string(), false);
-            println!(
-                "warning     project   {gone} no longer exists but {live} of its worker(s) still run; see `mx --root {} worker list`",
-                util::shell_quote(&gone)
-            );
-        }
-    }
+    warn_vanished_projects();
     if !cfg.general.status_hint {
         println!("hint        status hint disabled");
     }
