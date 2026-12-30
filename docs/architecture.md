@@ -391,9 +391,9 @@ unread counter is the other part of a refresh that grows with the registry: two
   in sync, so adding/removing a harness is one file plus one `BUILTINS` line.
   The argv order is fixed: harness command, its `args`, the `model_args` (only
   when `--model` is given), the driver's spawn-plan args (`--profile` and
-  `--add-dir` for Codex, `--session-dir` for OMP and Unharnessed, the
-  conversation id for Claude Code and OpenCode when `command` is that program and
-  not a wrapper), the `brief_args`, then the
+  `--add-dir` for Codex, `--session-dir` for OMP, Unharnessed and Pi, the
+  conversation id for Claude Code and OpenCode; for these two and Pi only when
+  `command` is that program and not a wrapper), the `brief_args`, then the
   prompt — or, on a resume, `resume_args` in the prompt's place (a harness
   without them resumes through its driver's `saved_conversation`).
   `kill --forget` removes the conversation directory a driver reports through

@@ -588,6 +588,12 @@ pub(crate) fn record_transition(
     record(root, &[(worker, prev_status)], cfg, Origin::Status);
 }
 
+/// [`record_transition`] for several new workers, in one append.
+pub(crate) fn record_spawned(root: &Path, workers: &[&Worker]) {
+    let batch: Vec<(&Worker, &str)> = workers.iter().map(|worker| (*worker, "")).collect();
+    record(root, &batch, None, Origin::Status);
+}
+
 /// Record that a message or a relaunch of the same incarnation put `worker`
 /// back to work, so that its next end is news again.
 pub(crate) fn record_reopened(root: &Path, worker: &Worker, prev_status: &str) {

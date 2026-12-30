@@ -48,7 +48,7 @@ pub(crate) use snapshot::{list, list_snapshot, Listing};
 pub(crate) use status::{merge_status_channels_into, status_channel, write_status_channel};
 pub(crate) use store::{
     find, find_with_listing, may_have_record, remove, remove_if_identity, replace_quietly, save,
-    update,
+    save_new, update,
 };
 pub(crate) use write::{to_json, to_json_line};
 
